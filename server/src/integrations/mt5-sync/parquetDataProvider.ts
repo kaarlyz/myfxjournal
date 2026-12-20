@@ -94,8 +94,10 @@ function resolvePythonBin(): string {
   const venvCandidates = [
     path.join(SERVER_ROOT, '..', '.venv', 'bin', 'python3'),
     path.join(SERVER_ROOT, '..', '.venv', 'bin', 'python'),
+    path.join(SERVER_ROOT, '..', '.venv', 'Scripts', 'python.exe'),
     path.join(SERVER_ROOT, '.venv', 'bin', 'python3'),
     path.join(SERVER_ROOT, '.venv', 'bin', 'python'),
+    path.join(SERVER_ROOT, '.venv', 'Scripts', 'python.exe'),
   ];
   for (const v of venvCandidates) {
     if (fs.existsSync(v)) return v;

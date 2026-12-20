@@ -113,6 +113,7 @@ export const XAUUSD_CONTRACT_SIZE = 100; // 100 troy ounces per lot
 export function getSymbolContractSize(symbol?: string): number {
   const sym = (symbol || '').toUpperCase();
   if (sym === 'XAUUSD' || sym === 'GOLD') return 100;
+  if (sym.includes('BTC') || sym.includes('ETH') || sym.includes('SOL') || sym.includes('BNB')) return 1;
   if (sym.includes('NSX') || sym.includes('NAS') || sym.includes('USTEC') || sym.includes('US100') || sym.includes('NDX')) return 1;
   if (sym.includes('EUR') || sym.includes('GBP') || sym.includes('JPY') || sym.includes('AUD')) return 100000;
   return 100;
@@ -127,6 +128,8 @@ export function getSymbolContractSize(symbol?: string): number {
 export function getDefaultSlDistance(symbol?: string): number {
   const sym = (symbol || '').toUpperCase();
   if (sym === 'XAUUSD' || sym === 'GOLD') return 1.5;
+  if (sym.includes('BTC')) return 150.0;
+  if (sym.includes('ETH')) return 15.0;
   if (sym.includes('NSX') || sym.includes('NAS') || sym.includes('USTEC') || sym.includes('US100') || sym.includes('NDX')) return 25.0;
   if (sym.includes('EUR') || sym.includes('GBP') || sym.includes('AUD')) return 0.0020;
   return 1.5;
@@ -201,6 +204,7 @@ export function calculateAdaptiveSlDistance(
 export function getSymbolPriceTolerance(symbol?: string): number {
   const sym = (symbol || '').toUpperCase();
   if (sym.includes('NSX') || sym.includes('NAS') || sym.includes('USTEC') || sym.includes('US100') || sym.includes('NDX') || sym.includes('US30') || sym.includes('DJI') || sym.includes('SPX') || sym.includes('US500')) return 0.1;
+  if (sym.includes('BTC') || sym.includes('ETH') || sym.includes('SOL') || sym.includes('BNB')) return 0.5;
   if (sym.includes('XAU') || sym.includes('GOLD')) return 0.02;
   if (sym.includes('EUR') || sym.includes('GBP') || sym.includes('AUD') || sym.includes('USD')) {
     if (sym.includes('JPY')) return 0.02;

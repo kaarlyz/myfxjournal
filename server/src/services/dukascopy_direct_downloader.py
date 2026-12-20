@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Direct High-Speed Dukascopy Tick Downloader & Parquet Builder for ReplayFX.
-Directly queries Dukascopy Cloud CDN (.bi5) with DoH / IP fallback to bypass ISP DNS block.
-Streams tick chunks in parallel and writes sorted PyArrow Parquet files with metadata.
+[DEPRECATED] Legacy Dukascopy .bi5 Tick Downloader (hardcoded IP for datafeed.dukascopy.com).
+
+Use `server/src/services/market_data_workflow.py fetch` (powered by the standalone
+`dukascopydownload` repo with built-in Cloudflare DoH and dukascopy-node >= 1.52.0) instead.
 """
 
 import sys
@@ -181,6 +182,8 @@ def download_and_build_parquet(symbol="XAUUSD", start_year=2020, end_year=2026, 
     print(f"Saved to: {output_path}")
 
 if __name__ == '__main__':
+    print("[DEPRECATED] dukascopy_direct_downloader.py uses a legacy hardcoded IP for datafeed.dukascopy.com.", file=sys.stderr)
+    print("             Use: python3 server/src/services/market_data_workflow.py fetch --instrument BTCUSD --from 2025-01-01 --to 2026-12-20", file=sys.stderr)
     start_yr = int(sys.argv[1]) if len(sys.argv) > 1 else 2020
     end_yr = int(sys.argv[2]) if len(sys.argv) > 2 else 2026
     sym = sys.argv[3] if len(sys.argv) > 3 else "XAUUSD"

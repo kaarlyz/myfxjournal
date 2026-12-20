@@ -16,6 +16,8 @@ Usage:
 import os
 import sys
 import csv
+import gzip
+import json
 import re
 import math
 import argparse
@@ -68,13 +70,64 @@ COMMON_DATE_FORMATS = [
 ]
 
 
+NAMED_TZ_OFFSETS = {
+    "utc": 0.0,
+    "gmt": 0.0,
+    "wib": 7.0,
+    "wita": 8.0,
+    "wit": 9.0,
+    "est": -5.0,
+    "edt": -4.0,
+}
+
+
+def parse_timezone_arg(raw_tz, input_file=None):
+    """Return (label, offset_hours) where offset_hours is source_local - UTC (e.g. WIB = +7.0)."""
+    token = (raw_tz or "auto").strip().lower()
+    if token == "auto":
+        if input_file:
+            stem = os.path.basename(input_file).lower()
+            parts = [p for p in re.split(r"[^a-z0-9]+", stem) if p]
+            for key in ("wib", "wita", "wit", "est", "edt", "utc", "gmt"):
+                if key in parts:
+                    return key.upper(), NAMED_TZ_OFFSETS[key]
+        return "UTC", 0.0
+    if token in NAMED_TZ_OFFSETS:
+        return token.upper(), NAMED_TZ_OFFSETS[token]
+    m = re.match(r"^(?:utc|gmt)?\s*([+-]?\d+(?:\.\d+)?)(?::(\d{2}))?$", token)
+    if m:
+        hours = float(m.group(1))
+        mins = float(m.group(2) or 0) / 60.0
+        if token.lstrip("utcgmt ").startswith("-") and hours == 0:
+            offset = -mins
+        else:
+            offset = hours - mins if hours < 0 else hours + mins
+        if -14.0 <= offset <= 14.0:
+            sign = "+" if offset >= 0 else ""
+            return f"UTC{sign}{offset:g}", offset
+    raise ValueError(f"Unsupported timezone '{raw_tz}'. Use auto, utc, wib, wita, wit, est, or offset like +7 / -5.")
+
+
+def open_csv_text(filepath):
+    """Open plain .csv or gzip-compressed .csv.gz as UTF-8 text."""
+    if str(filepath).lower().endswith(".gz"):
+        return gzip.open(filepath, "rt", encoding="utf-8-sig", errors="replace")
+    return open(filepath, "r", encoding="utf-8-sig", errors="replace")
+
+
 class TimestampParser:
     """Fast, adaptive timestamp parser with format caching and UTC normalization."""
 
-    def __init__(self):
+    def __init__(self, tz_offset_hours=0.0):
         self.cached_format = None
         self.is_epoch = None
         self.epoch_unit = None  # 'ms' or 's'
+        self.tz_delta = datetime.timedelta(hours=float(tz_offset_hours))
+
+    def _naive_to_utc(self, dt_obj):
+        utc_dt = dt_obj - self.tz_delta
+        ms = int(round(utc_dt.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000))
+        return utc_dt, ms
 
     def parse(self, val_str):
         if val_str is None:
@@ -116,8 +169,9 @@ class TimestampParser:
                 dt_obj = datetime.datetime.fromisoformat(clean_iso)
                 if dt_obj.tzinfo is not None:
                     dt_obj = dt_obj.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-                ms = int(dt_obj.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
-                return dt_obj, ms
+                    ms = int(round(dt_obj.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000))
+                    return dt_obj, ms
+                return self._naive_to_utc(dt_obj)
             except Exception:
                 pass
 
@@ -125,8 +179,7 @@ class TimestampParser:
         if self.cached_format:
             try:
                 dt_obj = datetime.datetime.strptime(s, self.cached_format)
-                ms = int(dt_obj.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
-                return dt_obj, ms
+                return self._naive_to_utc(dt_obj)
             except ValueError:
                 self.cached_format = None
 
@@ -135,8 +188,7 @@ class TimestampParser:
             try:
                 dt_obj = datetime.datetime.strptime(s, fmt)
                 self.cached_format = fmt
-                ms = int(dt_obj.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
-                return dt_obj, ms
+                return self._naive_to_utc(dt_obj)
             except ValueError:
                 continue
 
@@ -154,7 +206,7 @@ def clean_col_name(c):
 
 def detect_csv_dialect(filepath):
     """Sniff CSV delimiter and header row using Python stdlib."""
-    with open(filepath, "r", encoding="utf-8-sig", errors="replace") as f:
+    with open_csv_text(filepath) as f:
         sample = ""
         for _ in range(30):
             line = f.readline()
@@ -295,24 +347,35 @@ def map_columns(headers):
     )
 
 
-def convert_csv_to_parquet(input_file, symbol, timeframe, output_file, chunk_size=250_000):
+def convert_csv_to_parquet(
+    input_file,
+    symbol,
+    timeframe,
+    output_file,
+    chunk_size=250_000,
+    tz_label="UTC",
+    tz_offset_hours=0.0,
+    log_stream=sys.stdout,
+):
     """
-    Stream and convert CSV file to standardized Parquet file in chunks.
-    Ensures sorting, deduplication, price validation, and summary reporting.
+    Stream and convert CSV/CSV.GZ file to standardized Parquet file atomically in chunks.
+    Ensures UTC normalization, sorting, deduplication, price validation, and summary reporting.
     """
     delimiter = detect_csv_dialect(input_file)
-    print(f"[*] Detected CSV delimiter: {repr(delimiter)}")
+    print(f"[*] Detected CSV delimiter: {repr(delimiter)}", file=log_stream)
+    print(f"[*] Source timezone: {tz_label} (offset {tz_offset_hours:+g}h -> normalized to UTC)", file=log_stream)
 
-    ts_parser = TimestampParser()
+    ts_parser = TimestampParser(tz_offset_hours=tz_offset_hours)
     issues = []
     total_raw_rows = 0
     valid_rows = 0
     skipped_rows = 0
+    invalid_ohlc_count = 0
     date_from = None
     date_to = None
 
     # Determine schema & column indices
-    with open(input_file, "r", encoding="utf-8-sig", errors="replace") as f:
+    with open_csv_text(input_file) as f:
         reader = csv.reader(f, delimiter=delimiter)
         header = None
         for row in reader:
@@ -325,11 +388,15 @@ def convert_csv_to_parquet(input_file, symbol, timeframe, output_file, chunk_siz
 
         is_tick, mapping = map_columns(header)
 
-    print(f"[*] Detected data format: {'TICK' if is_tick else 'OHLC'}")
+    print(f"[*] Detected data format: {'TICK' if is_tick else 'OHLC'}", file=log_stream)
     target_schema = TICK_SCHEMA if is_tick else OHLC_SCHEMA
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
-    writer = pq.ParquetWriter(output_file, target_schema, compression="snappy")
+    abs_output = os.path.abspath(output_file)
+    os.makedirs(os.path.dirname(abs_output), exist_ok=True)
+    temp_output = f"{abs_output}.part"
+    if os.path.exists(temp_output):
+        os.remove(temp_output)
+    writer = pq.ParquetWriter(temp_output, target_schema, compression="snappy")
 
     batch_t_dt = []
     batch_ts_ms = []
@@ -383,11 +450,13 @@ def convert_csv_to_parquet(input_file, symbol, timeframe, output_file, chunk_siz
 
     # In-memory buffer for small/medium files to allow complete sorting & deduplication
     file_size_bytes = os.path.getsize(input_file)
-    is_small_file = file_size_bytes < 200 * 1024 * 1024  # < 200 MB
+    is_gz = str(input_file).lower().endswith(".gz")
+    is_small_file = (not is_gz) and (file_size_bytes < 200 * 1024 * 1024)  # < 200 MB uncompressed
 
     all_records = [] if is_small_file else None
 
-    with open(input_file, "r", encoding="utf-8-sig", errors="replace") as f:
+    try:
+      with open_csv_text(input_file) as f:
         reader = csv.reader(f, delimiter=delimiter)
         # Skip header
         _ = next(reader, None)
@@ -449,7 +518,7 @@ def convert_csv_to_parquet(input_file, symbol, timeframe, output_file, chunk_siz
 
                         if len(batch_ts_ms) >= chunk_size:
                             flush_batch()
-                            print(f"\r   Processed {valid_rows:,} rows...", end="", flush=True)
+                            print(f"\r   Processed {valid_rows:,} rows...", end="", flush=True, file=log_stream)
 
                 else:
                     o = float(row[mapping["open_idx"]])
@@ -459,6 +528,8 @@ def convert_csv_to_parquet(input_file, symbol, timeframe, output_file, chunk_siz
                     if any(math.isnan(p) or p <= 0 for p in (o, h, l, c)):
                         skipped_rows += 1
                         continue
+                    if h < max(o, c) or l > min(o, c) or h < l:
+                        invalid_ohlc_count += 1
 
                     v = 0
                     if "vol_idx" in mapping and len(row) > mapping["vol_idx"]:
@@ -500,14 +571,14 @@ def convert_csv_to_parquet(input_file, symbol, timeframe, output_file, chunk_siz
 
                         if len(batch_ts_ms) >= chunk_size:
                             flush_batch()
-                            print(f"\r   Processed {valid_rows:,} rows...", end="", flush=True)
+                            print(f"\r   Processed {valid_rows:,} rows...", end="", flush=True, file=log_stream)
 
             except (ValueError, IndexError):
                 skipped_rows += 1
                 continue
 
-    # If small file, sort and deduplicate in memory before writing
-    if is_small_file and all_records:
+      # If small file, sort and deduplicate in memory before writing
+      if is_small_file and all_records:
         # Sort by timestamp_ms (index 0 for tick, index 1 for ohlc)
         sort_key_idx = 0 if is_tick else 1
         all_records.sort(key=lambda r: r[sort_key_idx])
@@ -547,68 +618,108 @@ def convert_csv_to_parquet(input_file, symbol, timeframe, output_file, chunk_siz
                     if len(batch_ts_ms) >= chunk_size:
                         flush_batch()
 
-    flush_batch()
-    writer.close()
+      if valid_rows == 0:
+          raise ValueError(f"No valid rows could be parsed from '{input_file}' (raw rows: {total_raw_rows:,}, skipped: {skipped_rows:,}).")
 
-    print()
+      flush_batch()
+      writer.close()
+      os.replace(temp_output, abs_output)
+    except Exception:
+      try:
+          writer.close()
+      except Exception:
+          pass
+      if os.path.exists(temp_output):
+          try:
+              os.remove(temp_output)
+          except OSError:
+              pass
+      raise
+
+    print(file=log_stream)
     if unsorted_count > 0:
         issues.append(f"Detected {unsorted_count:,} out-of-order timestamps in input file.")
     if duplicate_count > 0:
         issues.append(f"Deduplicated {duplicate_count:,} records with duplicate timestamps (kept last).")
     if skipped_rows > 0:
         issues.append(f"Skipped {skipped_rows:,} rows due to unparseable timestamps or invalid/null prices.")
+    if invalid_ohlc_count > 0:
+        issues.append(f"Detected {invalid_ohlc_count:,} OHLC rows where high < max(O,C) or low > min(O,C).")
 
-    file_size_mb = os.path.getsize(output_file) / (1024 * 1024) if os.path.exists(output_file) else 0
+    file_size_mb = os.path.getsize(abs_output) / (1024 * 1024) if os.path.exists(abs_output) else 0
 
-    print("=" * 60)
-    print("CONVERSION SUMMARY:")
-    print(f"  Symbol:       {symbol.upper()}")
-    print(f"  Type:         {'TICK' if is_tick else 'OHLC (' + timeframe.upper() + ')'}")
-    print(f"  Total Rows:   {valid_rows:,} valid (from {total_raw_rows:,} raw)")
-    print(f"  Date Range:   {date_from.isoformat() if date_from else 'None'} -> {date_to.isoformat() if date_to else 'None'}")
-    print(f"  Output File:  {output_file} ({file_size_mb:.2f} MB)")
+    print("=" * 60, file=log_stream)
+    print("CONVERSION SUMMARY:", file=log_stream)
+    print(f"  Symbol:       {symbol.upper()}", file=log_stream)
+    print(f"  Type:         {'TICK' if is_tick else 'OHLC (' + timeframe.upper() + ')'}", file=log_stream)
+    print(f"  Source TZ:    {tz_label} ({tz_offset_hours:+g}h -> UTC)", file=log_stream)
+    print(f"  Total Rows:   {valid_rows:,} valid (from {total_raw_rows:,} raw)", file=log_stream)
+    print(f"  Date Range:   {date_from.isoformat() if date_from else 'None'}Z -> {date_to.isoformat() if date_to else 'None'}Z", file=log_stream)
+    print(f"  Output File:  {abs_output} ({file_size_mb:.2f} MB)", file=log_stream)
     if issues:
-        print("  Notes / Issues:")
+        print("  Notes / Issues:", file=log_stream)
         for iss in issues:
-            print(f"    - {iss}")
+            print(f"    - {iss}", file=log_stream)
     else:
-        print("  Status:       Clean conversion with zero issues.")
-    print("=" * 60)
+        print("  Status:       Clean conversion with zero issues.", file=log_stream)
+    print("=" * 60, file=log_stream)
 
     return {
         "ok": True,
         "symbol": symbol.upper(),
+        "timeframe": "Tick" if is_tick else timeframe.upper(),
         "is_tick": is_tick,
+        "source_tz": tz_label,
+        "tz_offset_hours": tz_offset_hours,
+        "raw_rows": total_raw_rows,
         "rows": valid_rows,
-        "date_from": date_from.isoformat() if date_from else None,
-        "date_to": date_to.isoformat() if date_to else None,
-        "output_file": output_file,
+        "skipped_rows": skipped_rows,
+        "duplicates": duplicate_count,
+        "out_of_order": unsorted_count,
+        "invalid_ohlc": invalid_ohlc_count,
+        "date_from": f"{date_from.isoformat()}Z" if date_from else None,
+        "date_to": f"{date_to.isoformat()}Z" if date_to else None,
+        "size_mb": round(file_size_mb, 3),
+        "output_file": abs_output,
         "issues": issues,
     }
 
 
-def convert_parquet_to_standard(input_file, symbol, timeframe, output_file):
+def convert_parquet_to_standard(
+    input_file,
+    symbol,
+    timeframe,
+    output_file,
+    tz_label="UTC",
+    tz_offset_hours=0.0,
+    log_stream=sys.stdout,
+):
     """
-    Read an existing Parquet file with arbitrary schema and re-standardize it.
+    Read an existing Parquet file with arbitrary schema and re-standardize it atomically.
     """
     pf = pq.ParquetFile(input_file)
     schema = pf.schema_arrow
     col_names = schema.names
-    print(f"[*] Input Parquet columns: {col_names}")
+    print(f"[*] Input Parquet columns: {col_names}", file=log_stream)
 
     is_tick, mapping = map_columns(col_names)
-    print(f"[*] Detected format: {'TICK' if is_tick else 'OHLC'}")
+    print(f"[*] Detected format: {'TICK' if is_tick else 'OHLC'}", file=log_stream)
 
     target_schema = TICK_SCHEMA if is_tick else OHLC_SCHEMA
-    os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
-    writer = pq.ParquetWriter(output_file, target_schema, compression="snappy")
+    abs_output = os.path.abspath(output_file)
+    os.makedirs(os.path.dirname(abs_output), exist_ok=True)
+    temp_output = f"{abs_output}.part"
+    if os.path.exists(temp_output):
+        os.remove(temp_output)
+    writer = pq.ParquetWriter(temp_output, target_schema, compression="snappy")
 
-    ts_parser = TimestampParser()
+    ts_parser = TimestampParser(tz_offset_hours=tz_offset_hours)
     valid_rows = 0
     date_from = None
     date_to = None
 
-    for i in range(pf.num_row_groups):
+    try:
+      for i in range(pf.num_row_groups):
         table = pf.read_row_group(i)
         pydict = table.to_pydict()
         num_rows = table.num_rows
@@ -693,33 +804,53 @@ def convert_parquet_to_standard(input_file, symbol, timeframe, output_file):
             writer.write_table(out_tbl)
             valid_rows += len(batch_ts_ms)
 
-    writer.close()
-    file_size_mb = os.path.getsize(output_file) / (1024 * 1024) if os.path.exists(output_file) else 0
+      if valid_rows == 0:
+          raise ValueError(f"No valid rows could be parsed from Parquet file '{input_file}'.")
+      writer.close()
+      os.replace(temp_output, abs_output)
+    except Exception:
+      try:
+          writer.close()
+      except Exception:
+          pass
+      if os.path.exists(temp_output):
+          try:
+              os.remove(temp_output)
+          except OSError:
+              pass
+      raise
+    file_size_mb = os.path.getsize(abs_output) / (1024 * 1024) if os.path.exists(abs_output) else 0
 
-    print("=" * 60)
-    print("CONVERSION SUMMARY:")
-    print(f"  Symbol:       {symbol.upper()}")
-    print(f"  Total Rows:   {valid_rows:,}")
-    print(f"  Date Range:   {date_from.isoformat() if date_from else 'None'} -> {date_to.isoformat() if date_to else 'None'}")
-    print(f"  Output File:  {output_file} ({file_size_mb:.2f} MB)")
-    print("=" * 60)
+    print("=" * 60, file=log_stream)
+    print("CONVERSION SUMMARY:", file=log_stream)
+    print(f"  Symbol:       {symbol.upper()}", file=log_stream)
+    print(f"  Source TZ:    {tz_label} ({tz_offset_hours:+g}h -> UTC)", file=log_stream)
+    print(f"  Total Rows:   {valid_rows:,}", file=log_stream)
+    print(f"  Date Range:   {date_from.isoformat() if date_from else 'None'}Z -> {date_to.isoformat() if date_to else 'None'}Z", file=log_stream)
+    print(f"  Output File:  {abs_output} ({file_size_mb:.2f} MB)", file=log_stream)
+    print("=" * 60, file=log_stream)
 
     return {
         "ok": True,
         "symbol": symbol.upper(),
+        "timeframe": "Tick" if is_tick else timeframe.upper(),
         "is_tick": is_tick,
+        "source_tz": tz_label,
+        "tz_offset_hours": tz_offset_hours,
         "rows": valid_rows,
-        "date_from": date_from.isoformat() if date_from else None,
-        "date_to": date_to.isoformat() if date_to else None,
-        "output_file": output_file,
+        "date_from": f"{date_from.isoformat()}Z" if date_from else None,
+        "date_to": f"{date_to.isoformat()}Z" if date_to else None,
+        "size_mb": round(file_size_mb, 3),
+        "output_file": abs_output,
+        "issues": [],
     }
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Universal Market Data Converter (CSV/Parquet to Standardized ReplayFX Parquet)"
+        description="Universal Market Data Converter (CSV/CSV.GZ/Parquet to Standardized ReplayFX Parquet)"
     )
-    parser.add_argument("input_file", help="Path to input CSV or Parquet file")
+    parser.add_argument("input_file", help="Path to input CSV, CSV.GZ, or Parquet file")
     parser.add_argument("symbol", help="Trading symbol (e.g. EURUSD, NAS100, BTCUSD)")
     parser.add_argument(
         "--timeframe", "-t",
@@ -727,20 +858,43 @@ def main():
         help="Timeframe for OHLC data (e.g. M1, M5, H1, D1) or Tick for tick data. Default: M1"
     )
     parser.add_argument(
+        "--timezone", "--tz",
+        default="auto",
+        help="Source timezone for naive timestamps (auto, utc, wib, wita, wit, est, or offset like +7/-5). Default: auto"
+    )
+    parser.add_argument(
         "--output", "-o",
         default=None,
         help="Explicit output path. Default: server/data/market-data/{SYMBOL}_{TIMEFRAME}.parquet"
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit conversion summary as JSON on stdout (logs sent to stderr)"
+    )
 
     args = parser.parse_args()
+    log_stream = sys.stderr if args.json else sys.stdout
 
     input_file = os.path.abspath(args.input_file)
     if not os.path.exists(input_file):
-        print(f"[!] Error: Input file '{input_file}' does not exist.", file=sys.stderr)
+        err = f"Input file '{input_file}' does not exist."
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}))
+        else:
+            print(f"[!] Error: {err}", file=sys.stderr)
         sys.exit(1)
 
     sym = args.symbol.strip().upper()
     tf = args.timeframe.strip().upper()
+    try:
+        tz_label, tz_offset_hours = parse_timezone_arg(args.timezone, input_file)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(f"[!] Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     server_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     data_dir = os.path.join(server_dir, "data", "market-data")
@@ -754,17 +908,33 @@ def main():
         else:
             output_file = os.path.join(data_dir, f"{sym}_{tf}.parquet")
 
-    print(f"[*] Starting conversion for {sym}...")
-    print(f"    Input:  {input_file}")
-    print(f"    Output: {output_file}")
+    print(f"[*] Starting conversion for {sym}...", file=log_stream)
+    print(f"    Input:  {input_file}", file=log_stream)
+    print(f"    Output: {output_file}", file=log_stream)
 
     # Detect file type
-    is_pq = input_file.endswith(".parquet") or input_file.endswith(".pq")
+    is_pq = input_file.lower().endswith(".parquet") or input_file.lower().endswith(".pq")
 
-    if is_pq:
-        convert_parquet_to_standard(input_file, sym, tf, output_file)
-    else:
-        convert_csv_to_parquet(input_file, sym, tf, output_file)
+    try:
+        if is_pq:
+            summary = convert_parquet_to_standard(
+                input_file, sym, tf, output_file,
+                tz_label=tz_label, tz_offset_hours=tz_offset_hours, log_stream=log_stream,
+            )
+        else:
+            summary = convert_csv_to_parquet(
+                input_file, sym, tf, output_file,
+                tz_label=tz_label, tz_offset_hours=tz_offset_hours, log_stream=log_stream,
+            )
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(f"[!] Conversion failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.json:
+        print(json.dumps(summary))
 
 
 if __name__ == "__main__":
