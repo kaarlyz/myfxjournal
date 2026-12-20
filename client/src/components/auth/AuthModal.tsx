@@ -23,6 +23,7 @@ export default function AuthModal({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const { login, register } = useAuth();
@@ -33,15 +34,16 @@ export default function AuthModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setSuccessMessage('');
 
-    const cleanEmail = email.trim();
+    const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setError('Please provide a valid email address.');
       return;
     }
 
     if (password.length < 4) {
-      setError('Password/PIN minimal 4 karakter');
+      setError('Password minimal 4 karakter.');
       return;
     }
 
@@ -54,17 +56,21 @@ export default function AuthModal({
     try {
       if (mode === 'login') {
         await login({ email: cleanEmail, password });
+        if (onSuccess) {
+          onSuccess();
+        }
+        onClose();
+        navigate('/dashboard', { replace: true });
       } else {
         await register({ name: name.trim(), email: cleanEmail, password });
+        setMode('login');
+        setName('');
+        setEmail(cleanEmail);
+        setPassword('');
+        setSuccessMessage('Akun berhasil disimpan ke database! Silakan Sign In ulang dengan password kamu untuk verifikasi.');
       }
-
-      if (onSuccess) {
-        onSuccess();
-      }
-      onClose();
-      navigate('/dashboard', { replace: true });
-    } catch {
-      setError('Authentication failed. Please verify your credentials.');
+    } catch (err: any) {
+      setError(err?.message || 'Authentication failed. Please verify your credentials.');
     } finally {
       setIsSubmitting(false);
     }
@@ -73,15 +79,16 @@ export default function AuthModal({
   const handleQuickTestLogin = async () => {
     setIsSubmitting(true);
     setError('');
+    setSuccessMessage('');
     try {
-      await login({ email: 'operator@kafx.local', password: 'password123' });
+      await login({ email: 'operator@kafx.local', password: '1234' });
       if (onSuccess) {
         onSuccess();
       }
       onClose();
       navigate('/dashboard', { replace: true });
-    } catch {
-      setError('Quick login failed.');
+    } catch (err: any) {
+      setError(err?.message ? `Quick login failed: ${err.message}` : 'Quick login failed.');
     } finally {
       setIsSubmitting(false);
     }
@@ -132,6 +139,7 @@ export default function AuthModal({
               onClick={() => {
                 setMode('login');
                 setError('');
+                setSuccessMessage('');
               }}
               className={`py-2 text-xs font-mono font-black uppercase tracking-wider rounded border-2 border-[#121212] transition-all cursor-pointer ${
                 mode === 'login'
@@ -146,6 +154,7 @@ export default function AuthModal({
               onClick={() => {
                 setMode('register');
                 setError('');
+                setSuccessMessage('');
               }}
               className={`py-2 text-xs font-mono font-black uppercase tracking-wider rounded border-2 border-[#121212] transition-all cursor-pointer ${
                 mode === 'register'
@@ -233,6 +242,12 @@ export default function AuthModal({
               </div>
             </div>
 
+            {successMessage && (
+              <div className="p-2.5 bg-[#ECFDF5] border border-[#059669] rounded text-[11px] font-mono font-bold text-[#065F46] text-left">
+                {successMessage}
+              </div>
+            )}
+
             {error && (
               <div className="p-2 bg-[#FFF0F0] border border-[#DC2626] rounded text-[11px] font-mono font-bold text-[#DC2626] text-left">
                 {error}
@@ -247,7 +262,7 @@ export default function AuthModal({
                 whileTap={{ x: 4, y: 4, boxShadow: '0px 0px 0px 0px #10B981' }}
                 className="w-full py-3.5 bg-[#121212] hover:bg-[#262626] text-white border-2 border-[#121212] shadow-[5px_5px_0px_0px_#121212] font-mono font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer rounded transition-all"
               >
-                <span>{mode === 'login' ? 'ENTER DASHBOARD' : 'CREATE ACCOUNT & ENTER'}</span>
+                <span>{mode === 'login' ? 'ENTER DASHBOARD' : 'CREATE ACCOUNT'}</span>
                 <ArrowRight className="w-4 h-4" />
               </motion.button>
             </div>

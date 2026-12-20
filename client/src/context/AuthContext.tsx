@@ -47,34 +47,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const login = async ({ email, password }: { email: string; password?: string }) => {
-    // Authenticate with backend using PIN (passed as password)
-    const pin = password || email;
+    const cleanEmail = email.trim().toLowerCase();
     try {
       const res = await fetch(apiUrl('/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin }),
+        body: JSON.stringify({ email: cleanEmail, password: password || '' }),
       });
       const data = await res.json();
-      
+
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'PIN tidak valid');
+        throw new Error(data.error || 'Email atau password salah.');
       }
 
-      const derivedName = email.split('@')[0] || 'Operator';
+      const derivedName = cleanEmail.split('@')[0] || 'Operator';
       const formattedName = derivedName.charAt(0).toUpperCase() + derivedName.slice(1);
-      const user: User = {
-        id: 'usr_' + Date.now(),
-        name: formattedName,
-        email,
+      const authedUser: User = {
+        id: data.user?.id || 'usr_' + Date.now(),
+        name: data.user?.name || formattedName,
+        email: data.user?.email || cleanEmail,
       };
-      
-      setUser(user);
+
+      setUser(authedUser);
       setToken(data.token);
 
       localStorage.setItem(AUTH_TOKEN_KEY, data.token);
-      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
-      saveUserName(user.name);
+      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(authedUser));
+      saveUserName(authedUser.name);
       saveOnboardingCompleted(true);
     } catch (err: any) {
       console.error('Login failed:', err);
@@ -82,22 +81,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const register = async ({ name, email }: { name: string; email: string; password?: string }) => {
-    const cleanName = name.trim() || email.split('@')[0] || 'Operator';
-    const mockUser: User = {
-      id: 'usr_' + Math.random().toString(36).substring(2, 9),
-      name: cleanName,
-      email,
-    };
-    const mockToken = 'tok_' + Math.random().toString(36).substring(2, 15);
+  const register = async ({ name, email, password }: { name: string; email: string; password?: string }) => {
+    const cleanName = name.trim();
+    const cleanEmail = email.trim().toLowerCase();
+    try {
+      const res = await fetch(apiUrl('/auth/register'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: cleanName,
+          email: cleanEmail,
+          password: password || '',
+        }),
+      });
+      const data = await res.json();
 
-    setUser(mockUser);
-    setToken(mockToken);
-
-    localStorage.setItem(AUTH_TOKEN_KEY, mockToken);
-    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(mockUser));
-    saveUserName(mockUser.name);
-    saveOnboardingCompleted(true);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Pendaftaran akun gagal.');
+      }
+    } catch (err: any) {
+      console.error('Registration failed:', err);
+      throw err;
+    }
   };
 
   const logout = () => {

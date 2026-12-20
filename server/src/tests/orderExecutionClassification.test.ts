@@ -2,6 +2,7 @@ import {
   getEffectiveOrderType,
   getSymbolPriceTolerance,
   evaluatePendingOrderTrigger,
+  validateOrderPrices,
 } from '../services/backtestEngine';
 
 let pass = 0;
@@ -179,6 +180,52 @@ console.log('\n[REGRESSION: drag-to-pending]');
   assert('Drag BUY entry 3500 (market=4000, was MARKET) → BUY_LIMIT', r.orderType, 'BUY_LIMIT');
   assert('isPending = true', r.isPending, true);
 }
+
+// ---------------------------------------------------------------------------
+// SELL & BUY TP/SL validation (regression for SELL_STOP TP <= entryPrice bug)
+// ---------------------------------------------------------------------------
+console.log('\n[validateOrderPrices SELL/BUY TP & SL]');
+
+assert(
+  'MARKET_SELL valid when SL > Entry > TP',
+  validateOrderPrices('MARKET_SELL', 25000, 25000, 25050, 24900, 'NSXUSD').isValid,
+  true
+);
+assert(
+  'MARKET_SELL invalid when TP > Entry',
+  validateOrderPrices('MARKET_SELL', 25000, 25000, 25050, 25100, 'NSXUSD').isValid,
+  false
+);
+assert(
+  'SELL_LIMIT valid when Entry > Market and SL > Entry > TP',
+  validateOrderPrices('SELL_LIMIT', 25000, 25030, 25080, 24930, 'NSXUSD').isValid,
+  true
+);
+assert(
+  'SELL_LIMIT invalid when TP > Entry',
+  validateOrderPrices('SELL_LIMIT', 25000, 25030, 25080, 25060, 'NSXUSD').isValid,
+  false
+);
+assert(
+  'SELL_STOP valid when Entry < Market and SL > Entry > TP',
+  validateOrderPrices('SELL_STOP', 25000, 24970, 25020, 24870, 'NSXUSD').isValid,
+  true
+);
+assert(
+  'SELL_STOP invalid when TP >= Entry (like BUY)',
+  validateOrderPrices('SELL_STOP', 25000, 24970, 25020, 25050, 'NSXUSD').isValid,
+  false
+);
+assert(
+  'SELL_STOP invalid when TP === Entry',
+  validateOrderPrices('SELL_STOP', 25000, 24970, 25020, 24970, 'NSXUSD').isValid,
+  false
+);
+assert(
+  'BUY_LIMIT valid when Entry < Market and SL < Entry < TP',
+  validateOrderPrices('BUY_LIMIT', 25000, 24970, 24920, 25070, 'NSXUSD').isValid,
+  true
+);
 
 // ---------------------------------------------------------------------------
 console.log(`\n${'─'.repeat(50)}`);

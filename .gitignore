@@ -96,3 +96,7 @@ server/prisma/prisma/*.db-shm
 server/prisma/prisma/*.db-wal
 server/data/market-data/
 .agents/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class

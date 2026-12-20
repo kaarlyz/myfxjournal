@@ -22,6 +22,7 @@ import {
   getEffectiveOrderType,
   getSymbolPriceTolerance,
   evaluatePendingOrderTrigger,
+  validateOrderPrices,
   OrderExecutionType,
 } from '../services/backtestEngine';
 
@@ -421,6 +422,17 @@ router.get('/next-candle', async (req: Request, res: Response) => {
     // Fast-path: query high-speed Parquet DuckDB engine first
     const pqNext = await parquetProvider.getNextCandle({ symbol, timeframe: targetTF, afterTime });
     if (pqNext) {
+      const sessionIdParam = req.query.sessionId as string;
+      if (sessionIdParam && typeof sessionIdParam === 'string' && sessionIdParam !== 'undefined') {
+        try {
+          await prisma.manualBacktestSession.update({
+            where: { id: sessionIdParam },
+            data: { replayTime: new Date(pqNext.time) },
+          });
+        } catch (e) {
+          console.error('Error updating session replayTime on next-candle (Parquet):', e);
+        }
+      }
       return res.json({ ok: true, data: pqNext });
     }
 
@@ -1079,6 +1091,89 @@ router.post('/sessions/:id/trades/:tradeId/trigger', async (req: Request, res: R
 
     return res.json({ ok: true, data: updated });
   } catch (error: any) {
+    return res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// Modify SL / TP (and entryPrice if PENDING) on an OPEN or PENDING trade
+router.put('/sessions/:id/trades/:tradeId', async (req: Request, res: Response) => {
+  try {
+    const { id: sessionId, tradeId } = req.params;
+    if (!sessionId || sessionId === 'undefined' || !tradeId || tradeId === 'undefined') {
+      return res.status(400).json({ ok: false, error: 'Valid Session ID and Trade ID are required' });
+    }
+
+    const session = await prisma.manualBacktestSession.findUnique({ where: { id: sessionId } });
+    if (!session) {
+      return res.status(404).json({ ok: false, error: 'Session not found' });
+    }
+
+    const trade = await prisma.manualBacktestTrade.findUnique({ where: { id: tradeId } });
+    if (!trade || trade.sessionId !== sessionId) {
+      return res.status(404).json({ ok: false, error: 'Trade not found' });
+    }
+    if (trade.status === 'CLOSED') {
+      return res.status(409).json({ ok: false, error: 'Posisi yang sudah ditutup tidak dapat dimodifikasi.' });
+    }
+
+    const rawSL = req.body?.slPrice;
+    const rawTP = req.body?.tpPrice;
+    const rawEntry = req.body?.entryPrice;
+
+    const parseOptionalPrice = (val: unknown, fallback: number): number | null => {
+      if (val === undefined) return fallback;
+      if (val === null || val === '') return 0;
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0) return null;
+      return n;
+    };
+
+    const nextSL = parseOptionalPrice(rawSL, trade.slPrice);
+    const nextTP = parseOptionalPrice(rawTP, trade.tpPrice);
+    if (nextSL === null || nextTP === null) {
+      return res.status(400).json({ ok: false, error: 'Nilai SL/TP tidak valid.' });
+    }
+
+    let nextEntry = trade.entryPrice;
+    if (rawEntry !== undefined && trade.status === 'PENDING') {
+      const parsedEntry = Number(rawEntry);
+      if (!Number.isFinite(parsedEntry) || parsedEntry <= 0) {
+        return res.status(400).json({ ok: false, error: 'Harga Entry tidak valid.' });
+      }
+      nextEntry = parsedEntry;
+    }
+
+    const orderTypeForValidation = (
+      trade.status === 'OPEN'
+        ? (trade.side === 'LONG' ? 'MARKET_BUY' : 'MARKET_SELL')
+        : (trade.orderType as OrderExecutionType)
+    ) as OrderExecutionType;
+
+    // Pass currentPrice=0 to validate SL/TP relationship cleanly relative to target Entry
+    const validation = validateOrderPrices(
+      orderTypeForValidation,
+      0,
+      nextEntry,
+      nextSL,
+      nextTP,
+      session.symbol
+    );
+    if (!validation.isValid) {
+      return res.status(422).json({ ok: false, error: validation.error || 'Level SL/TP tidak valid untuk arah posisi.' });
+    }
+
+    const updated = await prisma.manualBacktestTrade.update({
+      where: { id: tradeId },
+      data: {
+        entryPrice: nextEntry,
+        slPrice: nextSL,
+        tpPrice: nextTP,
+      },
+    });
+
+    return res.json({ ok: true, data: updated });
+  } catch (error: any) {
+    console.error('Error modifying manual backtest trade:', error);
     return res.status(500).json({ ok: false, error: error.message });
   }
 });

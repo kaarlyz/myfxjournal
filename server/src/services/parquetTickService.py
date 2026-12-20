@@ -16,11 +16,21 @@ def _get_price_decimals(sym):
         return 3
     if any(x in s for x in ('BTC', 'ETH', 'SOL', 'BNB')):
         return 2
-    if any(x in s for x in ('NAS', 'SPX', 'US30', 'US500', 'DAX', 'USTEC', 'US100')):
+    if any(x in s for x in ('NSX', 'NAS', 'NDX', 'SPX', 'US30', 'US500', 'DAX', 'USTEC', 'US100')):
         return 2
     if any(x in s for x in ('WTI', 'BRENT', 'OIL', 'USOIL')):
         return 3
     return 5  # forex pairs default
+
+def _to_utc_iso(dt_val):
+    if dt_val is None:
+        return None
+    if hasattr(dt_val, 'tzinfo') and dt_val.tzinfo is not None:
+        dt_val = dt_val.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    iso = dt_val.isoformat() if hasattr(dt_val, 'isoformat') else str(dt_val)
+    if iso.endswith('Z') or '+' in iso:
+        return iso
+    return iso + 'Z'
 
 def resolve_parquet_file(symbol='XAUUSD', timeframe='M1'):
     server_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -335,6 +345,8 @@ def query_candles(symbol='XAUUSD', timeframe='M1', limit=None, before_time=None,
 
     where_sql = " AND ".join(where_clauses)
 
+    having_sql = f"HAVING candle_time > TIMESTAMP '{a_dt.isoformat()}'" if (a_dt and not (f_dt and t_dt)) else ""
+
     exact_tf_match = pq_file.upper().endswith(f'_{tf}.PARQUET')
     if is_pre_aggregated and exact_tf_match:
         query = f"""
@@ -373,6 +385,7 @@ def query_candles(symbol='XAUUSD', timeframe='M1', limit=None, before_time=None,
                 SUM(tick_volume) as tick_volume
             FROM filtered
             GROUP BY candle_time
+            {having_sql}
             ORDER BY candle_time {order_dir}
             LIMIT {int(limit_val)}
         """
@@ -397,6 +410,7 @@ def query_candles(symbol='XAUUSD', timeframe='M1', limit=None, before_time=None,
                 COUNT(*) as tick_volume
             FROM filtered
             GROUP BY candle_time
+            {having_sql}
             ORDER BY candle_time {order_dir}
             LIMIT {int(limit_val)}
         """
@@ -416,7 +430,7 @@ def query_candles(symbol='XAUUSD', timeframe='M1', limit=None, before_time=None,
     candles = []
     for r in rows:
         candles.append({
-            'time': r[0].isoformat() if hasattr(r[0], 'isoformat') else str(r[0]),
+            'time': _to_utc_iso(r[0]),
             'open': round(float(r[1]), price_decimals),
             'high': round(float(r[2]), price_decimals),
             'low': round(float(r[3]), price_decimals),
@@ -490,6 +504,11 @@ def get_next_candle(symbol='XAUUSD', timeframe='M1', after_time=None):
         """
     elif is_pre_aggregated and not exact_tf_match:
         bucket_expr = get_time_bucket_expr(tf)
+        # Push lower time bound into WHERE to avoid scanning/grouping the full multi-year dataset
+        lookback_ms = 3 * 86400 * 1000 if tf == 'D1' else 0
+        lower_ms = max(0, a_ms - lookback_ms)
+        lower_dt = datetime.datetime.fromtimestamp(lower_ms / 1000.0, tz=datetime.timezone.utc).replace(tzinfo=None)
+        lower_filter = f"timestamp_ms >= {lower_ms}" if has_ts_ms else f"{time_col} >= TIMESTAMP '{lower_dt.isoformat()}'"
         query = f"""
             WITH filtered AS (
                 SELECT 
@@ -500,7 +519,7 @@ def get_next_candle(symbol='XAUUSD', timeframe='M1', after_time=None):
                     close,
                     {vol_col} as tick_volume
                 FROM '{pq_file}'
-                WHERE open > 0
+                WHERE {lower_filter} AND open > 0
             )
             SELECT 
                 {bucket_expr} as candle_time,
@@ -545,7 +564,7 @@ def get_next_candle(symbol='XAUUSD', timeframe='M1', after_time=None):
         if r:
             price_decimals = _get_price_decimals(sym)
             candle = {
-                'time': r[0].isoformat() if hasattr(r[0], 'isoformat') else str(r[0]),
+                'time': _to_utc_iso(r[0]),
                 'open': round(float(r[1]), price_decimals),
                 'high': round(float(r[2]), price_decimals),
                 'low': round(float(r[3]), price_decimals),
@@ -626,7 +645,7 @@ def get_ticks(symbol='XAUUSD', from_time=None, to_time=None, limit=100000):
     price_decimals = _get_price_decimals(sym)
     ticks = []
     for r in rows:
-        t_iso = r[0].isoformat() if hasattr(r[0], 'isoformat') else str(r[0])
+        t_iso = _to_utc_iso(r[0])
         ticks.append({
             'time': t_iso,
             'bid': round(float(r[1]), price_decimals),

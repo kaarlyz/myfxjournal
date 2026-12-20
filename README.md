@@ -232,47 +232,73 @@ TWILIO_AUTH_TOKEN=your_token
 TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
 ```
 
-### 4. Panduan Menyiapkan Data Tick (ReplayFX)
+### 4. Panduan Menyiapkan Data Harga & Tick (ReplayFX)
 
-ReplayFX menggunakan engine DuckDB performa tinggi yang membaca langsung file `.parquet` (mampu membaca 700+ juta tick dalam <100 milidetik).
+ReplayFX menggunakan engine background **Python + DuckDB** yang membaca langsung file `.parquet` (mampu query jutaan bar/tick dalam hitungan milidetik) dengan auto-resampling otomatis ke `M5`, `M15`, `M30`, `H1`, `H4`, dan `D1`.
 
-#### Cara Cepat (3 Langkah Praktis):
+#### Langkah 1: Buat Python Virtual Environment (`.venv`) & Install Dependencies
 
-1. **Letakkan File Parquet**:
-   Simpan file data tick Anda di folder berikut:
+Agar library Python tidak bentrok dengan sistem OS (terutama di Linux modern yang memblokir `pip install` global / PEP 668), buat `.venv` di **root folder project** (`myfxjournal/`). Backend Node.js (`parquetDataProvider.ts`) **otomatis mendeteksi** `.venv/bin/python3` maupun `server/.venv/bin/python3`:
+
+```bash
+# 1. Pastikan berada di root project (mis. myfxjournal/)
+python3 -m venv .venv
+
+# 2. Aktifkan virtual environment
+source .venv/bin/activate        # Linux / macOS
+# .venv\Scripts\activate         # Windows PowerShell / CMD
+
+# 3. Install library wajib (duckdb untuk query cepat, pyarrow untuk konverter Parquet)
+pip install duckdb pyarrow
+```
+
+*(Opsional: jika Anda menggunakan binary Python di lokasi berbeda, set `PYTHON_BIN=/path/ke/python` di `server/.env`).*
+
+#### Langkah 2: Konversi Data CSV ke Format `.parquet`
+
+Jika Anda sudah memiliki file histori harga berformat **CSV** (misalnya export dari HistData, MetaTrader, Dukascopy, atau Tickstory) seperti `server/data/market-data/nsxusd-m1-bid-....csv`:
+
+Gunakan script konverter bawaan **`server/src/services/data_converter.py`** (jalankan saat `.venv` aktif):
+
+```bash
+# Untuk data OHLC M1 (contoh: NSXUSD)
+.venv/bin/python3 server/src/services/data_converter.py server/data/market-data/NAMA_FILE_ANDA.csv NSXUSD --timeframe M1
+
+# Untuk data Tick mentah (jika kolom CSV berisi Ask/Bid)
+.venv/bin/python3 server/src/services/data_converter.py server/data/market-data/NAMA_FILE_TICK.csv XAUUSD --timeframe Tick
+```
+
+Script di atas akan otomatis:
+1. Mendeteksi delimiter CSV (`,`, `;`, tab), header/tanpa header, serta format tanggal (`datetime`, `timestamp_ms`, dll.).
+2. Menstandarkan kolom ke skema ReplayFX (`dt`, `timestamp_ms`, `open`, `high`, `low`, `close`, `tickVolume` untuk OHLC; `timestamp_ms`, `ask`, `bid` untuk Tick).
+3. Menyimpan hasil akhir ke:
    ```text
-   server/data/market-data/XAUUSD_Tick_Parquet.parquet
+   server/data/market-data/{SYMBOL}_{TIMEFRAME}.parquet
    ```
-   *(Sistem otomatis mendeteksi file `.parquet` di folder ini tanpa perlu setting apapun di `.env`).*
+   Contoh: `server/data/market-data/NSXUSD_M1.parquet` atau `server/data/market-data/XAUUSD_Tick.parquet`.
 
-2. **Pastikan Python 3 & DuckDB Terpasang**:
-   ReplayFX menggunakan service background Python DuckDB untuk query instan. Cukup jalankan:
-   ```bash
-   pip install duckdb
-   ```
+> **Catatan Timezone:** Pastikan timestamp CSV Anda dalam UTC (atau standar `timestamp_ms` Unix) agar tampil akurat sebagai waktu lokal di chart (mis. WIB `UTC+7` di browser). Satu file `*_M1.parquet` sudah cukup untuk semua timeframe (`M1` s/d `D1`) karena backend otomatis melakukan resampling.
 
-3. **Mulai Replay**:
-   Jalankan aplikasi:
-   ```bash
-   npm run dev
-   ```
-   Buka `http://localhost:3000/backtest`, pilih instrumen (misalnya `XAUUSD`), lalu klik tombol **Chart Replay** atau **Jump to Date**.
+#### Langkah 3: Restart Server & Mulai Replay
+
+Jika server sudah terlanjur menyala sebelum konversi selesai, hentikan (`Ctrl+C`) lalu jalankan ulang agar katalog instrumen & daemon DuckDB memuat dataset baru:
+
+```bash
+npm run dev
+```
+
+Setelah itu buka `http://localhost:3000/backtest`, pilih instrumen (misalnya `NSXUSD` atau `XAUUSD`), lalu klik **Chart Replay** atau **Jump to Date**.
 
 ---
 
-#### 💡 Sumber Data Tick Gratis:
-- **QuantDataManager (Gratis & Direkomendasikan)**: Download histori tick Dukascopy (XAUUSD, EURUSD, GBPUSD, dll.) dari tahun 2003 sampai sekarang.
-- **MetaTrader 5**: Buka menu `View -> Symbols -> Bar/Ticks`, lalu klik tombol `Export Ticks`.
-- **Tickstory**: Export tick data Dukascopy ke format Parquet atau CSV.
-
-#### 💡 Jika Data Anda Masih Berbentuk CSV:
-Cukup konversikan file CSV tick menjadi file Parquet dengan 1 baris perintah terminal:
-```bash
-python -c "import duckdb; duckdb.query(\"COPY (SELECT DateTime, Bid, Volume FROM read_csv_auto('file_tick_anda.csv')) TO 'server/data/market-data/XAUUSD_Tick_Parquet.parquet' (FORMAT PARQUET)\")"
-```
+#### 💡 Sumber Data Harga & Tick Gratis:
+- **HistData.com**: Histori M1 CSV untuk Forex & Indeks (`NSXUSD`, `XAUUSD`, `EURUSD`, dll.).
+- **QuantDataManager (Gratis & Direkomendasikan)**: Download histori tick Dukascopy dari tahun 2003 sampai sekarang.
+- **MetaTrader 5**: Buka menu `View -> Symbols -> Bar/Ticks`, lalu klik `Export Bars` atau `Export Ticks`.
+- **Tickstory**: Export data Dukascopy ke format Parquet atau CSV.
 
 #### 💡 Lokasi File Kustom (Opsional):
-Jika Anda ingin meletakkan file `.parquet` di folder lain di luar project, Anda dapat menentukan lokasinya di file `server/.env`:
+Jika Anda meletakkan file `.parquet` di folder lain di luar project, tentukan lokasinya di file `server/.env`:
 ```env
 # server/.env
 PARQUET_TICK_PATH="/path/ke/file_anda.parquet"

@@ -78,6 +78,7 @@ export interface OrderPanelProps {
     riskAmount: number;
   }) => void;
   onCloseTrade: (tradeId: string) => void;
+  onModifyTrade?: (tradeId: string, updates: { slPrice?: number; tpPrice?: number }) => Promise<void> | void;
   intrabarWarning?: string | null;
   isSubmitting?: boolean;
   appMode?: AppMode;
@@ -116,6 +117,7 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     onOpenTrade,
     onPlaceOrder,
     onCloseTrade,
+    onModifyTrade,
     intrabarWarning,
     isSubmitting = false,
     onPlannedTradeChange,
@@ -157,6 +159,10 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
   const [rrInputStr, setRrInputStr] = useState<string>('2');
   const [riskInputStr, setRiskInputStr] = useState<string>(String(riskPercent));
   const [showChartPlannedLines, setShowChartPlannedLines] = useState<boolean>(false);
+  const [isEditingActiveTrade, setIsEditingActiveTrade] = useState<boolean>(false);
+  const [editActiveSlStr, setEditActiveSlStr] = useState<string>('');
+  const [editActiveTpStr, setEditActiveTpStr] = useState<string>('');
+  const [isSavingActiveTrade, setIsSavingActiveTrade] = useState<boolean>(false);
 
   // Dynamic Effective Order Classification
   const parsedEntryNum = parseFloat(entryPriceStr) || currentPrice;
@@ -200,10 +206,16 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
   useEffect(() => {
     if (selectedSideOverride) {
       const newDir: OrderDirection = selectedSideOverride === 'LONG' ? 'BUY' : 'SELL';
-      setOrderDirection(newDir);
-      if (slPriceStr && tpPriceStr) {
-        const baseEntry = orderCategory === 'MARKET' ? currentPrice : (parseFloat(entryPriceStr) || currentPrice);
-        resetLevelsForPrice(baseEntry, newDir, selectedRR);
+      if (newDir !== orderDirection) {
+        setOrderDirection(newDir);
+        const hasControlledSL = controlledSlPrice !== undefined && controlledSlPrice !== null && controlledSlPrice > 0;
+        const hasControlledTP = controlledTpPrice !== undefined && controlledTpPrice !== null && controlledTpPrice > 0;
+        if (!hasControlledSL && !hasControlledTP && (slPriceStr || tpPriceStr)) {
+          const baseEntry = orderCategory === 'MARKET'
+            ? currentPrice
+            : (controlledEntryPrice && controlledEntryPrice > 0 ? controlledEntryPrice : (parseFloat(entryPriceStr) || currentPrice));
+          syncExistingLevelsForPrice(baseEntry, newDir, selectedRR);
+        }
       }
     }
   }, [selectedSideOverride]);
@@ -256,17 +268,20 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     if (baseEntry <= 0) return;
     const { slDistance } = calculateAdaptiveOffsets(candles || [], currentPrice > 0 ? currentPrice : baseEntry, symbol);
     const side: TradeSide = direction === 'BUY' ? 'LONG' : 'SHORT';
-    if (direction === 'BUY') {
-      const sl = roundPrice(baseEntry - slDistance);
-      const tp = calculateTPFromRR(side, baseEntry, sl, rr);
-      setSlPriceStr(formatPrice(sl));
-      setTpPriceStr(formatPrice(tp));
-    } else {
-      const sl = roundPrice(baseEntry + slDistance);
-      const tp = calculateTPFromRR(side, baseEntry, sl, rr);
-      setSlPriceStr(formatPrice(sl));
-      setTpPriceStr(formatPrice(tp));
-    }
+    const sl = roundPrice(direction === 'BUY' ? baseEntry - slDistance : baseEntry + slDistance);
+    const tp = calculateTPFromRR(side, baseEntry, sl, rr);
+    setSlPriceStr(formatPrice(sl));
+    setTpPriceStr(formatPrice(tp));
+  };
+
+  // Update whichever of SL/TP is already present so switching BUY <-> SELL never leaves inverted levels
+  const syncExistingLevelsForPrice = (baseEntry: number, direction: OrderDirection, rr: number) => {
+    if (baseEntry <= 0 || (!slPriceStr && !tpPriceStr)) return;
+    const { slDistance } = calculateAdaptiveOffsets(candles || [], currentPrice > 0 ? currentPrice : baseEntry, symbol);
+    const side: TradeSide = direction === 'BUY' ? 'LONG' : 'SHORT';
+    const sl = roundPrice(direction === 'BUY' ? baseEntry - slDistance : baseEntry + slDistance);
+    if (slPriceStr) setSlPriceStr(formatPrice(sl));
+    if (tpPriceStr) setTpPriceStr(formatPrice(calculateTPFromRR(side, baseEntry, sl, rr)));
   };
 
   // Switch Order Category
@@ -275,25 +290,19 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     const { pendingOffset } = calculateAdaptiveOffsets(candles || [], currentPrice, symbol);
     if (cat === 'MARKET') {
       setEntryPriceStr(currentPrice > 0 ? formatPrice(currentPrice) : '');
-      if (slPriceStr && tpPriceStr) {
-        resetLevelsForPrice(currentPrice, orderDirection, selectedRR);
-      }
+      syncExistingLevelsForPrice(currentPrice, orderDirection, selectedRR);
     } else if (cat === 'LIMIT') {
       // For Limit: Buy Limit < current, Sell Limit > current
       const limitEntry = orderDirection === 'BUY' ? currentPrice - pendingOffset : currentPrice + pendingOffset;
       const roundedEntry = roundPrice(limitEntry);
       setEntryPriceStr(formatPrice(roundedEntry));
-      if (slPriceStr && tpPriceStr) {
-        resetLevelsForPrice(roundedEntry, orderDirection, selectedRR);
-      }
+      syncExistingLevelsForPrice(roundedEntry, orderDirection, selectedRR);
     } else if (cat === 'STOP') {
       // For Stop: Buy Stop > current, Sell Stop < current
       const stopEntry = orderDirection === 'BUY' ? currentPrice + pendingOffset : currentPrice - pendingOffset;
       const roundedEntry = roundPrice(stopEntry);
       setEntryPriceStr(formatPrice(roundedEntry));
-      if (slPriceStr && tpPriceStr) {
-        resetLevelsForPrice(stopEntry, orderDirection, selectedRR);
-      }
+      syncExistingLevelsForPrice(roundedEntry, orderDirection, selectedRR);
     }
   };
 
@@ -303,9 +312,7 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     onSideChange?.(dir === 'BUY' ? 'LONG' : 'SHORT');
 
     if (orderCategory === 'MARKET') {
-      if (slPriceStr && tpPriceStr) {
-        resetLevelsForPrice(currentPrice, dir, selectedRR);
-      }
+      syncExistingLevelsForPrice(currentPrice, dir, selectedRR);
     } else {
       // For pending orders, flip the entry level across market price so it stays valid
       const { pendingOffset } = calculateAdaptiveOffsets(candles || [], currentPrice, symbol);
@@ -314,9 +321,7 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
         : (dir === 'BUY' ? currentPrice + pendingOffset : currentPrice - pendingOffset);
       const roundedEntry = roundPrice(newEntry);
       setEntryPriceStr(formatPrice(roundedEntry));
-      if (slPriceStr && tpPriceStr) {
-        resetLevelsForPrice(roundedEntry, dir, selectedRR);
-      }
+      syncExistingLevelsForPrice(roundedEntry, dir, selectedRR);
     }
   };
 
@@ -597,6 +602,42 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
 
   // Active Trade calculations (if OPEN)
   const isTradeOpen = activeTrade && activeTrade.status === 'OPEN';
+  useEffect(() => {
+    if (!activeTrade || activeTrade.status !== 'OPEN') {
+      setIsEditingActiveTrade(false);
+      return;
+    }
+    setEditActiveSlStr(activeTrade.slPrice > 0 ? formatPrice(activeTrade.slPrice) : '');
+    setEditActiveTpStr(activeTrade.tpPrice > 0 ? formatPrice(activeTrade.tpPrice) : '');
+  }, [activeTrade?.id, activeTrade?.slPrice, activeTrade?.tpPrice, activeTrade?.status, priceDecimals]);
+
+  const parsedEditActiveSL = parseFloat(editActiveSlStr) || 0;
+  const parsedEditActiveTP = parseFloat(editActiveTpStr) || 0;
+  const activeTradeEditValidation = isTradeOpen
+    ? validateOrderPrices(
+        activeTrade.side === 'LONG' ? 'MARKET_BUY' : 'MARKET_SELL',
+        0,
+        activeTrade.entryPrice,
+        parsedEditActiveSL,
+        parsedEditActiveTP,
+        symbol
+      )
+    : { isValid: true };
+
+  const handleSaveActiveTradeEdit = async () => {
+    if (!activeTrade || !onModifyTrade || !activeTradeEditValidation.isValid) return;
+    setIsSavingActiveTrade(true);
+    try {
+      await onModifyTrade(activeTrade.id, {
+        slPrice: parsedEditActiveSL,
+        tpPrice: parsedEditActiveTP,
+      });
+      setIsEditingActiveTrade(false);
+    } finally {
+      setIsSavingActiveTrade(false);
+    }
+  };
+
   const livePnl =
     isTradeOpen && currentPrice > 0
       ? calculatePnL(activeTrade.side, activeTrade.entryPrice, currentPrice, activeTrade.volume, contractSize)
@@ -681,19 +722,130 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
                 <div className="text-[#717182] text-[10px] font-bold uppercase">Entry</div>
                 <div className="font-extrabold text-[#121212]">{formatPrice(activeTrade.entryPrice)}</div>
               </div>
-              <div className="bg-white p-1.5 rounded border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
-                <div className="text-[#717182] text-[10px] font-bold uppercase">SL</div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onModifyTrade) {
+                    setEditActiveSlStr(activeTrade.slPrice > 0 ? formatPrice(activeTrade.slPrice) : '');
+                    setEditActiveTpStr(activeTrade.tpPrice > 0 ? formatPrice(activeTrade.tpPrice) : '');
+                    setIsEditingActiveTrade((prev) => !prev);
+                  }
+                }}
+                title={onModifyTrade ? 'Klik untuk ubah Stop Loss' : undefined}
+                className="bg-white hover:bg-[#FFF0F0] p-1.5 rounded border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] transition-colors cursor-pointer"
+              >
+                <div className="text-[#717182] text-[10px] font-bold uppercase flex items-center justify-center gap-0.5">
+                  <span>SL</span>
+                  {onModifyTrade && <Edit3 className="w-2.5 h-2.5 text-[#1040C0]" />}
+                </div>
                 <div className="font-extrabold text-[#DC2626]">
                   {activeTrade.slPrice > 0 ? formatPrice(activeTrade.slPrice) : '--'}
                 </div>
-              </div>
-              <div className="bg-white p-1.5 rounded border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
-                <div className="text-[#717182] text-[10px] font-bold uppercase">TP</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onModifyTrade) {
+                    setEditActiveSlStr(activeTrade.slPrice > 0 ? formatPrice(activeTrade.slPrice) : '');
+                    setEditActiveTpStr(activeTrade.tpPrice > 0 ? formatPrice(activeTrade.tpPrice) : '');
+                    setIsEditingActiveTrade((prev) => !prev);
+                  }
+                }}
+                title={onModifyTrade ? 'Klik untuk ubah Take Profit' : undefined}
+                className="bg-white hover:bg-[#F0FFF8] p-1.5 rounded border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] transition-colors cursor-pointer"
+              >
+                <div className="text-[#717182] text-[10px] font-bold uppercase flex items-center justify-center gap-0.5">
+                  <span>TP</span>
+                  {onModifyTrade && <Edit3 className="w-2.5 h-2.5 text-[#1040C0]" />}
+                </div>
                 <div className="font-extrabold text-[#059669]">
                   {activeTrade.tpPrice > 0 ? formatPrice(activeTrade.tpPrice) : '--'}
                 </div>
-              </div>
+              </button>
             </div>
+
+            {onModifyTrade && !isEditingActiveTrade && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditActiveSlStr(activeTrade.slPrice > 0 ? formatPrice(activeTrade.slPrice) : '');
+                  setEditActiveTpStr(activeTrade.tpPrice > 0 ? formatPrice(activeTrade.tpPrice) : '');
+                  setIsEditingActiveTrade(true);
+                }}
+                className="w-full min-h-[36px] py-1.5 px-3 bg-[#EBF2FF] hover:bg-[#D6E4FF] text-[#1040C0] font-mono font-black text-xs uppercase tracking-wider rounded-lg flex items-center justify-center gap-1.5 border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer transition-all"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>Modify Order (Ubah SL / TP)</span>
+              </button>
+            )}
+
+            {onModifyTrade && isEditingActiveTrade && (
+              <div className="p-2.5 bg-white border-2 border-[#121212] rounded-lg space-y-2 shadow-[2px_2px_0px_0px_#121212]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-[#1040C0]">
+                    Modify Posisi #{activeTrade.id.slice(0, 6)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditActiveSlStr(formatPrice(activeTrade.entryPrice))}
+                    className="px-1.5 py-0.5 text-[10px] font-mono font-bold bg-[#FFFDEB] border border-[#121212] rounded hover:bg-[#FEF3C7] cursor-pointer"
+                    title="Geser Stop Loss ke harga Entry (Break Even)"
+                  >
+                    SL → BE
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[9px] font-black uppercase text-[#DC2626] mb-0.5">
+                      SL Baru
+                    </label>
+                    <input
+                      type="number"
+                      step={priceStep}
+                      value={editActiveSlStr}
+                      onChange={(e) => setEditActiveSlStr(e.target.value)}
+                      placeholder="0 (kosong)"
+                      className="w-full bg-[#FFF0F0] border-2 border-[#121212] rounded px-2 py-1 text-xs font-mono font-bold text-[#121212] outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[9px] font-black uppercase text-[#059669] mb-0.5">
+                      TP Baru
+                    </label>
+                    <input
+                      type="number"
+                      step={priceStep}
+                      value={editActiveTpStr}
+                      onChange={(e) => setEditActiveTpStr(e.target.value)}
+                      placeholder="0 (kosong)"
+                      className="w-full bg-[#F0FFF8] border-2 border-[#121212] rounded px-2 py-1 text-xs font-mono font-bold text-[#121212] outline-none"
+                    />
+                  </div>
+                </div>
+                {!activeTradeEditValidation.isValid && (
+                  <div className="p-1.5 bg-[#FDECEC] border border-[#DC2626] rounded text-[10px] text-[#DC2626] font-bold leading-tight">
+                    {activeTradeEditValidation.error}
+                  </div>
+                )}
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingActiveTrade(false)}
+                    className="flex-1 py-1.5 bg-white hover:bg-slate-100 border-2 border-[#121212] rounded font-mono font-bold text-xs text-[#121212] cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!activeTradeEditValidation.isValid || isSavingActiveTrade}
+                    onClick={handleSaveActiveTradeEdit}
+                    className="flex-1 py-1.5 bg-[#059669] hover:bg-[#047857] disabled:bg-slate-300 disabled:text-slate-500 text-white border-2 border-[#121212] rounded font-mono font-black text-xs cursor-pointer"
+                  >
+                    {isSavingActiveTrade ? 'Menyimpan...' : 'Simpan SL/TP'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Live Floating PnL and RR */}
             <div className="flex items-center justify-between font-mono bg-white px-3 py-2 rounded border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212]">

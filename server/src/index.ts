@@ -25,7 +25,7 @@ import eaControlRouter from './routes/ea-control';
 import mt5SyncRouter from './routes/mt5-sync';
 import backtestRouter from './routes/backtest';
 import aiRouter from './routes/ai';
-import authRouter from './routes/auth';
+import authRouter, { ensureDemoUser } from './routes/auth';
 import { requireWebAuth } from './middleware/auth';
 import { logIntegration } from './utils/logger';
 
@@ -68,6 +68,7 @@ app.use('/api', (req, res, next) => {
   const publicPaths = [
     '/health',
     '/auth/login',
+    '/auth/register',
     '/webhook', // Legacy webhook
     '/tradingview/webhook', // TV Webhook
     '/tradingview/test-event' // TV Webhook test
@@ -162,6 +163,8 @@ async function startServer() {
     // Check DB Connection
     await prisma.$connect();
     console.log('Database SQLite berhasil terhubung via Prisma.');
+
+    await ensureDemoUser();
 
     // Seed default settings if database is empty
     const settingsCount = await prisma.systemSetting.count();

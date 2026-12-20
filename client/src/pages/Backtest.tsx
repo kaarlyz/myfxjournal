@@ -428,6 +428,11 @@ export default function Backtest() {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
 
+  const stopPlayback = useCallback(() => {
+    isPlayingRef.current = false;
+    setIsPlaying(false);
+  }, []);
+
   const speedRef = useRef<number>(speed);
   useEffect(() => {
     speedRef.current = speed;
@@ -446,10 +451,13 @@ export default function Backtest() {
   const candleBufferRef = useRef<ChartCandle[]>([]);
   const isPrefetchingRef = useRef<boolean>(false);
   const prefetchSeqRef = useRef<number>(0);
+  const hasReachedDatasetEndRef = useRef<boolean>(false);
 
   const clearCandleBuffer = useCallback(() => {
     prefetchSeqRef.current++;
     candleBufferRef.current = [];
+    hasReachedDatasetEndRef.current = false;
+    isSteppingRef.current = false;
   }, []);
 
   const [activeToast, setActiveToast] = useState<TradeToastItem | null>(null);
@@ -619,7 +627,11 @@ export default function Backtest() {
       );
       const json = await res.json();
       if (json.ok && json.data && json.data.candles.length > 0) {
+        const expectedFirstMs = new Date(earliest.time).getTime();
         setCandles((prev) => {
+          if (prev.length === 0 || new Date(prev[0].time).getTime() !== expectedFirstMs) {
+            return prev;
+          }
           const existingTimes = new Set(prev.map((c) => new Date(c.time).getTime()));
           const uniqueOlder = json.data.candles.filter(
             (c: ChartCandle) => !existingTimes.has(new Date(c.time).getTime())
@@ -700,7 +712,7 @@ export default function Backtest() {
         }
       } else if (appMode === 'replay') {
         // Keep replay session, trades, and position intact!
-        setIsPlaying(false);
+        stopPlayback();
         const currentTargetTime = replayTime || (candles.length > 0 ? new Date(candles[candles.length - 1].time) : replayStartTime);
         if (!currentTargetTime) return;
 
@@ -761,7 +773,7 @@ export default function Backtest() {
     const reqSeq = ++candleRequestSeqRef.current;
 
     setLoading(true);
-    setIsPlaying(false);
+    stopPlayback();
     setError(null);
     setFollowReplay(true);
     try {
@@ -821,7 +833,7 @@ export default function Backtest() {
   const handleActivateBarReplay = () => {
     setAppMode('selecting');
     setSelectionTime(null);
-    setIsPlaying(false);
+    stopPlayback();
   };
 
   // ── 5. User confirms replay start from selection cursor ──
@@ -855,7 +867,7 @@ export default function Backtest() {
       localStorage.removeItem(SESSION_STORAGE_KEY);
     } catch (_) {}
     setAppMode('analysis');
-    setIsPlaying(false);
+    stopPlayback();
     setSessionId(null);
     setTrades([]);
     setIntrabarWarning(null);
@@ -1068,9 +1080,11 @@ export default function Backtest() {
 
   // ── Client-Side Pre-Buffered Candle Engine ──
   const prefetchFutureCandles = useCallback(async (afterTime: string) => {
-    if (isPrefetchingRef.current) return;
+    if (isPrefetchingRef.current || hasReachedDatasetEndRef.current) return;
     isPrefetchingRef.current = true;
     const seq = prefetchSeqRef.current;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
       const prov = getProviderForSymbol(symbol);
       const sessionParam = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '';
@@ -1078,8 +1092,9 @@ export default function Backtest() {
       const batchSize = timeframe === 'D1' ? 30 : timeframe === 'H4' ? 60 : timeframe === 'H1' ? 120 : 300;
       const res = await fetch(
         apiUrl(`/backtest/candles?symbol=${symbol}&timeframe=${timeframe}&provider=${prov}&afterTime=${encodeURIComponent(afterTime)}&limit=${batchSize}${sessionParam}`),
-        { headers: defaultHeaders() }
+        { signal: controller.signal, headers: defaultHeaders() }
       );
+      if (!res.ok) return;
       const json = await res.json();
       if (prefetchSeqRef.current !== seq) return;
       if (json.ok && json.data && Array.isArray(json.data.candles)) {
@@ -1090,9 +1105,12 @@ export default function Backtest() {
           candleBufferRef.current = [...candleBufferRef.current, ...filtered];
         }
       }
-    } catch (err) {
-      console.error('Prefetch candles error:', err);
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.error('Prefetch candles error:', err);
+      }
     } finally {
+      clearTimeout(timeoutId);
       if (prefetchSeqRef.current === seq) {
         isPrefetchingRef.current = false;
       }
@@ -1100,9 +1118,9 @@ export default function Backtest() {
   }, [symbol, timeframe, sessionId, getProviderForSymbol]);
 
   // ── 9. Sequential Step Forward Engine (Evaluates Active Trade) ──
-  const stepForward = useCallback(async () => {
+  const stepForward = useCallback(async (): Promise<'STEPPED' | 'END' | 'SKIPPED' | 'ERROR'> => {
     const currentCandles = candlesRef.current;
-    if (currentCandles.length === 0 || appMode !== 'replay' || isSteppingRef.current) return;
+    if (currentCandles.length === 0 || appMode !== 'replay' || isSteppingRef.current) return 'SKIPPED';
     isSteppingRef.current = true;
     const lastCandle = currentCandles[currentCandles.length - 1];
     const lastTime = new Date(lastCandle.time).toISOString();
@@ -1122,7 +1140,11 @@ export default function Backtest() {
 
       // Background prefetch when buffer drops below threshold (adaptive per timeframe)
       const refillThreshold = timeframe === 'D1' ? 10 : timeframe === 'H4' ? 20 : 50;
-      if (candleBufferRef.current.length < refillThreshold && !isPrefetchingRef.current) {
+      if (
+        candleBufferRef.current.length < refillThreshold &&
+        !isPrefetchingRef.current &&
+        !hasReachedDatasetEndRef.current
+      ) {
         const prefetchStartTime = candleBufferRef.current.length > 0
           ? new Date(candleBufferRef.current[candleBufferRef.current.length - 1].time).toISOString()
           : lastTime;
@@ -1135,20 +1157,41 @@ export default function Backtest() {
       } else {
         const prov = getProviderForSymbol(symbol);
         const sessionParam = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '';
-        const res = await fetch(
-          apiUrl(`/backtest/next-candle?symbol=${symbol}&timeframe=${timeframe}&provider=${prov}&afterTime=${encodeURIComponent(lastTime)}${sessionParam}`),
-          { headers: defaultHeaders() }
-        );
-        const json = await res.json();
-        if (!json.ok || !json.data) {
-          setIsPlaying(false);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 12000);
+        let json: any;
+        try {
+          const res = await fetch(
+            apiUrl(`/backtest/next-candle?symbol=${symbol}&timeframe=${timeframe}&provider=${prov}&afterTime=${encodeURIComponent(lastTime)}${sessionParam}`),
+            { signal: controller.signal, headers: defaultHeaders() }
+          );
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          json = await res.json();
+        } finally {
+          clearTimeout(timeoutId);
+        }
+        if (!json.ok) {
+          stopPlayback();
+          showToast({
+            kind: 'ERROR',
+            symbol,
+            title: 'REPLAY GAGAL',
+            message: json.error || 'Gagal mengambil candle berikutnya.',
+          });
+          return 'ERROR';
+        }
+        if (!json.data) {
+          hasReachedDatasetEndRef.current = true;
+          stopPlayback();
           showToast({
             kind: 'INFO',
             symbol,
             title: 'AKHIR DATASET',
-            message: 'Telah mencapai akhir data historis yang tersedia.',
+            message: 'Telah mencapai akhir data historis. Gunakan Jump untuk memilih tanggal lebih awal.',
           });
-          return;
+          return 'END';
         }
         nextCandle = json.data;
       }
@@ -1297,13 +1340,15 @@ export default function Backtest() {
           }
         }
       }
+      return 'STEPPED';
     } catch (err) {
       console.error('Step forward error:', err);
-      setIsPlaying(false);
+      stopPlayback();
+      return 'ERROR';
     } finally {
       isSteppingRef.current = false;
     }
-  }, [timeframe, symbol, sessionId, appMode, showToast, getProviderForSymbol, prefetchFutureCandles]);
+  }, [timeframe, symbol, sessionId, appMode, showToast, getProviderForSymbol, prefetchFutureCandles, stopPlayback]);
 
   // ── 10. Step Back Engine ──
   const stepBack = useCallback(() => {
@@ -1325,6 +1370,26 @@ export default function Backtest() {
     });
   }, [appMode, sessionId, clearCandleBuffer]);
 
+  const togglePlayback = useCallback(() => {
+    if (appMode !== 'replay' || loading) return;
+    if (isPlayingRef.current) {
+      stopPlayback();
+      return;
+    }
+    if (hasReachedDatasetEndRef.current && candleBufferRef.current.length === 0) {
+      showToast({
+        kind: 'INFO',
+        symbol,
+        title: 'AKHIR DATASET',
+        message: 'Sudah di akhir data historis. Gunakan Jump untuk memilih tanggal lebih awal.',
+      });
+      return;
+    }
+    isSteppingRef.current = false;
+    isPlayingRef.current = true;
+    setIsPlaying(true);
+  }, [appMode, loading, stopPlayback, showToast, symbol]);
+
   // ── 11. Replay Loop ──
   useEffect(() => {
     if (!isPlaying || appMode !== 'replay') return;
@@ -1333,17 +1398,25 @@ export default function Backtest() {
 
     const tick = () => {
       if (isCancelled || !isPlayingRef.current || appMode !== 'replay') return;
-      void stepForward().finally(() => {
-        if (isCancelled || !isPlayingRef.current || appMode !== 'replay') return;
+      void stepForward().then((status) => {
+        if (
+          isCancelled ||
+          !isPlayingRef.current ||
+          appMode !== 'replay' ||
+          status === 'END' ||
+          status === 'ERROR' ||
+          hasReachedDatasetEndRef.current
+        ) {
+          return;
+        }
         const curSpeed = speedRef.current;
         const intervalMs = curSpeed === 10 ? 30 : curSpeed === 5 ? 80 : Math.max(100, 1000 / curSpeed);
         timer = setTimeout(tick, intervalMs);
       });
     };
 
-    const curSpeed = speedRef.current;
-    const initialMs = curSpeed === 10 ? 30 : curSpeed === 5 ? 80 : Math.max(100, 1000 / curSpeed);
-    timer = setTimeout(tick, initialMs);
+    // Start promptly (~50ms) so clicking Play responds immediately
+    timer = setTimeout(tick, 50);
 
     return () => {
       isCancelled = true;
@@ -1527,6 +1600,49 @@ export default function Backtest() {
     }
   };
 
+  // ── 13b. Modify Active Trade SL / TP ──
+  const handleModifyActiveTrade = useCallback(async (
+    tradeId: string,
+    updates: { slPrice?: number; tpPrice?: number }
+  ) => {
+    if (!sessionId || !tradeId || isSubmittingTrade) return;
+    setIsSubmittingTrade(true);
+    try {
+      const res = await apiFetch(apiUrl(`/backtest/sessions/${sessionId}/trades/${tradeId}`), {
+        method: 'PUT',
+        headers: defaultHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(updates),
+      });
+      const json = await res.json();
+      if (!json.ok || !json.data) {
+        throw new Error(json.error || 'Gagal memperbarui SL/TP posisi.');
+      }
+      const updated = json.data;
+      setTrades((prev) =>
+        prev.map((t) =>
+          t.id === updated.id
+            ? { ...t, slPrice: updated.slPrice, tpPrice: updated.tpPrice }
+            : t
+        )
+      );
+      showToast({
+        kind: 'INFO',
+        symbol,
+        title: 'POSISI DIPERBARUI',
+        message: `SL: ${updated.slPrice > 0 ? `$${updated.slPrice.toFixed(2)}` : '--'} | TP: ${updated.tpPrice > 0 ? `$${updated.tpPrice.toFixed(2)}` : '--'}`,
+      });
+    } catch (err: any) {
+      showToast({
+        kind: 'ERROR',
+        title: 'GAGAL MODIFY ORDER',
+        message: err?.message || 'Gagal menyimpan perubahan SL/TP.',
+      });
+      throw err;
+    } finally {
+      setIsSubmittingTrade(false);
+    }
+  }, [sessionId, isSubmittingTrade, showToast, symbol]);
+
   // ── 13c. Sync & Open in Main Dashboard ──
   const handleOpenDashboard = async () => {
     if (!sessionId) {
@@ -1609,7 +1725,7 @@ export default function Backtest() {
 
       if (e.code === 'Space') {
         e.preventDefault();
-        if (appMode === 'replay') setIsPlaying((prev) => !prev);
+        if (appMode === 'replay') togglePlayback();
       } else if (e.code === 'ArrowRight' || (e.shiftKey && e.key === 'Tab') || e.code === 'KeyD' || e.key === 'd' || e.key === 'D') {
         e.preventDefault();
         if (appMode === 'replay') stepForward();
@@ -1643,7 +1759,7 @@ export default function Backtest() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stepForward, stepBack, isFullscreen, selectedDrawingId, followReplay, appMode, drawings]);
+  }, [stepForward, stepBack, togglePlayback, isFullscreen, selectedDrawingId, followReplay, appMode, drawings]);
 
   // Current market price from latest visible candle
   const currentPrice = candles.length > 0 ? candles[candles.length - 1].close : 0;
@@ -2054,7 +2170,7 @@ export default function Backtest() {
       setAutoPilotStatusLog(`🤖 Menganalisis Candle #${curCandles.length} @ ${curPrice.toFixed(2)}...`);
 
       const controller = new AbortController();
-      const tOut = setTimeout(() => controller.abort(), 9000);
+      const tOut = setTimeout(() => controller.abort(), 28000);
 
       try {
         const res = await apiFetch(apiUrl('/ai/analyze-chart'), {
@@ -2545,6 +2661,7 @@ export default function Backtest() {
           activeTrade={
             activeTrade
               ? {
+                  id: activeTrade.id,
                   side: activeTrade.side,
                   entryPrice: activeTrade.entryPrice,
                   slPrice: activeTrade.slPrice,
@@ -2573,6 +2690,7 @@ export default function Backtest() {
           onCancelPendingOrder={handleCancelPendingOrder}
           onEditPendingOrder={handleEditPendingOrder}
           onCloseActiveTrade={handleManualClose}
+          onModifyActiveTrade={handleModifyActiveTrade}
           plannedOrder={plannedTrade}
           onPlannedOrderChange={handlePlannedOrderChange}
           onExecutePlannedTrade={handleExecutePlannedTrade}
@@ -2698,7 +2816,7 @@ export default function Backtest() {
               </button>
               <button
                 type="button"
-                onClick={() => setIsPlaying((prev) => !prev)}
+                onClick={togglePlayback}
                 disabled={loading}
                 className="mobile-icon-btn"
                 style={{ minWidth: 44, background: isPlaying ? '#fef3c7' : '#e2e8f0' }}
@@ -2982,6 +3100,7 @@ export default function Backtest() {
                 onOpenTrade={handleOpenTrade}
                 onPlaceOrder={handlePlaceOrder}
                 onCloseTrade={handleManualClose}
+                onModifyTrade={handleModifyActiveTrade}
                 selectedSideOverride={tradeSide}
                 onSideChange={setTradeSide}
                 intrabarWarning={intrabarWarning}
@@ -3229,7 +3348,7 @@ export default function Backtest() {
                 recentTrades={tradeHistory.slice(-5)}
                 isAutoPilotActive={isAutoPilotActive}
                 onToggleAutoPilot={(active) => {
-                  setIsPlaying(false);
+                  stopPlayback();
                   setIsAutoPilotActive(active);
                   if (active && appMode !== 'replay') {
                     setAppMode('replay');
@@ -3312,7 +3431,9 @@ export default function Backtest() {
           initReplaySession(targetDate, timeframe);
         }}
         onRandomStart={handleRandomStart}
-        currentReplayTime={replayTime || new Date()}
+        currentReplayTime={replayTime || timelineBounds.dateTo}
+        dateFrom={timelineBounds.dateFrom}
+        dateTo={timelineBounds.dateTo}
       />
     </div>
   );
@@ -3326,7 +3447,7 @@ export default function Backtest() {
         <ReplayControls
           appMode={appMode}
           isPlaying={isPlaying}
-          onPlayToggle={() => setIsPlaying((prev) => !prev)}
+          onPlayToggle={togglePlayback}
           onStepForward={stepForward}
           onStepBack={stepBack}
           onReset={replayReset ?? (() => {})}
@@ -3416,6 +3537,7 @@ export default function Backtest() {
               activeTrade={
                 activeTrade
                   ? {
+                      id: activeTrade.id,
                       side: activeTrade.side,
                       entryPrice: activeTrade.entryPrice,
                       slPrice: activeTrade.slPrice,
@@ -3444,6 +3566,7 @@ export default function Backtest() {
               onCancelPendingOrder={handleCancelPendingOrder}
               onEditPendingOrder={handleEditPendingOrder}
               onCloseActiveTrade={handleManualClose}
+              onModifyActiveTrade={handleModifyActiveTrade}
               plannedOrder={plannedTrade}
               onPlannedOrderChange={handlePlannedOrderChange}
               onExecutePlannedTrade={handleExecutePlannedTrade}
@@ -3480,7 +3603,7 @@ export default function Backtest() {
                     recentTrades={tradeHistory.slice(-5)}
                     isAutoPilotActive={isAutoPilotActive}
                     onToggleAutoPilot={(active) => {
-                      setIsPlaying(false);
+                      stopPlayback();
                       setIsAutoPilotActive(active);
                       if (active && appMode !== 'replay') {
                         setAppMode('replay');
@@ -3644,7 +3767,9 @@ export default function Backtest() {
             initReplaySession(targetDate, timeframe);
           }}
           onRandomStart={handleRandomStart}
-          currentReplayTime={replayTime || new Date()}
+          currentReplayTime={replayTime || timelineBounds.dateTo}
+          dateFrom={timelineBounds.dateFrom}
+          dateTo={timelineBounds.dateTo}
         />
       </main>
 
@@ -3673,6 +3798,7 @@ export default function Backtest() {
                 onOpenTrade={handleOpenTrade}
                 onPlaceOrder={handlePlaceOrder}
                 onCloseTrade={handleManualClose}
+                onModifyTrade={handleModifyActiveTrade}
                 selectedSideOverride={tradeSide}
                 onSideChange={setTradeSide}
                 intrabarWarning={intrabarWarning}

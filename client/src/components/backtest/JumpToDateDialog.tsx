@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Calendar, Clock, ArrowRight, X, Dices, RotateCcw } from 'lucide-react';
-import { format, subDays, subWeeks, subMonths } from 'date-fns';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Calendar, ArrowRight, X, Dices, RotateCcw } from 'lucide-react';
+import { format, subDays, subWeeks, subMonths, subYears } from 'date-fns';
 
 interface JumpToDateDialogProps {
   isOpen: boolean;
@@ -8,6 +8,8 @@ interface JumpToDateDialogProps {
   onJump: (targetDate: Date) => void;
   onRandomStart?: () => void;
   currentReplayTime: Date;
+  dateFrom?: Date;
+  dateTo?: Date;
 }
 
 export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
@@ -16,10 +18,51 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
   onJump,
   onRandomStart,
   currentReplayTime,
+  dateFrom,
+  dateTo,
 }) => {
-  const [dateTimeStr, setDateTimeStr] = useState<string>(
-    format(currentReplayTime, "yyyy-MM-dd'T'HH:mm")
+  const minDate = useMemo(
+    () => (dateFrom && !isNaN(dateFrom.getTime()) ? dateFrom : new Date('2010-01-01T00:00:00Z')),
+    [dateFrom]
   );
+  const maxDate = useMemo(
+    () => (dateTo && !isNaN(dateTo.getTime()) ? dateTo : new Date()),
+    [dateTo]
+  );
+
+  const clampDate = (d: Date) => {
+    const ms = Math.min(maxDate.getTime(), Math.max(minDate.getTime(), d.getTime()));
+    return new Date(ms);
+  };
+
+  const [dateTimeStr, setDateTimeStr] = useState<string>(() =>
+    format(clampDate(currentReplayTime), "yyyy-MM-dd'T'HH:mm")
+  );
+
+  useEffect(() => {
+    if (isOpen) {
+      setDateTimeStr(format(clampDate(currentReplayTime), "yyyy-MM-dd'T'HH:mm"));
+    }
+  }, [isOpen, currentReplayTime, minDate, maxDate]);
+
+  const safeStartDate = useMemo(() => {
+    const twoDaysAfterMin = minDate.getTime() + 2 * 86400_000;
+    return new Date(Math.min(maxDate.getTime(), twoDaysAfterMin));
+  }, [minDate, maxDate]);
+
+  const presets = useMemo(() => {
+    const anchor = clampDate(currentReplayTime);
+    const midMs = Math.round((minDate.getTime() + maxDate.getTime()) / 2);
+    const items = [
+      { label: '1 Hari Lalu', date: clampDate(subDays(anchor, 1)) },
+      { label: '1 Minggu Lalu', date: clampDate(subWeeks(anchor, 1)) },
+      { label: '1 Bulan Lalu', date: clampDate(subMonths(anchor, 1)) },
+      { label: '1 Tahun Lalu', date: clampDate(subYears(anchor, 1)) },
+      { label: `Pertengahan (${format(new Date(midMs), 'yyyy-MM-dd')})`, date: new Date(midMs) },
+      { label: `Awal (${format(safeStartDate, 'yyyy-MM-dd')})`, date: safeStartDate },
+    ];
+    return items;
+  }, [currentReplayTime, minDate, maxDate, safeStartDate]);
 
   if (!isOpen) return null;
 
@@ -27,25 +70,18 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
     e.preventDefault();
     const d = new Date(dateTimeStr);
     if (!isNaN(d.getTime())) {
-      onJump(d);
+      onJump(clampDate(d));
       onClose();
     }
   };
 
   const handlePreset = (date: Date) => {
-    onJump(date);
+    onJump(clampDate(date));
     onClose();
   };
 
-  const now = new Date('2026-08-20T00:00:00Z'); // dataset reference date
-  const presets = [
-    { label: '1 Hari Lalu', date: subDays(currentReplayTime, 1) },
-    { label: '1 Minggu Lalu', date: subWeeks(currentReplayTime, 1) },
-    { label: '1 Bulan Lalu', date: subMonths(currentReplayTime, 1) },
-    { label: 'Awal Dataset (2021-09-01)', date: new Date('2021-09-01T00:00:00Z') },
-    { label: 'Summer Rally (2024-06-03)', date: new Date('2024-06-03T03:00:00Z') },
-    { label: 'Puncak 2025 (2025-08-01)', date: new Date('2025-08-01T03:00:00Z') },
-  ];
+  const minStr = format(minDate, "yyyy-MM-dd'T'HH:mm");
+  const maxStr = format(maxDate, "yyyy-MM-dd'T'HH:mm");
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-end md:justify-center p-0 md:p-4 bg-black/60 backdrop-blur-sm select-none">
@@ -61,12 +97,14 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-black uppercase tracking-wider text-[#121212] font-mono">Pilih Titik Awal</h2>
-              <p className="text-[10px] text-[#717182] font-bold uppercase tracking-wider">Dataset Dukascopy 2021–2026</p>
+              <p className="text-[10px] text-[#717182] font-bold uppercase tracking-wider">
+                Dataset {minDate.getFullYear()}–{maxDate.getFullYear()}
+              </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="w-8 h-8 border-2 border-[#121212] bg-white rounded-lg text-[#121212] hover:bg-[#F0F0F0] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none flex items-center justify-center transition-all"
+            className="w-8 h-8 border-2 border-[#121212] bg-white rounded-lg text-[#121212] hover:bg-[#F0F0F0] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none flex items-center justify-center transition-all cursor-pointer"
             aria-label="Tutup dialog"
           >
             <X className="w-4 h-4 font-bold" strokeWidth={2.5} />
@@ -82,15 +120,15 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
                 onRandomStart();
                 onClose();
               }}
-              className="flex items-center justify-center gap-2 px-3 py-2.5 bg-[#F0C020] text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] rounded-lg text-xs font-black uppercase font-mono active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all"
+              className="flex items-center justify-center gap-2 px-3 py-2.5 bg-[#F0C020] text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] rounded-lg text-xs font-black uppercase font-mono active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
             >
               <Dices className="w-4 h-4" />
               <span>🎲 Random Start</span>
             </button>
             <button
               type="button"
-              onClick={() => handlePreset(new Date('2021-09-01T00:00:00Z'))}
-              className="flex items-center justify-center gap-2 px-3 py-2.5 bg-white text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] rounded-lg text-xs font-black uppercase font-mono hover:bg-[#F0F0F0] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all"
+              onClick={() => handlePreset(safeStartDate)}
+              className="flex items-center justify-center gap-2 px-3 py-2.5 bg-white text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] rounded-lg text-xs font-black uppercase font-mono hover:bg-[#F0F0F0] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
               <span>First Available</span>
@@ -107,7 +145,7 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
                 key={p.label}
                 type="button"
                 onClick={() => handlePreset(p.date)}
-                className="text-left px-3 py-2 bg-white hover:bg-[#EAF2FF] hover:text-[#1040C0] text-[#121212] rounded-lg border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] text-xs font-mono font-bold transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-none"
+                className="text-left px-3 py-2 bg-white hover:bg-[#EAF2FF] hover:text-[#1040C0] text-[#121212] rounded-lg border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] text-xs font-mono font-bold transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
               >
                 {p.label}
               </button>
@@ -124,8 +162,8 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
             <input
               type="datetime-local"
               value={dateTimeStr}
-              min="2021-09-01T00:00"
-              max="2026-08-20T23:59"
+              min={minStr}
+              max={maxStr}
               onChange={(e) => setDateTimeStr(e.target.value)}
               className="w-full bg-white border-2 border-[#121212] rounded-lg px-3 py-2 text-[#121212] font-mono font-bold text-sm shadow-[2px_2px_0px_0px_#121212] focus:outline-none focus:bg-[#FFFDEB] transition-colors"
               required
@@ -136,13 +174,13 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2.5 rounded-lg bg-white border-2 border-[#121212] hover:bg-[#F0F0F0] text-[#121212] text-xs font-extrabold uppercase font-mono shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all"
+              className="px-4 py-2.5 rounded-lg bg-white border-2 border-[#121212] hover:bg-[#F0F0F0] text-[#121212] text-xs font-extrabold uppercase font-mono shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
             >
               Batal
             </button>
             <button
               type="submit"
-              className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#1040C0] hover:bg-[#0C3299] text-white text-xs font-black uppercase font-mono border-2 border-[#121212] shadow-[3px_3px_0px_0px_#121212] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
+              className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#1040C0] hover:bg-[#0C3299] text-white text-xs font-black uppercase font-mono border-2 border-[#121212] shadow-[3px_3px_0px_0px_#121212] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all cursor-pointer"
             >
               <span>Mulai Replay di Sini</span>
               <ArrowRight className="w-4 h-4" />

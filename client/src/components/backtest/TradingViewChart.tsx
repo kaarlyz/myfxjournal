@@ -1,7 +1,18 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { GripHorizontal, ChevronDown, ChevronUp, Plus, X } from 'lucide-react';
-import { getOrderTypeLabel } from './OrderTypes';
+import { GripHorizontal, ChevronDown, ChevronUp, Plus, X, Edit3, Trash2, XCircle } from 'lucide-react';
+import { format } from 'date-fns';
+import { getOrderTypeLabel, validateOrderPrices } from './OrderTypes';
 import { calculateAdaptiveSlDistance } from '../../shared/backtestEngine';
+import {
+  applyDrawingHandleDrag,
+  createChartCoordMapper,
+  DEFAULT_FIBONACCI_LEVELS,
+  DrawingHandleType,
+  getTimeframeSeconds,
+  hitTestDrawings,
+  OverlayDrawingItem,
+  renderDrawingsOnCanvas,
+} from './chartDrawingOverlay';
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import {
   createChart,
@@ -30,6 +41,7 @@ export interface ChartCandle {
 }
 
 export interface ActiveTradeMarker {
+  id?: string;
   side: TradeSide;
   entryPrice: number;
   slPrice: number;
@@ -93,7 +105,8 @@ export interface CandlestickChartProps {
   pendingOrders?: PendingOrderRecord[];
   onCancelPendingOrder?: (id: string) => void;
   onEditPendingOrder?: (order: PendingOrderRecord) => void;
-  onCloseActiveTrade?: () => void;
+  onCloseActiveTrade?: (tradeId?: string) => void;
+  onModifyActiveTrade?: (tradeId: string, updates: { slPrice?: number; tpPrice?: number }) => Promise<void> | void;
   plannedOrder?: PlannedOrderPreview | null;
   onPlannedOrderChange?: (newPlanned: { entryPrice: number; slPrice: number; tpPrice: number; lotSize?: number }) => void;
   onExecutePlannedTrade?: (pos?: any) => void;
@@ -135,15 +148,35 @@ function calculateSMAData(candles: { time: UTCTimestamp; close: number }[], peri
   return result;
 }
 
+function isIndexOrCryptoSymbol(sym: string): boolean {
+  return (
+    sym.includes('NSX') ||
+    sym.includes('NAS') ||
+    sym.includes('NDX') ||
+    sym.includes('USTEC') ||
+    sym.includes('US100') ||
+    sym.includes('US30') ||
+    sym.includes('US500') ||
+    sym.includes('SPX') ||
+    sym.includes('DAX') ||
+    sym.includes('BTC') ||
+    sym.includes('ETH') ||
+    sym.includes('SOL')
+  );
+}
+
 // Format price stepping based on symbol
 function formatPriceStep(price: number, symbol?: string): number {
   const sym = (symbol || '').toUpperCase();
+  if (isIndexOrCryptoSymbol(sym) || sym.includes('XAU') || sym.includes('XAG') || sym.includes('JPY')) {
+    return Math.round(price * 100) / 100;
+  }
   if (
     sym.includes('EUR') ||
     sym.includes('GBP') ||
     sym.includes('AUD') ||
     sym.includes('NZD') ||
-    (sym.includes('USD') && !sym.includes('XAU') && !sym.includes('JPY'))
+    sym.includes('USD')
   ) {
     return Math.round(price * 100000) / 100000;
   }
@@ -154,12 +187,15 @@ function formatPriceStep(price: number, symbol?: string): number {
 function formatPriceDisplay(price: number, symbol?: string): string {
   if (!price || isNaN(price)) return '0.00';
   const sym = (symbol || '').toUpperCase();
+  if (isIndexOrCryptoSymbol(sym) || sym.includes('XAU') || sym.includes('XAG') || sym.includes('JPY')) {
+    return price.toFixed(2);
+  }
   if (
     sym.includes('EUR') ||
     sym.includes('GBP') ||
     sym.includes('AUD') ||
     sym.includes('NZD') ||
-    (sym.includes('USD') && !sym.includes('XAU') && !sym.includes('JPY'))
+    sym.includes('USD')
   ) {
     return price.toFixed(5);
   }
@@ -182,8 +218,8 @@ function drawHandle(
   // Horizontal line
   ctx.save();
   ctx.strokeStyle = color;
-  ctx.lineWidth = 2;
-  ctx.globalAlpha = 0.9;
+  ctx.lineWidth = 3;
+  ctx.globalAlpha = 0.95;
   if (dashed) {
     ctx.setLineDash([6, 4]);
   } else {
@@ -236,8 +272,20 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   error = null,
   appMode = 'analysis',
   activeTrade,
+  activeTrades,
+  pendingOrders = [],
   indicators = { sma20: true, sma50: true, sma200: false },
+  activeTool = 'cursor',
+  onToolChange,
+  drawings = [],
+  onDrawingsChange,
+  selectedDrawingId,
+  onSelectDrawing,
+  lockRR = false,
   onReplaySelectionClick,
+  onSelectionTimeChange,
+  onLoadOlderCandles,
+  onLoadNewerCandles,
   followReplay = true,
   onDisableFollowReplay,
   plannedOrder,
@@ -245,10 +293,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   isVisualOrderActive,
   onConfirmVisualOrder,
   onCancelVisualOrder,
+  onCancelPendingOrder,
+  onEditPendingOrder,
+  onCloseActiveTrade,
+  onModifyActiveTrade,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const dragCanvasRef = useRef<HTMLCanvasElement>(null);
+  const [dblConfirm, setDblConfirm] = useState<{ time: Date; price: number } | null>(null);
   // Floating Panel State
   const overlayPosRef = useRef<{ x: number; y: number } | null>(null);
   const overlayDragState = useRef({
@@ -261,6 +314,27 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [overlayCollapsed, setOverlayCollapsed] = useState<boolean>(false);
   const overlayContainerRef = useRef<HTMLDivElement>(null);
   const [lotInputStr, setLotInputStr] = useState<string>('0.01');
+  const [selectedActiveTradePopup, setSelectedActiveTradePopup] = useState<ActiveTradeMarker | null>(null);
+  const [editActiveSlStr, setEditActiveSlStr] = useState<string>('');
+  const [editActiveTpStr, setEditActiveTpStr] = useState<string>('');
+  const [activeModifyError, setActiveModifyError] = useState<string | null>(null);
+  const [isSavingActiveModify, setIsSavingActiveModify] = useState<boolean>(false);
+  const [selectedPendingPopup, setSelectedPendingPopup] = useState<PendingOrderRecord | null>(null);
+
+  useEffect(() => {
+    if (!activeTrade) {
+      setSelectedActiveTradePopup(null);
+      setActiveModifyError(null);
+    } else if (selectedActiveTradePopup && (!selectedActiveTradePopup.id || selectedActiveTradePopup.id === activeTrade.id)) {
+      setSelectedActiveTradePopup(activeTrade);
+    }
+  }, [activeTrade]);
+
+  useEffect(() => {
+    if (selectedPendingPopup && !pendingOrders.some((p) => p.id === selectedPendingPopup.id)) {
+      setSelectedPendingPopup(null);
+    }
+  }, [pendingOrders, selectedPendingPopup]);
 
   // Sync lot input string when plannedOrder changes
   useEffect(() => {
@@ -278,10 +352,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const sma50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const sma200SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
 
-  // Price lines for Active Trade & Planned Order
-  const activeEntryLineRef = useRef<any>(null);
-  const activeSlLineRef = useRef<any>(null);
-  const activeTpLineRef = useRef<any>(null);
+  // Price lines for Active Trade, Pending Orders & Planned Order
+  const activeTradeLinesRef = useRef<any[]>([]);
+  const pendingOrderLinesRef = useRef<any[]>([]);
   const plannedEntryLineRef = useRef<any>(null);
   const plannedSlLineRef = useRef<any>(null);
   const plannedTpLineRef = useRef<any>(null);
@@ -290,10 +363,107 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const activeDragTypeRef = useRef<'ENTRY' | 'SL' | 'TP' | null>(null);
   const prevFollowReplayRef = useRef<boolean>(followReplay);
 
+  // Drawing interaction refs
+  const drawingDraftRef = useRef<OverlayDrawingItem | null>(null);
+  const measureBoxRef = useRef<OverlayDrawingItem | null>(null);
+  const draftOriginPxRef = useRef<{ x: number; y: number } | null>(null);
+  const activeDrawingDragRef = useRef<{
+    drawingId: string;
+    handleType: DrawingHandleType;
+    initialDrawing: OverlayDrawingItem;
+    startTimeMs: number;
+    startPrice: number;
+  } | null>(null);
+  const activeTradeDragRef = useRef<{
+    trade: ActiveTradeMarker;
+    lineType: 'SL' | 'TP';
+    startX: number;
+    startY: number;
+    previewPrice: number;
+    hasDragged: boolean;
+  } | null>(null);
+  const clickedOrderCandidateRef = useRef<{
+    kind: 'ACTIVE' | 'PENDING';
+    trade?: ActiveTradeMarker;
+    pending?: PendingOrderRecord;
+    startX: number;
+    startY: number;
+  } | null>(null);
+  const emptyTapStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Refs to prevent stale closures inside chart mount subscriptions
+  const appModeRef = useRef<AppMode>(appMode);
+  appModeRef.current = appMode;
+  const followReplayRef = useRef<boolean>(followReplay);
+  followReplayRef.current = followReplay;
+  const candlesRef = useRef<ChartCandle[]>(candles);
+  candlesRef.current = candles;
+  const symbolRef = useRef<string>(symbol);
+  symbolRef.current = symbol;
+  const timeframeRef = useRef<ChartTimeframe>(timeframe);
+  timeframeRef.current = timeframe;
+  const activeToolRef = useRef<string>(activeTool);
+  activeToolRef.current = activeTool;
+  const drawingsRef = useRef<DrawingItem[]>(drawings);
+  drawingsRef.current = drawings;
+  const selectedDrawingIdRef = useRef<string | null | undefined>(selectedDrawingId);
+  selectedDrawingIdRef.current = selectedDrawingId;
+  const lockRRRef = useRef<boolean>(lockRR);
+  lockRRRef.current = lockRR;
+  const activeTradeRef = useRef<ActiveTradeMarker | null | undefined>(activeTrade);
+  activeTradeRef.current = activeTrade;
+  const activeTradesRef = useRef<ActiveTradeMarker[] | undefined>(activeTrades);
+  activeTradesRef.current = activeTrades;
+  const pendingOrdersRef = useRef<PendingOrderRecord[]>(pendingOrders);
+  pendingOrdersRef.current = pendingOrders;
+  const onToolChangeRef = useRef(onToolChange);
+  onToolChangeRef.current = onToolChange;
+  const onDrawingsChangeRef = useRef(onDrawingsChange);
+  onDrawingsChangeRef.current = onDrawingsChange;
+  const onSelectDrawingRef = useRef(onSelectDrawing);
+  onSelectDrawingRef.current = onSelectDrawing;
+  const onReplaySelectionClickRef = useRef(onReplaySelectionClick);
+  onReplaySelectionClickRef.current = onReplaySelectionClick;
+  const onSelectionTimeChangeRef = useRef(onSelectionTimeChange);
+  onSelectionTimeChangeRef.current = onSelectionTimeChange;
+  const onModifyActiveTradeRef = useRef(onModifyActiveTrade);
+  onModifyActiveTradeRef.current = onModifyActiveTrade;
+  const onLoadOlderCandlesRef = useRef(onLoadOlderCandles);
+  onLoadOlderCandlesRef.current = onLoadOlderCandles;
+  const onLoadNewerCandlesRef = useRef(onLoadNewerCandles);
+  onLoadNewerCandlesRef.current = onLoadNewerCandles;
+  const lastEdgeFetchRef = useRef<number>(0);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const lastDblTriggerRef = useRef<number>(0);
+  const prevSeriesMetaRef = useRef<{
+    symbol: string;
+    timeframe: string;
+    firstTs: number;
+    lastTs: number;
+    count: number;
+    sortedTimes: number[];
+  } | null>(null);
+
   const plannedOrderRef = useRef<PlannedOrderPreview | null | undefined>(plannedOrder);
   useEffect(() => {
     plannedOrderRef.current = plannedOrder;
   }, [plannedOrder]);
+
+  const buildCoordMapper = useCallback(() => {
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const canvas = dragCanvasRef.current;
+    if (!chart || !series || !canvas) return null;
+    const sortedTimes = prevSeriesMetaRef.current?.sortedTimes ?? [];
+    return createChartCoordMapper(
+      chart,
+      series,
+      sortedTimes,
+      timeframeRef.current,
+      canvas.width,
+      canvas.height
+    );
+  }, []);
 
   // ─── Canvas Redraw ────────────────────────────────────────────────────────
   const redrawDragCanvas = useCallback(() => {
@@ -308,63 +478,173 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
+    if (!series) return;
+
+    // 1. Shaded TP/SL zones for Active Trades (so executed BUY/SELL stands out boldly)
+    const tradesList = activeTradesRef.current && activeTradesRef.current.length > 0
+      ? activeTradesRef.current
+      : activeTradeRef.current
+        ? [activeTradeRef.current]
+        : [];
+
+    for (const tr of tradesList) {
+      const dragPreview =
+        activeTradeDragRef.current &&
+        activeTradeDragRef.current.trade.entryPrice === tr.entryPrice &&
+        (!activeTradeDragRef.current.trade.id || activeTradeDragRef.current.trade.id === tr.id)
+          ? activeTradeDragRef.current
+          : null;
+      const effSl = dragPreview?.lineType === 'SL' ? dragPreview.previewPrice : tr.slPrice;
+      const effTp = dragPreview?.lineType === 'TP' ? dragPreview.previewPrice : tr.tpPrice;
+
+      const eY = series.priceToCoordinate(tr.entryPrice);
+      const slY = effSl > 0 ? series.priceToCoordinate(effSl) : null;
+      const tpY = effTp > 0 ? series.priceToCoordinate(effTp) : null;
+      if (eY !== null && slY !== null) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(255, 23, 68, 0.11)';
+        ctx.fillRect(0, Math.min(eY, slY), w, Math.abs(eY - slY));
+        ctx.restore();
+      }
+      if (eY !== null && tpY !== null) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(0, 200, 83, 0.11)';
+        ctx.fillRect(0, Math.min(eY, tpY), w, Math.abs(eY - tpY));
+        ctx.restore();
+      }
+      if (eY !== null) {
+        const entryLabel = `OPEN ${tr.side === 'LONG' ? 'BUY' : 'SELL'} ${tr.volume.toFixed(2)}L`;
+        drawHandle(
+          ctx,
+          eY,
+          entryLabel,
+          formatPriceDisplay(tr.entryPrice, symbol),
+          '#0284C7',
+          '#0369A1',
+          '#0369A1',
+          false,
+          12,
+          w,
+        );
+      }
+      if (slY !== null) {
+        const slOffsetX = eY !== null && Math.abs(slY - eY) < 24 && w > 420 ? 185 : 12;
+        drawHandle(
+          ctx,
+          slY,
+          dragPreview?.lineType === 'SL' ? 'SL (PREVIEW)' : 'SL',
+          formatPriceDisplay(effSl, symbol),
+          '#FF1744',
+          '#B71C1C',
+          '#B71C1C',
+          Boolean(dragPreview?.lineType === 'SL'),
+          slOffsetX,
+          w,
+        );
+      }
+      if (tpY !== null) {
+        const tpOffsetX = eY !== null && Math.abs(tpY - eY) < 24 && w > 420 ? 310 : 12;
+        drawHandle(
+          ctx,
+          tpY,
+          dragPreview?.lineType === 'TP' ? 'TP (PREVIEW)' : 'TP',
+          formatPriceDisplay(effTp, symbol),
+          '#00C853',
+          '#1B5E20',
+          '#1B5E20',
+          Boolean(dragPreview?.lineType === 'TP'),
+          tpOffsetX,
+          w,
+        );
+      }
+    }
+
+    // 2. Shaded zones for Pending Orders
+    for (const poOrd of pendingOrdersRef.current) {
+      const eY = series.priceToCoordinate(poOrd.entryPrice);
+      const slY = poOrd.slPrice > 0 ? series.priceToCoordinate(poOrd.slPrice) : null;
+      const tpY = poOrd.tpPrice > 0 ? series.priceToCoordinate(poOrd.tpPrice) : null;
+      if (eY !== null && slY !== null) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(255, 23, 68, 0.08)';
+        ctx.fillRect(0, Math.min(eY, slY), w, Math.abs(eY - slY));
+        ctx.restore();
+      }
+      if (eY !== null && tpY !== null) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(0, 200, 83, 0.08)';
+        ctx.fillRect(0, Math.min(eY, tpY), w, Math.abs(eY - tpY));
+        ctx.restore();
+      }
+    }
+
+    // 3. Render user drawings, active draft, and measure overlay
+    const mapper = buildCoordMapper();
+    if (mapper) {
+      renderDrawingsOnCanvas(
+        ctx,
+        mapper,
+        drawingsRef.current,
+        drawingDraftRef.current,
+        measureBoxRef.current,
+        selectedDrawingIdRef.current,
+        (p) => formatPriceDisplay(p, symbolRef.current)
+      );
+    }
+
+    // 4. Planned Order Handles (Entry / SL / TP before execution)
     const po = plannedOrderRef.current;
-    if (!series || !po || !(po.entryPrice > 0)) return;
+    if (!po || !(po.entryPrice > 0)) return;
 
     const entryY = series.priceToCoordinate(po.entryPrice);
     const slY = po.slPrice && po.slPrice > 0 ? series.priceToCoordinate(po.slPrice) : null;
     const tpY = po.tpPrice && po.tpPrice > 0 ? series.priceToCoordinate(po.tpPrice) : null;
 
-    // Shaded risk zone (entry↔sl)
     if (entryY !== null && slY !== null) {
       const zoneTop = Math.min(entryY, slY);
       const zoneH = Math.abs(entryY - slY);
       ctx.save();
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.18)';
+      ctx.fillStyle = 'rgba(255, 23, 68, 0.16)';
       ctx.fillRect(0, zoneTop, w, zoneH);
       ctx.restore();
     }
 
-    // Shaded profit zone (entry↔tp)
     if (entryY !== null && tpY !== null) {
       const zoneTop = Math.min(entryY, tpY);
       const zoneH = Math.abs(entryY - tpY);
       ctx.save();
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.18)';
+      ctx.fillStyle = 'rgba(0, 200, 83, 0.16)';
       ctx.fillRect(0, zoneTop, w, zoneH);
       ctx.restore();
     }
 
-    // SL line + badge
     if (slY !== null) {
       drawHandle(
         ctx, slY,
         'SL', formatPriceDisplay(po.slPrice ?? 0, symbol),
-        '#EF4444', '#DC2626', '#DC2626',
-        true, 140, w,
+        '#FF1744', '#B71C1C', '#B71C1C',
+        false, 140, w,
       );
     }
 
-    // TP line + badge
     if (tpY !== null) {
       drawHandle(
         ctx, tpY,
         'TP', formatPriceDisplay(po.tpPrice ?? 0, symbol),
-        '#10B981', '#059669', '#059669',
-        true, 270, w,
+        '#00C853', '#1B5E20', '#1B5E20',
+        false, 270, w,
       );
     }
 
-    // Entry line + badge (drawn last so it's on top)
     if (entryY !== null) {
       drawHandle(
         ctx, entryY,
         'ENTRY', formatPriceDisplay(po.entryPrice, symbol),
-        '#06B6D4', '#0891B2', '#0891B2',
+        '#0284C7', '#0369A1', '#0369A1',
         false, 12, w,
       );
     }
-  }, [symbol]);
+  }, [symbol, buildCoordMapper]);
 
   // ─── Initialize Lightweight Chart Engine (v5.2) ───────────────────────────
   useEffect(() => {
@@ -485,48 +765,138 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     sma50SeriesRef.current = sma50;
     sma200SeriesRef.current = sma200;
 
-    // Click handler for Replay 'selecting' mode
-    chart.subscribeClick((param) => {
-      if (param.time && onReplaySelectionClick) {
-        const timeSec = param.time as number;
-        onReplaySelectionClick(new Date(timeSec * 1000));
-      }
-    });
+    const resolveChartTarget = (rawTime: unknown, point?: { x: number; y: number } | null): { time: Date; price: number } | null => {
+      const list = candlesRef.current;
+      let timeSec: number | null = typeof rawTime === 'number' ? rawTime : null;
 
-    // Redraw drag canvas on crosshair move and toggle pointer-events based on handle proximity
+      if (timeSec === null && point) {
+        const coordTime = chart.timeScale().coordinateToTime(point.x);
+        if (typeof coordTime === 'number') {
+          timeSec = coordTime;
+        } else if (list.length > 0) {
+          const logical = chart.timeScale().coordinateToLogical(point.x);
+          if (logical !== null && !isNaN(logical)) {
+            const idx = Math.max(0, Math.min(list.length - 1, Math.round(logical)));
+            timeSec = toUtcTimestamp(list[idx].time);
+          }
+        }
+      }
+
+      if (timeSec === null) return null;
+
+      let price = list.length > 0 ? list[list.length - 1].close : 0;
+      if (point) {
+        const p = candleSeries.coordinateToPrice(point.y);
+        if (p !== null && !isNaN(p) && p > 0) {
+          price = p;
+        }
+      }
+
+      return { time: new Date(timeSec * 1000), price };
+    };
+
+    // Click handler strictly for Replay 'selecting' mode
+    const handleChartClick = (param: any) => {
+      if (appModeRef.current !== 'selecting') return;
+      const target = resolveChartTarget(param?.time, param?.point);
+      if (target) {
+        onReplaySelectionClickRef.current?.(target.time);
+      }
+    };
+    chart.subscribeClick(handleChartClick);
+
+    // Double-click handler to open Replay Start confirmation (or start immediately in selecting/Shift+Click)
+    const handleChartDblClick = (param: any) => {
+      if (activeToolRef.current !== 'cursor' && activeToolRef.current !== 'crosshair') return;
+      if (activeDrawingDragRef.current || drawingDraftRef.current) return;
+      const nowMs = Date.now();
+      if (nowMs - lastDblTriggerRef.current < 250) return;
+      lastDblTriggerRef.current = nowMs;
+
+      const target = resolveChartTarget(param?.time, param?.point);
+      if (!target) return;
+
+      if (appModeRef.current === 'selecting' || param?.sourceEvent?.shiftKey) {
+        onReplaySelectionClickRef.current?.(target.time);
+      } else {
+        setDblConfirm(target);
+      }
+    };
+    chart.subscribeDblClick(handleChartDblClick);
+
+    // Redraw overlay canvas on crosshair move
     const handleCrosshairMove = (param: any) => {
       redrawDragCanvas();
-      // Toggle pointer-events on drag canvas: enable only when cursor is near a handle
-      const canvas = dragCanvasRef.current;
-      const series = candleSeriesRef.current;
-      const po = plannedOrderRef.current;
-      if (!canvas || !series || !po || !(po.entryPrice > 0) || activeDragTypeRef.current) return;
-      const point = param?.point;
-      if (!point) { canvas.style.pointerEvents = 'none'; return; }
-      const mouseY = point.y;
-      const HIT_RADIUS = 16;
-      const entryY = series.priceToCoordinate(po.entryPrice);
-      const slY = po.slPrice && po.slPrice > 0 ? series.priceToCoordinate(po.slPrice) : null;
-      const tpY = po.tpPrice && po.tpPrice > 0 ? series.priceToCoordinate(po.tpPrice) : null;
-      const nearHandle = (entryY !== null && Math.abs(mouseY - entryY) <= HIT_RADIUS)
-        || (slY !== null && Math.abs(mouseY - slY) <= HIT_RADIUS)
-        || (tpY !== null && Math.abs(mouseY - tpY) <= HIT_RADIUS);
-      if (nearHandle) {
-        canvas.style.pointerEvents = 'auto';
-        canvas.style.cursor = 'ns-resize';
-      } else {
-        canvas.style.pointerEvents = 'none';
-        canvas.style.cursor = 'default';
+
+      if (appModeRef.current === 'selecting' && param?.time) {
+        onSelectionTimeChangeRef.current?.(new Date((param.time as number) * 1000));
       }
     };
     chart.subscribeCrosshairMove(handleCrosshairMove);
-    chart.timeScale().subscribeVisibleLogicalRangeChange(redrawDragCanvas);
 
-    // Also catch price-axis vertical scale drag (TV doesn't fire the above events for those)
+    const handleVisibleRangeChange = () => {
+      redrawDragCanvas();
+      const range = chart.timeScale().getVisibleLogicalRange();
+      const totalBars = candlesRef.current.length;
+      if (!range || totalBars === 0) return;
+
+      const nowMs = Date.now();
+      if (nowMs - lastEdgeFetchRef.current < 350) return;
+
+      if (range.from < 25) {
+        lastEdgeFetchRef.current = nowMs;
+        onLoadOlderCandlesRef.current?.();
+      } else if (appModeRef.current === 'analysis' && range.to > totalBars - 10) {
+        lastEdgeFetchRef.current = nowMs;
+        onLoadNewerCandlesRef.current?.();
+      }
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
+
+    // Catch price-axis vertical scale drag and touch double-tap for mobile replay selection
     let priceAxisDragging = false;
-    const onChartPointerDown = () => { priceAxisDragging = true; };
+    let touchDownInfo: { x: number; y: number } | null = null;
+    const onChartPointerDown = (e: PointerEvent) => {
+      priceAxisDragging = true;
+      if (e.pointerType === 'touch') {
+        touchDownInfo = { x: e.clientX, y: e.clientY };
+      }
+    };
     const onChartPointerMove = () => { if (priceAxisDragging) redrawDragCanvas(); };
-    const onChartPointerUp = () => { priceAxisDragging = false; };
+    const onChartPointerUp = (e: PointerEvent) => {
+      priceAxisDragging = false;
+      if (e.pointerType !== 'touch' || !touchDownInfo || !chartContainerRef.current) return;
+      const moved = Math.hypot(e.clientX - touchDownInfo.x, e.clientY - touchDownInfo.y);
+      touchDownInfo = null;
+      if (moved > 14 || activeDragTypeRef.current || activeDrawingDragRef.current || drawingDraftRef.current) return;
+      if (activeToolRef.current !== 'cursor' && activeToolRef.current !== 'crosshair') return;
+
+      const rect = chartContainerRef.current.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      const relY = e.clientY - rect.top;
+      if (relX > rect.width - 60 || relY > rect.height - 28) return;
+
+      const nowMs = Date.now();
+      if (
+        lastTapRef.current &&
+        nowMs - lastTapRef.current.time < 340 &&
+        Math.hypot(relX - lastTapRef.current.x, relY - lastTapRef.current.y) < 28
+      ) {
+        lastTapRef.current = null;
+        if (nowMs - lastDblTriggerRef.current < 250) return;
+        lastDblTriggerRef.current = nowMs;
+        const target = resolveChartTarget(null, { x: relX, y: relY });
+        if (target) {
+          if (appModeRef.current === 'selecting') {
+            onReplaySelectionClickRef.current?.(target.time);
+          } else {
+            setDblConfirm(target);
+          }
+        }
+      } else {
+        lastTapRef.current = { time: nowMs, x: relX, y: relY };
+      }
+    };
     const chartEl = chartContainerRef.current;
     chartEl?.addEventListener('pointerdown', onChartPointerDown);
     chartEl?.addEventListener('pointermove', onChartPointerMove, { passive: true });
@@ -556,31 +926,34 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       chartEl?.removeEventListener('pointerup', onChartPointerUp);
       chartEl?.removeEventListener('pointercancel', onChartPointerUp);
       try {
-        chart.timeScale().unsubscribeVisibleLogicalRangeChange(redrawDragCanvas);
+        chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
         chart.unsubscribeCrosshairMove(handleCrosshairMove);
+        chart.unsubscribeClick(handleChartClick);
+        chart.unsubscribeDblClick(handleChartDblClick);
       } catch (_) {}
       chart.remove();
       chartRef.current = null;
     };
   }, []);
 
-  // Update timeScale options dynamically when followReplay changes
+  // Update timeScale options dynamically when followReplay or timeframe changes
   useEffect(() => {
     if (!chartRef.current) return;
     chartRef.current.applyOptions({
       timeScale: {
         shiftVisibleRangeOnNewBar: followReplay,
+        secondsVisible: timeframe === 'M1',
       },
     });
 
-    // Only scrollToPosition when followReplay is explicitly toggled ON by user
+    // Only scroll back to latest candle when followReplay is explicitly toggled ON by user
     if (followReplay && !prevFollowReplayRef.current) {
-      chartRef.current.timeScale().scrollToPosition(18, false);
+      chartRef.current.timeScale().scrollToRealTime();
     }
     prevFollowReplayRef.current = followReplay;
-  }, [followReplay]);
+  }, [followReplay, timeframe]);
 
-  // Feed Data into Series (Deduplicated & Sorted)
+  // Feed Data into Series (Deduplicated, Sorted & Scroll-Preserving)
   useEffect(() => {
     if (!candleSeriesRef.current || !volumeSeriesRef.current || candles.length === 0) return;
 
@@ -590,8 +963,14 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       timeMap.set(ts, c);
     }
     const sortedTimestamps = Array.from(timeMap.keys()).sort((a, b) => a - b);
+    if (sortedTimestamps.length === 0) return;
 
-    const formattedCandles = sortedTimestamps.map((ts) => {
+    const firstTs = sortedTimestamps[0];
+    const lastTs = sortedTimestamps[sortedTimestamps.length - 1];
+    const prevMeta = prevSeriesMetaRef.current;
+    const sameContext = Boolean(prevMeta && prevMeta.symbol === symbol && prevMeta.timeframe === timeframe);
+
+    const buildCandle = (ts: number) => {
       const c = timeMap.get(ts)!;
       return {
         time: ts as UTCTimestamp,
@@ -600,9 +979,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         low: c.low,
         close: c.close,
       };
-    });
+    };
 
-    const formattedVolume = sortedTimestamps.map((ts) => {
+    const buildVolume = (ts: number) => {
       const c = timeMap.get(ts)!;
       const isUp = c.close >= c.open;
       return {
@@ -610,92 +989,245 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         value: c.tickVolume || Math.round(Math.abs(c.close - c.open) * 100) || 10,
         color: isUp ? 'rgba(8, 153, 129, 0.35)' : 'rgba(242, 54, 69, 0.35)',
       };
-    });
+    };
 
-    candleSeriesRef.current.setData(formattedCandles);
-    volumeSeriesRef.current.setData(formattedVolume);
+    const formattedCandles = sortedTimestamps.map(buildCandle);
 
-    // Update SMAs
-    if (sma20SeriesRef.current) {
-      if (indicators.sma20) {
-        sma20SeriesRef.current.setData(calculateSMAData(formattedCandles, 20));
-      } else {
-        sma20SeriesRef.current.setData([]);
+    const updateSmaSeries = () => {
+      if (sma20SeriesRef.current) {
+        sma20SeriesRef.current.setData(indicators.sma20 ? calculateSMAData(formattedCandles, 20) : []);
       }
-    }
-    if (sma50SeriesRef.current) {
-      if (indicators.sma50) {
-        sma50SeriesRef.current.setData(calculateSMAData(formattedCandles, 50));
-      } else {
-        sma50SeriesRef.current.setData([]);
+      if (sma50SeriesRef.current) {
+        sma50SeriesRef.current.setData(indicators.sma50 ? calculateSMAData(formattedCandles, 50) : []);
       }
-    }
-    if (sma200SeriesRef.current) {
-      if (indicators.sma200) {
-        sma200SeriesRef.current.setData(calculateSMAData(formattedCandles, 200));
-      } else {
-        sma200SeriesRef.current.setData([]);
+      if (sma200SeriesRef.current) {
+        sma200SeriesRef.current.setData(indicators.sma200 ? calculateSMAData(formattedCandles, 200) : []);
       }
+    };
+
+    if (
+      sameContext &&
+      prevMeta &&
+      firstTs === prevMeta.firstTs &&
+      lastTs === prevMeta.lastTs &&
+      sortedTimestamps.length === prevMeta.count
+    ) {
+      // Only indicator visibility changed (or identical candles array): preserve viewport
+      updateSmaSeries();
+    } else if (
+      sameContext &&
+      prevMeta &&
+      firstTs === prevMeta.firstTs &&
+      lastTs > prevMeta.lastTs
+    ) {
+      const appendedTimes = sortedTimestamps.filter((ts) => ts > prevMeta.lastTs);
+      if (appendedTimes.length > 0 && appendedTimes.length <= 5) {
+        // Incremental append (Next / Play step forward): let lightweight-charts preserve the user's exact rightOffset / empty right space
+        for (const ts of appendedTimes) {
+          candleSeriesRef.current.update(buildCandle(ts));
+          volumeSeriesRef.current.update(buildVolume(ts));
+        }
+        updateSmaSeries();
+      } else {
+        const formattedVolume = sortedTimestamps.map(buildVolume);
+        candleSeriesRef.current.setData(formattedCandles);
+        volumeSeriesRef.current.setData(formattedVolume);
+        updateSmaSeries();
+      }
+    } else if (
+      sameContext &&
+      prevMeta &&
+      firstTs < prevMeta.firstTs &&
+      lastTs === prevMeta.lastTs
+    ) {
+      // Older candles prepended on left pan: preserve user's visible logical range
+      const prevLogical = chartRef.current?.timeScale().getVisibleLogicalRange();
+      const addedBefore = sortedTimestamps.filter((ts) => ts < prevMeta.firstTs).length;
+      const formattedVolume = sortedTimestamps.map(buildVolume);
+      candleSeriesRef.current.setData(formattedCandles);
+      volumeSeriesRef.current.setData(formattedVolume);
+      updateSmaSeries();
+      if (prevLogical && addedBefore > 0) {
+        chartRef.current?.timeScale().setVisibleLogicalRange({
+          from: prevLogical.from + addedBefore,
+          to: prevLogical.to + addedBefore,
+        });
+      }
+    } else if (
+      sameContext &&
+      prevMeta &&
+      firstTs === prevMeta.firstTs &&
+      lastTs < prevMeta.lastTs
+    ) {
+      // Step back in replay: preserve zoom/pan position
+      const prevLogical = chartRef.current?.timeScale().getVisibleLogicalRange();
+      const formattedVolume = sortedTimestamps.map(buildVolume);
+      candleSeriesRef.current.setData(formattedCandles);
+      volumeSeriesRef.current.setData(formattedVolume);
+      updateSmaSeries();
+      if (prevLogical) {
+        chartRef.current?.timeScale().setVisibleLogicalRange(prevLogical);
+      }
+    } else {
+      // Initial load, symbol/timeframe switch, or replay jump
+      const formattedVolume = sortedTimestamps.map(buildVolume);
+      candleSeriesRef.current.setData(formattedCandles);
+      volumeSeriesRef.current.setData(formattedVolume);
+      updateSmaSeries();
+      chartRef.current?.timeScale().scrollToRealTime();
     }
+
+    prevSeriesMetaRef.current = {
+      symbol,
+      timeframe,
+      firstTs,
+      lastTs,
+      count: sortedTimestamps.length,
+      sortedTimes: sortedTimestamps,
+    };
 
     // Redraw drag canvas after candles update (wait for TV to compute layout)
     requestAnimationFrame(() => redrawDragCanvas());
-  }, [candles, indicators, redrawDragCanvas]);
+  }, [candles, indicators, symbol, timeframe, redrawDragCanvas]);
 
-  // Redraw drag canvas when plannedOrder changes
+  // Redraw overlay canvas when drawings, selection, trades, pendingOrders, or plannedOrder change
   useEffect(() => {
     requestAnimationFrame(() => redrawDragCanvas());
-  }, [plannedOrder, redrawDragCanvas]);
+  }, [plannedOrder, drawings, selectedDrawingId, activeTrade, activeTrades, pendingOrders, redrawDragCanvas]);
 
-  // Render Active Trade Price Lines
+  // Cancel in-progress drawing draft when switching tools or pressing Escape
+  useEffect(() => {
+    if (activeTool === 'cursor' || activeTool === 'crosshair') {
+      if (drawingDraftRef.current) {
+        drawingDraftRef.current = null;
+        draftOriginPxRef.current = null;
+        requestAnimationFrame(() => redrawDragCanvas());
+      }
+    } else {
+      measureBoxRef.current = null;
+      requestAnimationFrame(() => redrawDragCanvas());
+    }
+  }, [activeTool, redrawDragCanvas]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (drawingDraftRef.current || measureBoxRef.current) {
+          drawingDraftRef.current = null;
+          measureBoxRef.current = null;
+          draftOriginPxRef.current = null;
+          onToolChangeRef.current?.('cursor');
+          requestAnimationFrame(() => redrawDragCanvas());
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [redrawDragCanvas]);
+
+  // Render Active Trade Price Lines (Bold & High-Contrast SL / TP)
   useEffect(() => {
     if (!candleSeriesRef.current) return;
     const s = candleSeriesRef.current;
 
-    if (activeEntryLineRef.current) {
-      s.removePriceLine(activeEntryLineRef.current);
-      activeEntryLineRef.current = null;
+    for (const line of activeTradeLinesRef.current) {
+      try { s.removePriceLine(line); } catch (_) {}
     }
-    if (activeSlLineRef.current) {
-      s.removePriceLine(activeSlLineRef.current);
-      activeSlLineRef.current = null;
-    }
-    if (activeTpLineRef.current) {
-      s.removePriceLine(activeTpLineRef.current);
-      activeTpLineRef.current = null;
-    }
+    activeTradeLinesRef.current = [];
 
-    if (activeTrade) {
-      activeEntryLineRef.current = s.createPriceLine({
-        price: activeTrade.entryPrice,
-        color: '#2563EB',
-        lineWidth: 2,
-        lineStyle: LineStyle.Solid,
-        axisLabelVisible: true,
-        title: `OPEN ${activeTrade.side} ${activeTrade.volume}L`,
-      });
-      if (activeTrade.slPrice > 0) {
-        activeSlLineRef.current = s.createPriceLine({
-          price: activeTrade.slPrice,
-          color: '#DC2626',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
+    const tradesList = activeTrades && activeTrades.length > 0
+      ? activeTrades
+      : activeTrade
+        ? [activeTrade]
+        : [];
+
+    tradesList.forEach((tr, idx) => {
+      const prefix = tradesList.length > 1 ? `#${idx + 1} ` : '';
+      activeTradeLinesRef.current.push(
+        s.createPriceLine({
+          price: tr.entryPrice,
+          color: '#0284C7',
+          lineWidth: 3,
+          lineStyle: LineStyle.Solid,
           axisLabelVisible: true,
-          title: 'SL',
-        });
+          title: `${prefix}OPEN ${tr.side} ${tr.volume}L`,
+        })
+      );
+      if (tr.slPrice > 0) {
+        activeTradeLinesRef.current.push(
+          s.createPriceLine({
+            price: tr.slPrice,
+            color: '#FF1744',
+            lineWidth: 3,
+            lineStyle: LineStyle.Solid,
+            axisLabelVisible: true,
+            title: `${prefix}SL`,
+          })
+        );
       }
-      if (activeTrade.tpPrice > 0) {
-        activeTpLineRef.current = s.createPriceLine({
-          price: activeTrade.tpPrice,
-          color: '#16A34A',
-          lineWidth: 1,
+      if (tr.tpPrice > 0) {
+        activeTradeLinesRef.current.push(
+          s.createPriceLine({
+            price: tr.tpPrice,
+            color: '#00C853',
+            lineWidth: 3,
+            lineStyle: LineStyle.Solid,
+            axisLabelVisible: true,
+            title: `${prefix}TP`,
+          })
+        );
+      }
+    });
+  }, [activeTrade, activeTrades]);
+
+  // Render Pending Orders Price Lines (Bold SL / TP + Dashed Entry)
+  useEffect(() => {
+    if (!candleSeriesRef.current) return;
+    const s = candleSeriesRef.current;
+
+    for (const line of pendingOrderLinesRef.current) {
+      try { s.removePriceLine(line); } catch (_) {}
+    }
+    pendingOrderLinesRef.current = [];
+
+    for (const poOrd of pendingOrders) {
+      const entryColor = poOrd.side === 'LONG' ? '#0284C7' : '#E11D48';
+      pendingOrderLinesRef.current.push(
+        s.createPriceLine({
+          price: poOrd.entryPrice,
+          color: entryColor,
+          lineWidth: 2,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: 'TP',
-        });
+          title: `${poOrd.orderType.replace('_', ' ')} ${poOrd.volume.toFixed(2)}L`,
+        })
+      );
+      if (poOrd.slPrice > 0) {
+        pendingOrderLinesRef.current.push(
+          s.createPriceLine({
+            price: poOrd.slPrice,
+            color: '#FF1744',
+            lineWidth: 3,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: 'SL',
+          })
+        );
+      }
+      if (poOrd.tpPrice > 0) {
+        pendingOrderLinesRef.current.push(
+          s.createPriceLine({
+            price: poOrd.tpPrice,
+            color: '#00C853',
+            lineWidth: 3,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: 'TP',
+          })
+        );
       }
     }
-  }, [activeTrade]);
+  }, [pendingOrders]);
 
   // Render Planned Order Price Lines on Right Price Scale (axis labels)
   useEffect(() => {
@@ -718,8 +1250,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     if (plannedOrder && plannedOrder.entryPrice > 0) {
       plannedEntryLineRef.current = s.createPriceLine({
         price: plannedOrder.entryPrice,
-        color: '#06B6D4',
-        lineWidth: 2,
+        color: '#0284C7',
+        lineWidth: 3,
         lineStyle: LineStyle.Solid,
         axisLabelVisible: true,
         title: `PLAN ${plannedOrder.side} ${plannedOrder.lotSize}L`,
@@ -727,8 +1259,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       if (plannedOrder.slPrice && plannedOrder.slPrice > 0) {
         plannedSlLineRef.current = s.createPriceLine({
           price: plannedOrder.slPrice,
-          color: '#EF4444',
-          lineWidth: 1,
+          color: '#FF1744',
+          lineWidth: 3,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
           title: 'PLAN SL',
@@ -737,8 +1269,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       if (plannedOrder.tpPrice && plannedOrder.tpPrice > 0) {
         plannedTpLineRef.current = s.createPriceLine({
           price: plannedOrder.tpPrice,
-          color: '#10B981',
-          lineWidth: 1,
+          color: '#00C853',
+          lineWidth: 3,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
           title: 'PLAN TP',
@@ -747,54 +1279,265 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     }
   }, [plannedOrder]);
 
-  // ─── Drag Capture Phase ──────────────────────────────────────────────────
-  const handleContainerPointerDownCapture = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+  // Shared hit-test for active trades and pending order lines on the chart canvas
+  const hitTestOrderLines = useCallback((relY: number) => {
     const series = candleSeriesRef.current;
-    const po = plannedOrderRef.current;
-    const container = chartContainerRef.current;
-
-    if (!container || !series || !po || !(po.entryPrice > 0)) return;
-
-    const rect = container.getBoundingClientRect();
-    const clickY = e.clientY - rect.top;
+    if (!series) return null;
     const HIT_RADIUS = 16;
 
-    const entryY = series.priceToCoordinate(po.entryPrice);
-    const slY = po.slPrice && po.slPrice > 0 ? series.priceToCoordinate(po.slPrice) : null;
-    const tpY = po.tpPrice && po.tpPrice > 0 ? series.priceToCoordinate(po.tpPrice) : null;
+    const tradesList = activeTradesRef.current && activeTradesRef.current.length > 0
+      ? activeTradesRef.current
+      : activeTradeRef.current
+        ? [activeTradeRef.current]
+        : [];
 
-    let hitType: 'ENTRY' | 'SL' | 'TP' | null = null;
-    if (entryY !== null && Math.abs(clickY - entryY) <= HIT_RADIUS) hitType = 'ENTRY';
-    else if (slY !== null && Math.abs(clickY - slY) <= HIT_RADIUS) hitType = 'SL';
-    else if (tpY !== null && Math.abs(clickY - tpY) <= HIT_RADIUS) hitType = 'TP';
-
-    if (hitType) {
-      e.preventDefault();
-      e.stopPropagation(); // Stop TV from receiving the drag
-      activeDragTypeRef.current = hitType;
-      
-      // Capture pointer so we keep getting move events even if mouse leaves the container
-      try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+    for (const tr of tradesList) {
+      const slY = tr.slPrice > 0 ? series.priceToCoordinate(tr.slPrice) : null;
+      const tpY = tr.tpPrice > 0 ? series.priceToCoordinate(tr.tpPrice) : null;
+      const entryY = series.priceToCoordinate(tr.entryPrice);
+      if (slY !== null && Math.abs(relY - slY) <= HIT_RADIUS) {
+        return { kind: 'ACTIVE' as const, lineType: 'SL' as const, trade: tr };
+      }
+      if (tpY !== null && Math.abs(relY - tpY) <= HIT_RADIUS) {
+        return { kind: 'ACTIVE' as const, lineType: 'TP' as const, trade: tr };
+      }
+      if (entryY !== null && Math.abs(relY - entryY) <= HIT_RADIUS) {
+        return { kind: 'ACTIVE' as const, lineType: 'ENTRY' as const, trade: tr };
+      }
     }
+
+    for (const poOrd of pendingOrdersRef.current) {
+      const entryY = series.priceToCoordinate(poOrd.entryPrice);
+      const slY = poOrd.slPrice > 0 ? series.priceToCoordinate(poOrd.slPrice) : null;
+      const tpY = poOrd.tpPrice > 0 ? series.priceToCoordinate(poOrd.tpPrice) : null;
+      if (
+        (entryY !== null && Math.abs(relY - entryY) <= HIT_RADIUS) ||
+        (slY !== null && Math.abs(relY - slY) <= HIT_RADIUS) ||
+        (tpY !== null && Math.abs(relY - tpY) <= HIT_RADIUS)
+      ) {
+        return { kind: 'PENDING' as const, pending: poOrd };
+      }
+    }
+
+    return null;
   }, []);
+
+  // ─── Capture Phase: Planned Order Handles + Active/Pending Orders + Drawing Tools ──
+  const handleContainerPointerDownCapture = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const series = candleSeriesRef.current;
+    const container = chartContainerRef.current;
+    if (!container || !series) return;
+    if (!container.contains(e.target as Node)) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const rect = container.getBoundingClientRect();
+    const relX = e.clientX - rect.left;
+    const relY = e.clientY - rect.top;
+
+    // 1. Planned Order Handle Drag Priority
+    const po = plannedOrderRef.current;
+    if (po && po.entryPrice > 0) {
+      const HIT_RADIUS = 16;
+      const entryY = series.priceToCoordinate(po.entryPrice);
+      const slY = po.slPrice && po.slPrice > 0 ? series.priceToCoordinate(po.slPrice) : null;
+      const tpY = po.tpPrice && po.tpPrice > 0 ? series.priceToCoordinate(po.tpPrice) : null;
+
+      let hitType: 'ENTRY' | 'SL' | 'TP' | null = null;
+      if (entryY !== null && Math.abs(relY - entryY) <= HIT_RADIUS) hitType = 'ENTRY';
+      else if (slY !== null && Math.abs(relY - slY) <= HIT_RADIUS) hitType = 'SL';
+      else if (tpY !== null && Math.abs(relY - tpY) <= HIT_RADIUS) hitType = 'TP';
+
+      if (hitType) {
+        e.preventDefault();
+        e.stopPropagation();
+        activeDragTypeRef.current = hitType;
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
+    }
+
+    const mapper = buildCoordMapper();
+    if (!mapper) return;
+    if (relX < 0 || relX >= mapper.plotWidth || relY < 0 || relY >= mapper.plotHeight) {
+      return;
+    }
+
+    const tool = activeToolRef.current;
+
+    // 1b. Executed Active Trade & Pending Order Lines (clickable to modify/close, SL/TP draggable)
+    if ((tool === 'cursor' || tool === 'crosshair') && appModeRef.current !== 'selecting') {
+      const orderHit = hitTestOrderLines(relY);
+      if (orderHit) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (orderHit.kind === 'ACTIVE') {
+          if ((orderHit.lineType === 'SL' || orderHit.lineType === 'TP') && orderHit.trade.id && onModifyActiveTradeRef.current) {
+            const initialPrice = orderHit.lineType === 'SL' ? orderHit.trade.slPrice : orderHit.trade.tpPrice;
+            activeTradeDragRef.current = {
+              trade: orderHit.trade,
+              lineType: orderHit.lineType,
+              startX: e.clientX,
+              startY: e.clientY,
+              previewPrice: initialPrice,
+              hasDragged: false,
+            };
+          } else {
+            clickedOrderCandidateRef.current = {
+              kind: 'ACTIVE',
+              trade: orderHit.trade,
+              startX: e.clientX,
+              startY: e.clientY,
+            };
+          }
+          try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+          return;
+        }
+        if (orderHit.kind === 'PENDING') {
+          clickedOrderCandidateRef.current = {
+            kind: 'PENDING',
+            pending: orderHit.pending,
+            startX: e.clientX,
+            startY: e.clientY,
+          };
+          try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+          return;
+        }
+      }
+    }
+
+    // 2. Active Drawing Tool Creation
+    if (tool !== 'cursor' && tool !== 'crosshair') {
+      e.preventDefault();
+      e.stopPropagation();
+      measureBoxRef.current = null;
+
+      const timeMs = mapper.xToTimeMs(relX);
+      const rawPrice = mapper.yToPrice(relY);
+      if (timeMs === null || rawPrice === null || isNaN(rawPrice) || rawPrice <= 0) return;
+      const price = formatPriceStep(rawPrice, symbolRef.current);
+
+      if (tool === 'hline') {
+        const nd: DrawingItem = { id: `d-${Date.now()}`, type: 'hline', price };
+        onDrawingsChangeRef.current?.([...drawingsRef.current, nd]);
+        onSelectDrawingRef.current?.(nd.id);
+        onToolChangeRef.current?.('cursor');
+        requestAnimationFrame(() => redrawDragCanvas());
+        return;
+      }
+
+      if (tool === 'vline') {
+        const nd: DrawingItem = { id: `d-${Date.now()}`, type: 'vline', time: timeMs };
+        onDrawingsChangeRef.current?.([...drawingsRef.current, nd]);
+        onSelectDrawingRef.current?.(nd.id);
+        onToolChangeRef.current?.('cursor');
+        requestAnimationFrame(() => redrawDragCanvas());
+        return;
+      }
+
+      if (tool === 'long_position' || tool === 'short_position') {
+        const isLong = tool === 'long_position';
+        const dist = calculateAdaptiveSlDistance(candlesRef.current, price, symbolRef.current);
+        const slPrice = formatPriceStep(isLong ? Math.max(0.01, price - dist) : price + dist, symbolRef.current);
+        const tpPrice = formatPriceStep(isLong ? price + dist * 2 : Math.max(0.01, price - dist * 2), symbolRef.current);
+        const endTime = timeMs + getTimeframeSeconds(timeframeRef.current) * 1000 * 18;
+        const nd: DrawingItem = {
+          id: `d-${Date.now()}`,
+          type: tool,
+          startTime: timeMs,
+          endTime,
+          startPrice: price,
+          slPrice,
+          tpPrice,
+          lockRR: lockRRRef.current,
+        };
+        onDrawingsChangeRef.current?.([...drawingsRef.current, nd]);
+        onSelectDrawingRef.current?.(nd.id);
+        onToolChangeRef.current?.('cursor');
+        requestAnimationFrame(() => redrawDragCanvas());
+        return;
+      }
+
+      // Multi-point tools: trendline, rect, fibonacci, measure
+      if (!drawingDraftRef.current) {
+        drawingDraftRef.current = {
+          id: `d-${Date.now()}`,
+          type: tool,
+          startTime: timeMs,
+          startPrice: price,
+          endTime: timeMs,
+          endPrice: price,
+          ...(tool === 'fibonacci'
+            ? { fibLevels: DEFAULT_FIBONACCI_LEVELS.map((l) => ({ ...l })) }
+            : {}),
+        };
+        draftOriginPxRef.current = { x: relX, y: relY };
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+        requestAnimationFrame(() => redrawDragCanvas());
+      } else {
+        const completed: OverlayDrawingItem = {
+          ...drawingDraftRef.current,
+          endTime: timeMs,
+          endPrice: price,
+        };
+        drawingDraftRef.current = null;
+        draftOriginPxRef.current = null;
+        if (completed.type === 'measure') {
+          measureBoxRef.current = completed;
+        } else {
+          onDrawingsChangeRef.current?.([...drawingsRef.current, completed as DrawingItem]);
+          onSelectDrawingRef.current?.(completed.id);
+        }
+        onToolChangeRef.current?.('cursor');
+        requestAnimationFrame(() => redrawDragCanvas());
+      }
+      return;
+    }
+
+    // 3. Cursor / Crosshair Mode: Check existing drawing hit for selection / drag
+    if (appModeRef.current !== 'selecting') {
+      const hit = hitTestDrawings(relX, relY, mapper, drawingsRef.current, selectedDrawingIdRef.current);
+      if (hit) {
+        e.preventDefault();
+        e.stopPropagation();
+        measureBoxRef.current = null;
+        onSelectDrawingRef.current?.(hit.drawing.id);
+        const startTimeMs = mapper.xToTimeMs(relX) ?? Date.now();
+        const rawP = mapper.yToPrice(relY);
+        const startPrice = rawP !== null && !isNaN(rawP) ? rawP : 0;
+        activeDrawingDragRef.current = {
+          drawingId: hit.drawing.id,
+          handleType: hit.handleType,
+          initialDrawing: { ...hit.drawing },
+          startTimeMs,
+          startPrice,
+        };
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+        requestAnimationFrame(() => redrawDragCanvas());
+        return;
+      }
+      emptyTapStartRef.current = { x: e.clientX, y: e.clientY };
+    }
+  }, [buildCoordMapper, redrawDragCanvas]);
 
   const handleContainerPointerMoveCapture = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     const series = candleSeriesRef.current;
-    const po = plannedOrderRef.current;
     const container = chartContainerRef.current;
-    if (!container || !series || !po) return;
+    if (!container || !series) return;
 
-    // If we are actively dragging, stop TV from getting move events so it doesn't pan
-    if (activeDragTypeRef.current) {
+    const rect = container.getBoundingClientRect();
+    const relX = e.clientX - rect.left;
+    const relY = e.clientY - rect.top;
+
+    // 1. Active Planned Order Handle Drag
+    const po = plannedOrderRef.current;
+    if (activeDragTypeRef.current && po) {
       e.preventDefault();
       e.stopPropagation();
 
-      const rect = container.getBoundingClientRect();
-      const relativeY = e.clientY - rect.top;
-      const rawPrice = series.coordinateToPrice(relativeY);
+      const rawPrice = series.coordinateToPrice(relY);
       if (rawPrice === null || isNaN(rawPrice) || rawPrice <= 0) return;
 
-      const newPrice = formatPriceStep(rawPrice, symbol);
+      const newPrice = formatPriceStep(rawPrice, symbolRef.current);
       const type = activeDragTypeRef.current;
 
       let newEntry = po.entryPrice;
@@ -815,42 +1558,249 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       return;
     }
 
-    // Dynamic cursor based on hover
-    if (!(po.entryPrice > 0)) return;
+    // 1b. Active Trade SL/TP Drag Preview
+    if (activeTradeDragRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      const drag = activeTradeDragRef.current;
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) > 5) {
+        drag.hasDragged = true;
+      }
+      if (drag.hasDragged) {
+        const rawPrice = series.coordinateToPrice(relY);
+        if (rawPrice !== null && !isNaN(rawPrice) && rawPrice > 0) {
+          drag.previewPrice = formatPriceStep(rawPrice, symbolRef.current);
+          requestAnimationFrame(() => redrawDragCanvas());
+        }
+      }
+      return;
+    }
 
-    const rect = container.getBoundingClientRect();
-    const mouseY = e.clientY - rect.top;
-    const HIT_RADIUS = 16;
+    // 2. Active Drawing Draft Preview
+    if (drawingDraftRef.current) {
+      const mapper = buildCoordMapper();
+      if (mapper) {
+        const timeMs = mapper.xToTimeMs(relX);
+        const rawPrice = mapper.yToPrice(relY);
+        if (timeMs !== null && rawPrice !== null && !isNaN(rawPrice) && rawPrice > 0) {
+          drawingDraftRef.current = {
+            ...drawingDraftRef.current,
+            endTime: timeMs,
+            endPrice: formatPriceStep(rawPrice, symbolRef.current),
+          };
+          requestAnimationFrame(() => redrawDragCanvas());
+        }
+      }
+      return;
+    }
 
-    const entryY = series.priceToCoordinate(po.entryPrice);
-    const slY = po.slPrice && po.slPrice > 0 ? series.priceToCoordinate(po.slPrice) : null;
-    const tpY = po.tpPrice && po.tpPrice > 0 ? series.priceToCoordinate(po.tpPrice) : null;
+    // 3. Active Drawing Drag / Handle Resize
+    if (activeDrawingDragRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      const mapper = buildCoordMapper();
+      if (!mapper) return;
+      const curTimeMs = mapper.xToTimeMs(relX);
+      const curPrice = mapper.yToPrice(relY);
+      if (curTimeMs === null || curPrice === null || isNaN(curPrice) || curPrice <= 0) return;
 
-    const nearHandle = (entryY !== null && Math.abs(mouseY - entryY) <= HIT_RADIUS)
-      || (slY !== null && Math.abs(mouseY - slY) <= HIT_RADIUS)
-      || (tpY !== null && Math.abs(mouseY - tpY) <= HIT_RADIUS);
+      const drag = activeDrawingDragRef.current;
+      const updated = applyDrawingHandleDrag(
+        drag.initialDrawing,
+        drag.handleType,
+        curTimeMs,
+        curPrice,
+        drag.startTimeMs,
+        drag.startPrice,
+        lockRRRef.current,
+        (p) => formatPriceStep(p, symbolRef.current)
+      );
+      const nextDrawings = drawingsRef.current.map((d) =>
+        d.id === drag.drawingId ? (updated as DrawingItem) : d
+      );
+      drawingsRef.current = nextDrawings;
+      onDrawingsChangeRef.current?.(nextDrawings);
+      requestAnimationFrame(() => redrawDragCanvas());
+      return;
+    }
 
-    // Apply cursor to the TV container (or child) so it overrides TV's default crosshair if possible
-    // Note: TradingView uses its own cursor, so we might need to force it
-    if (nearHandle) {
-      container.style.cursor = 'ns-resize';
-      // TV child might need it too
-      const tvDiv = container.querySelector('.tv-lightweight-charts') as HTMLElement;
-      if (tvDiv) tvDiv.style.cursor = 'ns-resize';
+    // 4. Hover cursor feedback
+    const tool = activeToolRef.current;
+    const tvDiv = container.querySelector('.tv-lightweight-charts') as HTMLElement | null;
+
+    if (tool !== 'cursor' && tool !== 'crosshair') {
+      const mapper = buildCoordMapper();
+      const inPlot = mapper ? (relX >= 0 && relX < mapper.plotWidth && relY >= 0 && relY < mapper.plotHeight) : true;
+      const cur = inPlot ? 'crosshair' : '';
+      container.style.cursor = cur || 'default';
+      if (tvDiv) tvDiv.style.cursor = cur;
+      return;
+    }
+
+    if (po && po.entryPrice > 0) {
+      const HIT_RADIUS = 16;
+      const entryY = series.priceToCoordinate(po.entryPrice);
+      const slY = po.slPrice && po.slPrice > 0 ? series.priceToCoordinate(po.slPrice) : null;
+      const tpY = po.tpPrice && po.tpPrice > 0 ? series.priceToCoordinate(po.tpPrice) : null;
+      const nearPlanned = (entryY !== null && Math.abs(relY - entryY) <= HIT_RADIUS)
+        || (slY !== null && Math.abs(relY - slY) <= HIT_RADIUS)
+        || (tpY !== null && Math.abs(relY - tpY) <= HIT_RADIUS);
+      if (nearPlanned) {
+        container.style.cursor = 'ns-resize';
+        if (tvDiv) tvDiv.style.cursor = 'ns-resize';
+        return;
+      }
+    }
+
+    if (appModeRef.current !== 'selecting') {
+      const orderHit = hitTestOrderLines(relY);
+      if (orderHit) {
+        const cur = orderHit.kind === 'ACTIVE' && (orderHit.lineType === 'SL' || orderHit.lineType === 'TP') && orderHit.trade.id && onModifyActiveTradeRef.current
+          ? 'ns-resize'
+          : 'pointer';
+        container.style.cursor = cur;
+        if (tvDiv) tvDiv.style.cursor = cur;
+        return;
+      }
+    }
+
+    const mapper = buildCoordMapper();
+    const hit = mapper
+      ? hitTestDrawings(relX, relY, mapper, drawingsRef.current, selectedDrawingIdRef.current)
+      : null;
+    if (hit) {
+      const c = hit.handleType === 'SL' || hit.handleType === 'TP' || hit.handleType === 'ENTRY'
+        ? 'ns-resize'
+        : hit.handleType === 'WIDTH'
+          ? 'ew-resize'
+          : hit.handleType === 'P1' || hit.handleType === 'P2'
+            ? 'crosshair'
+            : 'move';
+      container.style.cursor = c;
+      if (tvDiv) tvDiv.style.cursor = c;
     } else {
       container.style.cursor = 'crosshair';
-      const tvDiv = container.querySelector('.tv-lightweight-charts') as HTMLElement;
       if (tvDiv) tvDiv.style.cursor = '';
     }
-  }, [symbol, onPlannedOrderChange, redrawDragCanvas]);
+  }, [onPlannedOrderChange, buildCoordMapper, redrawDragCanvas]);
+
+  const openActiveTradePopup = useCallback((tr: ActiveTradeMarker, errMsg: string | null = null) => {
+    setSelectedPendingPopup(null);
+    setSelectedActiveTradePopup(tr);
+    setEditActiveSlStr(tr.slPrice > 0 ? formatPriceDisplay(tr.slPrice, symbolRef.current) : '');
+    setEditActiveTpStr(tr.tpPrice > 0 ? formatPriceDisplay(tr.tpPrice, symbolRef.current) : '');
+    setActiveModifyError(errMsg);
+  }, []);
 
   const handleContainerPointerUpCapture = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (activeDragTypeRef.current) {
       e.stopPropagation();
       activeDragTypeRef.current = null;
       try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+      return;
     }
-  }, []);
+
+    if (activeTradeDragRef.current) {
+      e.stopPropagation();
+      const drag = activeTradeDragRef.current;
+      activeTradeDragRef.current = null;
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+
+      if (!drag.hasDragged) {
+        openActiveTradePopup(drag.trade);
+      } else if (drag.trade.id && onModifyActiveTradeRef.current) {
+        const nextSL = drag.lineType === 'SL' ? drag.previewPrice : drag.trade.slPrice;
+        const nextTP = drag.lineType === 'TP' ? drag.previewPrice : drag.trade.tpPrice;
+        const checkType = drag.trade.side === 'LONG' ? 'MARKET_BUY' : 'MARKET_SELL';
+        const v = validateOrderPrices(checkType, 0, drag.trade.entryPrice, nextSL, nextTP, symbolRef.current);
+        if (v.isValid) {
+          void onModifyActiveTradeRef.current(drag.trade.id, { slPrice: nextSL, tpPrice: nextTP });
+        } else {
+          openActiveTradePopup(drag.trade, v.error || 'Level SL/TP tidak valid untuk arah posisi.');
+        }
+      }
+      requestAnimationFrame(() => redrawDragCanvas());
+      return;
+    }
+
+    if (clickedOrderCandidateRef.current) {
+      e.stopPropagation();
+      const cand = clickedOrderCandidateRef.current;
+      clickedOrderCandidateRef.current = null;
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+      const moved = Math.hypot(e.clientX - cand.startX, e.clientY - cand.startY);
+      if (moved < 6) {
+        if (cand.kind === 'ACTIVE' && cand.trade) {
+          openActiveTradePopup(cand.trade);
+        } else if (cand.kind === 'PENDING' && cand.pending) {
+          setSelectedActiveTradePopup(null);
+          setSelectedPendingPopup(cand.pending);
+        }
+      }
+      return;
+    }
+
+    if (activeDrawingDragRef.current) {
+      e.stopPropagation();
+      activeDrawingDragRef.current = null;
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+      return;
+    }
+
+    // Drag-to-draw completion if user pressed & dragged > 12px for multi-point tools
+    if (drawingDraftRef.current && draftOriginPxRef.current && chartContainerRef.current) {
+      const rect = chartContainerRef.current.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      const relY = e.clientY - rect.top;
+      const dist = Math.hypot(relX - draftOriginPxRef.current.x, relY - draftOriginPxRef.current.y);
+      if (dist > 12) {
+        e.stopPropagation();
+        const mapper = buildCoordMapper();
+        if (mapper) {
+          const timeMs = mapper.xToTimeMs(relX);
+          const rawPrice = mapper.yToPrice(relY);
+          const completed: OverlayDrawingItem = {
+            ...drawingDraftRef.current,
+            endTime: timeMs ?? drawingDraftRef.current.endTime,
+            endPrice:
+              rawPrice !== null && !isNaN(rawPrice) && rawPrice > 0
+                ? formatPriceStep(rawPrice, symbolRef.current)
+                : drawingDraftRef.current.endPrice,
+          };
+          drawingDraftRef.current = null;
+          draftOriginPxRef.current = null;
+          if (completed.type === 'measure') {
+            measureBoxRef.current = completed;
+          } else {
+            onDrawingsChangeRef.current?.([...drawingsRef.current, completed as DrawingItem]);
+            onSelectDrawingRef.current?.(completed.id);
+          }
+          onToolChangeRef.current?.('cursor');
+          requestAnimationFrame(() => redrawDragCanvas());
+        }
+        try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+      return;
+    }
+
+    if (emptyTapStartRef.current) {
+      const moved = Math.hypot(e.clientX - emptyTapStartRef.current.x, e.clientY - emptyTapStartRef.current.y);
+      emptyTapStartRef.current = null;
+      if (moved < 6) {
+        if (selectedActiveTradePopup) setSelectedActiveTradePopup(null);
+        if (selectedPendingPopup) setSelectedPendingPopup(null);
+        if (measureBoxRef.current) {
+          measureBoxRef.current = null;
+          requestAnimationFrame(() => redrawDragCanvas());
+        }
+        if (selectedDrawingIdRef.current) {
+          onSelectDrawingRef.current?.(null);
+        }
+      }
+    }
+  }, [buildCoordMapper, hitTestOrderLines, openActiveTradePopup, redrawDragCanvas, selectedActiveTradePopup, selectedPendingPopup]);
 
   return (
     <div
@@ -884,7 +1834,184 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         </div>
       )}
 
-      
+      {/* Executed Active Position Click-to-Modify Floating Popup */}
+      {selectedActiveTradePopup && (() => {
+        const tr = selectedActiveTradePopup;
+        const isBuy = tr.side === 'LONG';
+        const parsedSL = parseFloat(editActiveSlStr) || 0;
+        const parsedTP = parseFloat(editActiveTpStr) || 0;
+        const checkType = isBuy ? 'MARKET_BUY' : 'MARKET_SELL';
+        const validation = validateOrderPrices(checkType, 0, tr.entryPrice, parsedSL, parsedTP, symbol);
+        const stepAttr = isIndexOrCryptoSymbol((symbol || '').toUpperCase()) || (symbol || '').toUpperCase().includes('XAU') ? '0.01' : '0.0001';
+
+        const handleSavePopup = async () => {
+          if (!tr.id || !onModifyActiveTrade || !validation.isValid) return;
+          setIsSavingActiveModify(true);
+          setActiveModifyError(null);
+          try {
+            await onModifyActiveTrade(tr.id, { slPrice: parsedSL, tpPrice: parsedTP });
+            setSelectedActiveTradePopup(null);
+          } catch (err: any) {
+            setActiveModifyError(err?.message || 'Gagal menyimpan perubahan SL/TP.');
+          } finally {
+            setIsSavingActiveModify(false);
+          }
+        };
+
+        return (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 pointer-events-auto w-[340px] max-w-[94vw]">
+            <div className="bg-white/95 backdrop-blur-md border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] rounded-xl overflow-hidden">
+              <div className="flex items-center justify-between px-3 py-2 bg-[#F0F0F0] border-b-2 border-[#121212]">
+                <div className="flex items-center gap-2">
+                  <span className={`px-1.5 py-0.5 text-[10px] font-black font-mono border border-[#121212] rounded ${isBuy ? 'bg-[#E7F9F0] text-[#059669]' : 'bg-[#FDECEC] text-[#DC2626]'}`}>
+                    OPEN {isBuy ? 'BUY' : 'SELL'}
+                  </span>
+                  <span className="font-mono font-black text-xs text-[#121212]">
+                    @{formatPriceDisplay(tr.entryPrice, symbol)}
+                  </span>
+                  <span className="text-[10px] font-mono font-bold text-[#717182]">
+                    {tr.volume.toFixed(2)}L
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedActiveTradePopup(null)}
+                  className="p-1 text-[#717182] hover:text-[#121212] rounded cursor-pointer"
+                  aria-label="Tutup popup modify"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3 space-y-2.5">
+                <div className="flex items-center justify-between text-[10px] font-bold text-[#475569]">
+                  <span>Modify SL / TP (atau geser garis SL/TP di chart)</span>
+                  <button
+                    type="button"
+                    onClick={() => setEditActiveSlStr(formatPriceDisplay(tr.entryPrice, symbol))}
+                    className="px-1.5 py-0.5 bg-[#FFFDEB] border border-[#121212] rounded font-mono font-bold text-[#121212] hover:bg-[#FEF3C7] cursor-pointer"
+                  >
+                    SL → BE
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[9px] font-black uppercase text-[#DC2626] mb-0.5">Stop Loss (SL)</label>
+                    <input
+                      type="number"
+                      step={stepAttr}
+                      value={editActiveSlStr}
+                      onChange={(e) => { setEditActiveSlStr(e.target.value); setActiveModifyError(null); }}
+                      placeholder="0 (tanpa SL)"
+                      className="w-full bg-[#FFF0F0] border-2 border-[#121212] rounded px-2 py-1 text-xs font-mono font-bold text-[#121212] outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[9px] font-black uppercase text-[#059669] mb-0.5">Take Profit (TP)</label>
+                    <input
+                      type="number"
+                      step={stepAttr}
+                      value={editActiveTpStr}
+                      onChange={(e) => { setEditActiveTpStr(e.target.value); setActiveModifyError(null); }}
+                      placeholder="0 (tanpa TP)"
+                      className="w-full bg-[#F0FFF8] border-2 border-[#121212] rounded px-2 py-1 text-xs font-mono font-bold text-[#121212] outline-none"
+                    />
+                  </div>
+                </div>
+
+                {(activeModifyError || !validation.isValid) && (
+                  <div className="p-1.5 bg-[#FDECEC] border border-[#DC2626] rounded text-[10px] text-[#DC2626] font-bold leading-tight">
+                    {activeModifyError || validation.error}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5 pt-0.5">
+                  {onCloseActiveTrade && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onCloseActiveTrade(tr.id);
+                        setSelectedActiveTradePopup(null);
+                      }}
+                      className="px-2.5 py-1.5 bg-[#FEE2E2] hover:bg-[#FCA5A5] text-[#DC2626] border-2 border-[#121212] rounded font-mono font-black text-[11px] flex items-center gap-1 cursor-pointer"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                      <span>Tutup</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedActiveTradePopup(null)}
+                    className="flex-1 py-1.5 bg-white hover:bg-slate-100 border-2 border-[#121212] rounded font-mono font-bold text-[11px] text-[#121212] cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  {onModifyActiveTrade && tr.id && (
+                    <button
+                      type="button"
+                      disabled={!validation.isValid || isSavingActiveModify}
+                      onClick={handleSavePopup}
+                      className="flex-1 py-1.5 bg-[#1040C0] hover:bg-[#0D3399] disabled:bg-slate-300 disabled:text-slate-500 text-white border-2 border-[#121212] rounded font-mono font-black text-[11px] shadow-[2px_2px_0px_0px_#121212] active:shadow-none cursor-pointer"
+                    >
+                      {isSavingActiveModify ? 'Simpan...' : 'Simpan'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Pending Order Click-to-Edit/Cancel Floating Bar */}
+      {selectedPendingPopup && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 pointer-events-auto max-w-[94vw]">
+          <div className="bg-white/95 backdrop-blur-md border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] rounded-xl px-3 py-2 flex items-center gap-2.5">
+            <span className={`px-1.5 py-0.5 text-[10px] font-black font-mono border border-[#121212] rounded ${selectedPendingPopup.side === 'LONG' ? 'bg-[#E7F9F0] text-[#059669]' : 'bg-[#FDECEC] text-[#DC2626]'}`}>
+              {selectedPendingPopup.orderType.replace('_', ' ')}
+            </span>
+            <span className="font-mono font-black text-xs text-[#121212]">
+              @{formatPriceDisplay(selectedPendingPopup.entryPrice, symbol)}
+            </span>
+            {onEditPendingOrder && (
+              <button
+                type="button"
+                onClick={() => {
+                  onEditPendingOrder(selectedPendingPopup);
+                  setSelectedPendingPopup(null);
+                }}
+                className="flex items-center gap-1 px-2 py-1 bg-[#1040C0] hover:bg-[#0D3399] text-white font-bold text-xs rounded border border-[#121212] cursor-pointer"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>Edit</span>
+              </button>
+            )}
+            {onCancelPendingOrder && (
+              <button
+                type="button"
+                onClick={() => {
+                  onCancelPendingOrder(selectedPendingPopup.id);
+                  setSelectedPendingPopup(null);
+                }}
+                className="flex items-center gap-1 px-2 py-1 bg-[#FEE2E2] hover:bg-[#FCA5A5] text-[#DC2626] font-bold text-xs rounded border border-[#121212] cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Hapus</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSelectedPendingPopup(null)}
+              className="p-1 text-[#717182] hover:text-[#121212] rounded cursor-pointer"
+              aria-label="Tutup popup pending"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Visual Order Confirmation UI (RESTORED ORIGINAL UI) */}
       {isVisualOrderActive && plannedOrder && (() => {
         const isBuy = plannedOrder.side === 'BUY';
@@ -1063,10 +2190,67 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       )}
 
       {appMode === 'selecting' && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-[#FEF08A] border-2 border-[#121212] px-3 py-1 text-xs font-bold text-[#121212] shadow-[2px_2px_0px_0px_#121212] z-20 animate-pulse">
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-[#FEF08A] border-2 border-[#121212] px-3 py-1 text-xs font-bold text-[#121212] shadow-[2px_2px_0px_0px_#121212] z-20 animate-pulse pointer-events-none">
           📍 Klik candle pada chart untuk memilih titik awal Replay
         </div>
       )}
+
+      {/* Double Click / Double Tap Replay Start Confirmation Dialog */}
+      <AnimatePresence>
+        {dblConfirm && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.14 }}
+              className="absolute inset-0 bg-black/40 backdrop-blur-[2px]"
+              onClick={() => setDblConfirm(null)}
+              aria-hidden="true"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.92, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.92, y: 8 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="relative z-10 bg-white border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] rounded-lg p-4 max-w-[280px] w-[90%] space-y-3"
+            >
+              <div className="font-black text-[#121212] text-sm uppercase tracking-wide">
+                Mulai Replay di Titik Ini?
+              </div>
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between border border-[#121212] bg-slate-50 rounded px-2.5 py-1.5">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-[#717182]">Waktu</span>
+                  <span className="text-xs font-mono font-bold text-[#121212]">{format(dblConfirm.time, 'yyyy-MM-dd HH:mm')}</span>
+                </div>
+                <div className="flex items-center justify-between border border-[#121212] bg-slate-50 rounded px-2.5 py-1.5">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-[#717182]">Harga</span>
+                  <span className="text-xs font-mono font-bold text-[#121212]">{formatPriceDisplay(dblConfirm.price, symbol)}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDblConfirm(null)}
+                  className="flex-1 border-2 border-[#121212] bg-white text-[#121212] font-bold text-xs px-3 py-1.5 rounded hover:bg-slate-50 active:translate-y-[1px] transition-transform cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReplaySelectionClick?.(dblConfirm.time);
+                    setDblConfirm(null);
+                  }}
+                  className="flex-1 border-2 border-[#121212] bg-[#121212] text-white font-bold text-xs px-3 py-1.5 rounded hover:bg-[#2a2a2a] active:translate-y-[1px] shadow-[2px_2px_0px_0px_#717182] active:shadow-none transition-all cursor-pointer"
+                >
+                  Set Replay Start
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

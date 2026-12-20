@@ -47,7 +47,7 @@ export default function AiAdvisorAudit({ sessionId, tradeId, type, title }: AiAd
   const [modelUsed, setModelUsed] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showConfig, setShowConfig] = useState(false);
-  const [modelInput, setModelInput] = useState('ag/gemini-3.7-flash-low');
+  const [modelInput, setModelInput] = useState('gemini-4-hydrogen-low');
 
   const [language, setLanguage] = useState<'id' | 'en'>('id');
 
@@ -75,7 +75,7 @@ export default function AiAdvisorAudit({ sessionId, tradeId, type, title }: AiAd
         setModelUsed(json.meta.modelUsed);
       }
     } catch (err: any) {
-      setError(err.message || 'Error communicating with 9Router LLM backend');
+      setError(err.message || 'Error communicating with AGY AI backend');
     } finally {
       setLoading(false);
     }
@@ -153,7 +153,18 @@ export default function AiAdvisorAudit({ sessionId, tradeId, type, title }: AiAd
             </Badge>
           )}
           <button
-            onClick={() => setShowConfig(!showConfig)}
+            onClick={() => {
+              const nextOpen = !showConfig;
+              setShowConfig(nextOpen);
+              if (nextOpen) {
+                apiFetch(apiUrl('/ai/config'))
+                  .then((r) => r.json())
+                  .then((d) => {
+                    if (d.ok && d.config?.model) setModelInput(d.config.model);
+                  })
+                  .catch(() => {});
+              }
+            }}
             className="text-[#A0A0A0] hover:text-white text-xs font-mono underline"
           >
             Config
@@ -164,13 +175,27 @@ export default function AiAdvisorAudit({ sessionId, tradeId, type, title }: AiAd
       <CardBody className="p-4 space-y-4">
         {showConfig && (
           <div className="bg-[#F8F9FA] border-2 border-[#121212] p-3 rounded-lg space-y-2">
-            <div className="text-xs font-bold uppercase tracking-wider text-[#121212]">Model Config (Local 9Router)</div>
+            <div className="text-xs font-bold uppercase tracking-wider text-[#121212]">Model Config (Antigravity AGY AI)</div>
+            <div className="flex flex-wrap gap-1.5">
+              {['gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high'].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setModelInput(preset)}
+                  className={`px-2 py-0.5 text-[10px] font-mono font-bold border border-[#121212] rounded cursor-pointer ${
+                    modelInput === preset ? 'bg-[#FFD000] text-[#121212]' : 'bg-white text-[#475569] hover:bg-slate-100'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
             <div className="flex gap-2">
               <input
                 type="text"
                 value={modelInput}
                 onChange={(e) => setModelInput(e.target.value)}
-                placeholder="e.g. ag/gemini-3.7-flash-low"
+                placeholder="e.g. gemini-4-hydrogen-low"
                 className="text-xs font-mono p-2 border-2 border-[#121212] flex-1"
               />
               <Button size="sm" variant="yellow" onClick={updateConfig}>Save & Re-run</Button>

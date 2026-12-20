@@ -95,7 +95,7 @@ export function AiReplayCopilot({
     setAppliedToast(null);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
 
     try {
       const recentCandles = candles.slice(-40);
@@ -137,7 +137,7 @@ export function AiReplayCopilot({
       try {
         json = JSON.parse(text);
       } catch (parseErr) {
-        throw new Error('Gagal terhubung ke AI Service / Ngrok Tunnel. Periksa koneksi backend.');
+        throw new Error('Gagal terhubung ke AGY AI Backend. Periksa koneksi server.');
       }
 
       if (!res.ok || !json.ok) {
@@ -147,7 +147,7 @@ export function AiReplayCopilot({
       setSignal(json.signal);
     } catch (err: any) {
       if (err.name === 'AbortError') {
-        setError('Request AI Copilot mengalami timeout (>12 detik). Silakan coba lagi.');
+        setError('Request AGY AI Copilot mengalami timeout (>30 detik). Silakan coba lagi.');
       } else {
         setError(err.message || 'Connection error with AI Copilot');
       }

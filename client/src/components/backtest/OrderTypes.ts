@@ -399,7 +399,7 @@ export function validateOrderPrices(
       if (numSL > 0 && numSL <= entryPrice) {
         return { isValid: false, error: 'Sell Stop: Stop Loss harus berada di atas harga Entry.' };
       }
-      if (numTP > 0 && numTP <= entryPrice) {
+      if (numTP > 0 && numTP >= entryPrice) {
         return { isValid: false, error: 'Sell Stop: Take Profit harus berada di bawah harga Entry.' };
       }
       return { isValid: true };

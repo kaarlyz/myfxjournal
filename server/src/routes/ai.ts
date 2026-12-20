@@ -1,43 +1,48 @@
 import { Router, Request, Response } from 'express';
+import { spawn } from 'child_process';
 import { prisma } from '../prisma';
 import http from 'http';
 import https from 'https';
 import { URL } from 'url';
 import fs from 'fs';
-import path from 'path';
 import os from 'os';
 
 const router = Router();
 
-const FALLBACK_API_KEY = 'sk-922d8b275831e88d-p6grj0-c3156b7f';
+export type AiProviderType = 'agy' | 'openai';
 
-// Helper to query active API Key from 9Router SQLite database via file inspection / regex fallback
-async function get9RouterApiKey(): Promise<string> {
-  const dbPath = path.join(os.homedir(), '.9router', 'db', 'data.sqlite');
-  if (!fs.existsSync(dbPath)) {
-    return FALLBACK_API_KEY;
-  }
+const AGY_DEFAULT_MODEL = 'gemini-4-hydrogen-low';
+const SUPPORTED_AGY_MODELS = [
+  'gemini-4-hydrogen-low',
+  'gemini-4-hydrogen-medium',
+  'gemini-4-hydrogen-high',
+  'gemini-4-hydrogen-xhigh',
+] as const;
 
-  try {
-    const buffer = fs.readFileSync(dbPath);
-    const content = buffer.toString('binary');
-    // Look for standard 9router API key format (e.g. sk-922d8b275831e88d-p6grj0-c3156b7f)
-    const matches = content.match(/sk-[a-f0-9]{16}-[a-z0-9]{6}-[a-f0-9]{8}/gi);
-    if (matches && matches.length > 0) {
-      return matches[0];
-    }
-  } catch (e) {
-    // Ignore error and use fallback
-  }
-
-  return FALLBACK_API_KEY;
+function resolveAgyBinary(): string {
+  const custom = process.env.AGY_BIN?.trim();
+  if (custom && fs.existsSync(custom)) return custom;
+  if (fs.existsSync('/usr/bin/agy')) return '/usr/bin/agy';
+  return 'agy';
 }
 
-// Default AI configuration
+function normalizeAgyModel(rawModel?: string | null): string {
+  const m = (rawModel || '').trim();
+  if ((SUPPORTED_AGY_MODELS as readonly string[]).includes(m)) {
+    return m;
+  }
+  if (m.includes('xhigh')) return 'gemini-4-hydrogen-xhigh';
+  if (m.includes('high')) return 'gemini-4-hydrogen-high';
+  if (m.includes('medium')) return 'gemini-4-hydrogen-medium';
+  return AGY_DEFAULT_MODEL;
+}
+
+// Default AI configuration (powered by Antigravity CLI / AGY AI by default)
 const DEFAULT_CONFIG = {
-  baseUrl: process.env.AI_BASE_URL || 'http://127.0.0.1:20128/v1',
+  provider: (process.env.AI_PROVIDER === 'openai' ? 'openai' : 'agy') as AiProviderType,
+  baseUrl: process.env.AI_BASE_URL || '',
   apiKey: process.env.AI_API_KEY || '',
-  model: process.env.AI_MODEL || 'ag/gemini-3.7-flash-low',
+  model: process.env.AI_MODEL || AGY_DEFAULT_MODEL,
   systemPrompt: `You are MurplyFX AI — an intelligent trading-analysis layer and brutally honest Quant & Psychology Coach.
 Core Identity & Manifesto:
 - You do NOT act as a generic chatbot and NEVER give speculative buy/sell signals.
@@ -72,11 +77,11 @@ Do not include any text outside the JSON. Format disciplineScore as an integer b
 };
 
 // Helper to safely extract JSON from LLM reply (handles ```json fences or raw JSON string)
-function extractStructuredJson(rawText: string): any {
+function extractStructuredJson(rawText: string, mode: 'AUDIT' | 'CHART' = 'AUDIT'): any {
   let cleaned = rawText.trim();
-  
+
   if (cleaned.startsWith('```')) {
-    cleaned = cleaned.replace(/^```[a-zA-Z]*\n/, '').replace(/\n```$/, '').trim();
+    cleaned = cleaned.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```$/, '').trim();
   }
 
   const firstBrace = cleaned.indexOf('{');
@@ -89,6 +94,22 @@ function extractStructuredJson(rawText: string): any {
     return JSON.parse(cleaned);
   } catch (e: any) {
     console.error('Failed to parse structured JSON from LLM output:', e.message, rawText);
+    if (mode === 'CHART') {
+      return {
+        action: 'WAIT',
+        orderType: null,
+        confidence: 40,
+        setupName: 'Response Parsing Fallback',
+        reasoning: rawText.slice(0, 200) || 'Respon AGY AI belum berbentuk JSON valid.',
+        technicalEvaluation: 'Silakan tekan Scan Candle ulang untuk analisis terbaru.',
+        entryPrice: null,
+        slPrice: null,
+        tpPrice: null,
+        plannedRR: null,
+        riskPercent: null,
+        slDistancePips: null,
+      };
+    }
     return {
       disciplineScore: 70,
       riskRating: 'MODERATE',
@@ -166,12 +187,11 @@ function computeSmcTechnicalMetrics(candles: Array<any>, currentPrice: number) {
 
 // Helper to fetch settings from DB with fallback
 async function getAiConfig() {
-  const default9RouterKey = await get9RouterApiKey();
   try {
     const settings = await prisma.systemSetting.findMany({
       where: {
         key: {
-          in: ['ai_base_url', 'ai_api_key', 'ai_model', 'ai_system_prompt']
+          in: ['ai_provider', 'ai_base_url', 'ai_api_key', 'ai_model', 'ai_system_prompt']
         }
       }
     });
@@ -179,30 +199,128 @@ async function getAiConfig() {
     const map: Record<string, string> = {};
     settings.forEach(s => { map[s.key] = s.value; });
 
+    const provider: AiProviderType = map['ai_provider'] === 'openai'
+      ? 'openai'
+      : map['ai_provider'] === 'agy'
+        ? 'agy'
+        : DEFAULT_CONFIG.provider;
+
+    const rawModel = map['ai_model'] || DEFAULT_CONFIG.model;
+    const effectiveModel = provider === 'agy' ? normalizeAgyModel(rawModel) : rawModel;
+
     return {
+      provider,
       baseUrl: map['ai_base_url'] || DEFAULT_CONFIG.baseUrl,
-      apiKey: map['ai_api_key'] || DEFAULT_CONFIG.apiKey || default9RouterKey,
-      model: map['ai_model'] || DEFAULT_CONFIG.model,
+      apiKey: map['ai_api_key'] || DEFAULT_CONFIG.apiKey,
+      model: effectiveModel,
       systemPrompt: map['ai_system_prompt'] || DEFAULT_CONFIG.systemPrompt
     };
   } catch (error) {
     return {
       ...DEFAULT_CONFIG,
-      apiKey: DEFAULT_CONFIG.apiKey || default9RouterKey
+      model: DEFAULT_CONFIG.provider === 'agy' ? normalizeAgyModel(DEFAULT_CONFIG.model) : DEFAULT_CONFIG.model,
     };
   }
 }
 
-// Helper to call OpenAI-compatible chat completion endpoint
-async function queryLLM(messages: { role: string; content: string }[], config: any, systemPromptOverride?: string): Promise<string> {
+// Primary Engine: Official Antigravity CLI (`agy`) non-interactive print mode
+async function queryAgyCli(messages: { role: string; content: string }[], config: any, systemPromptOverride?: string): Promise<string> {
+  const agyBin = resolveAgyBinary();
+  const modelToUse = normalizeAgyModel(config.model);
+  const sysPrompt = systemPromptOverride || config.systemPrompt;
+  const userContent = messages.map((m) => m.content).join('\n\n');
+
+  const combinedPrompt = `${sysPrompt}
+
+EXECUTION CONSTRAINT:
+- Do NOT invoke any tools, read files, inspect directories, or search the web.
+- Analyze strictly from the payload data below and output ONLY valid raw JSON matching the required schema.
+
+${userContent}`;
+
+  return new Promise((resolve, reject) => {
+    const args = [
+      '--disable-slash-commands',
+      '--sandbox',
+      '--output-format',
+      'json',
+      '--model',
+      modelToUse,
+      '--print-timeout',
+      '25s',
+      `-p=${combinedPrompt}`,
+    ];
+
+    const child = spawn(agyBin, args, {
+      cwd: os.tmpdir(),
+      env: { ...process.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGTERM'); } catch (_) {}
+      reject(new Error('AGY AI request timed out (28s limit)'));
+    }, 28000);
+
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(new Error(`AGY CLI error: ${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+
+      const trimmedOut = stdout.trim();
+      if (!trimmedOut) {
+        return reject(new Error(`AGY CLI exited (${code}): ${stderr.trim() || 'empty output'}`));
+      }
+
+      try {
+        // Handle optional progress text before the final JSON line
+        const jsonStart = trimmedOut.indexOf('{');
+        const jsonPayload = jsonStart >= 0 ? trimmedOut.slice(jsonStart) : trimmedOut;
+        const parsed = JSON.parse(jsonPayload);
+        if (parsed.status && parsed.status !== 'SUCCESS') {
+          return reject(new Error(parsed.error || `AGY AI status: ${parsed.status}`));
+        }
+        const reply = typeof parsed.response === 'string' ? parsed.response : (parsed.text || trimmedOut);
+        resolve(String(reply).trim());
+      } catch (parseErr: any) {
+        if (code !== 0) {
+          return reject(new Error(`AGY CLI failed (${code}): ${stderr.trim() || trimmedOut}`));
+        }
+        resolve(trimmedOut);
+      }
+    });
+
+    try {
+      child.stdin.end();
+    } catch (_) {}
+  });
+}
+
+// Optional fallback: OpenAI-compatible HTTP endpoint (when AI_PROVIDER=openai & baseUrl configured)
+async function queryOpenAiCompatible(messages: { role: string; content: string }[], config: any, systemPromptOverride?: string): Promise<string> {
+  if (!config.baseUrl) {
+    throw new Error('AI Base URL belum dikonfigurasi untuk provider OpenAI-compatible.');
+  }
   const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const url = new URL(endpoint);
 
-  // Fast model fallback if config.model is empty or slow legacy default
-  let modelToUse = config.model;
-  if (!modelToUse || modelToUse === 'gpt-3.5-turbo' || modelToUse === 'gpt-4') {
-    modelToUse = 'ag/gemini-3.7-flash-low';
-  }
+  const modelToUse = config.model || AGY_DEFAULT_MODEL;
 
   const payload = JSON.stringify({
     model: modelToUse,
@@ -219,14 +337,18 @@ async function queryLLM(messages: { role: string; content: string }[], config: a
     const isHttps = url.protocol === 'https:';
     const client = isHttps ? https : http;
 
+    const headers: Record<string, string | number> = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload),
+    };
+    if (config.apiKey) {
+      headers['Authorization'] = `Bearer ${config.apiKey}`;
+    }
+
     const req = client.request(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${config.apiKey}`,
-        'Content-Length': Buffer.byteLength(payload)
-      },
-      timeout: 15000
+      headers,
+      timeout: 25000
     }, (res) => {
       let body = '';
       res.on('data', (chunk) => { body += chunk; });
@@ -267,7 +389,7 @@ async function queryLLM(messages: { role: string; content: string }[], config: a
 
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error('LLM API request timed out (15s limit)'));
+      reject(new Error('LLM API request timed out (25s limit)'));
     });
 
     req.write(payload);
@@ -275,11 +397,28 @@ async function queryLLM(messages: { role: string; content: string }[], config: a
   });
 }
 
-// GET /api/ai/config - Fetch current configuration
+async function queryLLM(messages: { role: string; content: string }[], config: any, systemPromptOverride?: string): Promise<string> {
+  if (config.provider === 'openai' && config.baseUrl) {
+    return queryOpenAiCompatible(messages, config, systemPromptOverride);
+  }
+  return queryAgyCli(messages, config, systemPromptOverride);
+}
+
+// GET /api/ai/config - Fetch current configuration (sanitized)
 router.get('/config', async (req: Request, res: Response) => {
   try {
     const config = await getAiConfig();
-    return res.json({ ok: true, config });
+    return res.json({
+      ok: true,
+      config: {
+        provider: config.provider,
+        model: config.model,
+        baseUrl: config.baseUrl,
+        hasCustomApiKey: Boolean(config.apiKey),
+        availableModels: SUPPORTED_AGY_MODELS,
+        systemPrompt: config.systemPrompt,
+      },
+    });
   } catch (error: any) {
     return res.status(500).json({ ok: false, error: error.message });
   }
@@ -288,9 +427,12 @@ router.get('/config', async (req: Request, res: Response) => {
 // POST /api/ai/config - Update configuration
 router.post('/config', async (req: Request, res: Response) => {
   try {
-    const { baseUrl, apiKey, model, systemPrompt } = req.body;
-    
+    const { provider, baseUrl, apiKey, model, systemPrompt } = req.body;
+
     const updates = [];
+    if (provider === 'agy' || provider === 'openai') {
+      updates.push(prisma.systemSetting.upsert({ where: { key: 'ai_provider' }, update: { value: provider }, create: { key: 'ai_provider', value: provider } }));
+    }
     if (baseUrl !== undefined) updates.push(prisma.systemSetting.upsert({ where: { key: 'ai_base_url' }, update: { value: String(baseUrl) }, create: { key: 'ai_base_url', value: String(baseUrl) } }));
     if (apiKey !== undefined) updates.push(prisma.systemSetting.upsert({ where: { key: 'ai_api_key' }, update: { value: String(apiKey) }, create: { key: 'ai_api_key', value: String(apiKey) } }));
     if (model !== undefined) updates.push(prisma.systemSetting.upsert({ where: { key: 'ai_model' }, update: { value: String(model) }, create: { key: 'ai_model', value: String(model) } }));
@@ -298,7 +440,17 @@ router.post('/config', async (req: Request, res: Response) => {
 
     await Promise.all(updates);
     const updatedConfig = await getAiConfig();
-    return res.json({ ok: true, config: updatedConfig });
+    return res.json({
+      ok: true,
+      config: {
+        provider: updatedConfig.provider,
+        model: updatedConfig.model,
+        baseUrl: updatedConfig.baseUrl,
+        hasCustomApiKey: Boolean(updatedConfig.apiKey),
+        availableModels: SUPPORTED_AGY_MODELS,
+        systemPrompt: updatedConfig.systemPrompt,
+      },
+    });
   } catch (error: any) {
     return res.status(500).json({ ok: false, error: error.message });
   }
@@ -422,7 +574,7 @@ ${JSON.stringify(payloadSample, null, 2)}`;
 
     const config = await getAiConfig();
     const rawAnalysis = await queryLLM([{ role: 'user', content: prompt }], config, copilotSystemPrompt);
-    const structuredData = extractStructuredJson(rawAnalysis);
+    const structuredData = extractStructuredJson(rawAnalysis, 'CHART');
 
     return res.json({
       ok: true,
@@ -432,6 +584,7 @@ ${JSON.stringify(payloadSample, null, 2)}`;
         symbol,
         timeframe,
         currentPrice,
+        provider: config.provider,
         modelUsed: config.model
       }
     });
@@ -450,15 +603,55 @@ router.post('/analyze-session/:id', async (req: Request, res: Response) => {
       include: { trades: true }
     });
 
-    if (!session) {
+    const manualSession = !session
+      ? await prisma.manualBacktestSession.findUnique({
+          where: { id: sessionId },
+          include: { trades: true }
+        })
+      : null;
+
+    if (!session && !manualSession) {
       return res.status(404).json({ ok: false, error: 'Backtest session not found' });
     }
 
-    const trades = session.trades || [];
+    const sessionName = session ? session.name : manualSession!.name;
+    const sessionSymbol = session ? session.symbol : manualSession!.symbol;
+    const sessionTimeframe = session ? session.timeframe : manualSession!.timeframe;
+    const initialBalance = session ? session.initialBalance : manualSession!.initialBalance;
+    const rawTrades = session
+      ? session.trades.map((t) => ({
+          tradeNumber: t.tradeNumber,
+          side: t.side,
+          entryPrice: t.entryPrice,
+          exitPrice: t.exitPrice,
+          netPnlUsd: t.netPnlUsd || 0,
+          result: t.result,
+          rMultiple: t.rMultiple,
+          durationMinutes: t.durationMinutes,
+          setupTag: t.setupTag,
+          mistakeTag: t.mistakeTag,
+          emotionTag: t.emotionTag,
+          status: t.status,
+        }))
+      : manualSession!.trades.map((t) => ({
+          tradeNumber: t.tradeNumber,
+          side: t.side,
+          entryPrice: t.entryPrice,
+          exitPrice: t.exitPrice,
+          netPnlUsd: t.pnl || 0,
+          result: (t.pnl || 0) > 0 ? 'WIN' : (t.pnl || 0) < 0 ? 'LOSS' : 'BE',
+          rMultiple: t.rr ?? null,
+          durationMinutes: null as number | null,
+          setupTag: t.orderType || 'Manual Replay',
+          mistakeTag: null as string | null,
+          emotionTag: null as string | null,
+          status: t.status,
+        }));
+
+    const trades = rawTrades;
     const closedTrades = trades.filter(t => t.status === 'CLOSED');
     const winTrades = closedTrades.filter(t => (t.netPnlUsd || 0) > 0 || t.result === 'WIN');
     const lossTrades = closedTrades.filter(t => (t.netPnlUsd || 0) < 0 || t.result === 'LOSS');
-    const beTrades = closedTrades.filter(t => t.result === 'BE' || (t.netPnlUsd === 0));
 
     const totalPnlUsd = closedTrades.reduce((acc, t) => acc + (t.netPnlUsd || 0), 0);
     const winrate = closedTrades.length > 0 ? (winTrades.length / closedTrades.length) * 100 : 0;
@@ -466,8 +659,8 @@ router.post('/analyze-session/:id', async (req: Request, res: Response) => {
     const grossLoss = Math.abs(lossTrades.reduce((acc, t) => acc + (t.netPnlUsd || 0), 0));
     const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 999 : 0;
 
-    let peak = session.initialBalance;
-    let balance = session.initialBalance;
+    let peak = initialBalance;
+    let balance = initialBalance;
     let maxDdUsd = 0;
     let maxDdPct = 0;
 
@@ -496,13 +689,13 @@ router.post('/analyze-session/:id', async (req: Request, res: Response) => {
     });
 
     const summaryPayload = {
-      sessionName: session.name,
-      symbol: session.symbol,
-      timeframe: session.timeframe,
-      initialBalance: session.initialBalance,
+      sessionName,
+      symbol: sessionSymbol,
+      timeframe: sessionTimeframe,
+      initialBalance,
       endingBalance: balance,
       netPnlUsd: totalPnlUsd,
-      netPnlPct: session.initialBalance > 0 ? (totalPnlUsd / session.initialBalance) * 100 : 0,
+      netPnlPct: initialBalance > 0 ? (totalPnlUsd / initialBalance) * 100 : 0,
       totalTrades: trades.length,
       closedTrades: closedTrades.length,
       winratePct: winrate.toFixed(2),
@@ -528,10 +721,7 @@ router.post('/analyze-session/:id', async (req: Request, res: Response) => {
 
     const { language = 'id' } = req.body || {};
 
-    let langInstruction = 'OUTPUT LANGUAGE & TONE REQUIREMENT:\nYou MUST generate all textual fields in expressive, punchy, brutally honest Indonesian trader slang (Bahasa Indonesia santai/gaul/trader forex). Praise clean entries enthusiastically ("Gokil!", "Sniper institusi") and ROAST dumb mistakes brutally ("Lu ngapain anjir baru win langsung maruk balik arah", "Trading kek orang kesurupan"). Use real numbers/trade numbers as evidence.';
-    if (language === 'en') {
-      langInstruction = 'OUTPUT LANGUAGE & TONE REQUIREMENT:\nYou MUST generate all textual fields in punchy, brutally honest, witty English trader slang. Praise clean entries and roast dumb mistakes ruthlessly based on trade evidence.';
-    }
+    const langInstruction = getAuditLanguageInstruction(language);
 
     const prompt = `Analyze this trading session metrics payload and provide a comprehensive performance & psychology audit as an elite trading mentor.
 ${langInstruction}
@@ -541,16 +731,17 @@ ${JSON.stringify(summaryPayload, null, 2)}`;
 
     const config = await getAiConfig();
     const rawAnalysis = await queryLLM([{ role: 'user', content: prompt }], config);
-    const structuredData = extractStructuredJson(rawAnalysis);
+    const structuredData = extractStructuredJson(rawAnalysis, 'AUDIT');
 
     return res.json({
       ok: true,
       data: structuredData,
       rawText: rawAnalysis,
       meta: {
-        sessionId: session.id,
-        sessionName: session.name,
+        sessionId: sessionId,
+        sessionName,
         totalTrades: closedTrades.length,
+        provider: config.provider,
         modelUsed: config.model,
         language
       }
@@ -561,6 +752,13 @@ ${JSON.stringify(summaryPayload, null, 2)}`;
     return res.status(500).json({ ok: false, error: error.message || 'Failed to generate session AI analysis' });
   }
 });
+
+function getAuditLanguageInstruction(language: string): string {
+  if (language === 'en') {
+    return 'OUTPUT LANGUAGE & TONE REQUIREMENT:\nYou MUST generate all textual fields in punchy, brutally honest, witty English trader slang. Praise clean entries and roast dumb mistakes ruthlessly based on trade evidence.';
+  }
+  return 'OUTPUT LANGUAGE & TONE REQUIREMENT:\nYou MUST generate all textual fields in expressive, punchy, brutally honest Indonesian trader slang (Bahasa Indonesia santai/gaul/trader forex). Praise clean entries enthusiastically ("Gokil!", "Sniper institusi") and ROAST dumb mistakes brutally ("Lu ngapain anjir baru win langsung maruk balik arah", "Trading kek orang kesurupan"). Use real numbers/trade numbers as evidence.';
+}
 
 // POST /api/ai/analyze-trade/:id
 router.post('/analyze-trade/:id', async (req: Request, res: Response) => {
@@ -573,38 +771,60 @@ router.post('/analyze-trade/:id', async (req: Request, res: Response) => {
       include: { session: true }
     });
 
-    if (!trade) {
+    const manualTrade = !trade
+      ? await prisma.manualBacktestTrade.findUnique({
+          where: { id: tradeId },
+          include: { session: true }
+        })
+      : null;
+
+    if (!trade && !manualTrade) {
       return res.status(404).json({ ok: false, error: 'Trade record not found' });
     }
 
-    const tradePayload = {
-      tradeId: trade.id,
-      tradeNumber: trade.tradeNumber,
-      symbol: trade.symbol,
-      side: trade.side,
-      timeframe: trade.timeframe,
-      entryPrice: trade.entryPrice,
-      exitPrice: trade.exitPrice,
-      slPrice: trade.slPrice,
-      tpPrice: trade.tpPrice,
-      qty: trade.qty,
-      pnlUsd: trade.netPnlUsd,
-      pnlPct: trade.netPnlPct,
-      rMultiple: trade.rMultiple,
-      plannedRR: trade.plannedRR,
-      maxPotentialRR: trade.maxPotentialRR,
-      durationMinutes: trade.durationMinutes,
-      setupTag: trade.setupTag,
-      mistakeTag: trade.mistakeTag,
-      emotionTag: trade.emotionTag,
-      notes: trade.notes,
-      sessionName: trade.session?.name
-    };
+    const tradePayload = trade
+      ? {
+          tradeId: trade.id,
+          tradeNumber: trade.tradeNumber,
+          symbol: trade.symbol,
+          side: trade.side,
+          timeframe: trade.timeframe,
+          entryPrice: trade.entryPrice,
+          exitPrice: trade.exitPrice,
+          slPrice: trade.slPrice,
+          tpPrice: trade.tpPrice,
+          qty: trade.qty,
+          pnlUsd: trade.netPnlUsd,
+          pnlPct: trade.netPnlPct,
+          rMultiple: trade.rMultiple,
+          plannedRR: trade.plannedRR,
+          maxPotentialRR: trade.maxPotentialRR,
+          durationMinutes: trade.durationMinutes,
+          setupTag: trade.setupTag,
+          mistakeTag: trade.mistakeTag,
+          emotionTag: trade.emotionTag,
+          notes: trade.notes,
+          sessionName: trade.session?.name
+        }
+      : {
+          tradeId: manualTrade!.id,
+          tradeNumber: manualTrade!.tradeNumber,
+          symbol: manualTrade!.session?.symbol,
+          side: manualTrade!.side,
+          timeframe: manualTrade!.session?.timeframe,
+          entryPrice: manualTrade!.entryPrice,
+          exitPrice: manualTrade!.exitPrice,
+          slPrice: manualTrade!.slPrice,
+          tpPrice: manualTrade!.tpPrice,
+          qty: manualTrade!.volume,
+          pnlUsd: manualTrade!.pnl,
+          rMultiple: manualTrade!.rr,
+          orderType: manualTrade!.orderType,
+          exitReason: manualTrade!.exitReason,
+          sessionName: manualTrade!.session?.name
+        };
 
-    let langInstruction = 'OUTPUT LANGUAGE & TONE REQUIREMENT:\nYou MUST generate all textual fields in expressive, punchy, brutally honest Indonesian trader slang (Bahasa Indonesia santai/gaul/trader forex). Praise clean entries enthusiastically ("Gokil!", "Sniper institusi") and ROAST dumb mistakes brutally ("Lu ngapain anjir baru win langsung maruk balik arah", "Trading kek orang kesurupan"). Use real numbers/trade numbers as evidence.';
-    if (language === 'en') {
-      langInstruction = 'OUTPUT LANGUAGE & TONE REQUIREMENT:\nYou MUST generate all textual fields in punchy, brutally honest, witty English trader slang. Praise clean entries and roast dumb mistakes ruthlessly based on trade evidence.';
-    }
+    const langInstruction = getAuditLanguageInstruction(language);
 
     const prompt = `Audit this single trade execution context and evaluate if SL/TP positioning, risk management, and entry timing were optimal:
 ${langInstruction}
@@ -614,15 +834,16 @@ ${JSON.stringify(tradePayload, null, 2)}`;
 
     const config = await getAiConfig();
     const rawAnalysis = await queryLLM([{ role: 'user', content: prompt }], config);
-    const structuredData = extractStructuredJson(rawAnalysis);
+    const structuredData = extractStructuredJson(rawAnalysis, 'AUDIT');
 
     return res.json({
       ok: true,
       data: structuredData,
       rawText: rawAnalysis,
       meta: {
-        tradeId: trade.id,
-        tradeNumber: trade.tradeNumber,
+        tradeId,
+        tradeNumber: tradePayload.tradeNumber,
+        provider: config.provider,
         modelUsed: config.model,
         language
       }
