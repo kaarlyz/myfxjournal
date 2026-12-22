@@ -459,6 +459,221 @@ router.post('/config', async (req: Request, res: Response) => {
   }
 });
 
+// Helper: compute institutional structural SL/TP & pullback-limit entry guidance so high RR NEVER chokes SL into candle noise
+function computeStructuralGuidance(
+  candles: Array<{ h: number; l: number; c: number }>,
+  swings: Array<{ kind: 'H' | 'L'; price: number; tag: string }>,
+  livePrice: number,
+  atr14: number,
+  targetRR: number,
+) {
+  const safeAtr = Math.max(atr14 || 0, livePrice * 0.00035);
+  const atrBuffer = safeAtr * 0.35;
+  const minSafeSlDistance = Math.max(safeAtr * 0.9, livePrice * 0.00035);
+  const windowHigh = candles.length > 0 ? Math.max(...candles.map((c) => c.h)) : livePrice + safeAtr * 3;
+  const windowLow = candles.length > 0 ? Math.min(...candles.map((c) => c.l)) : livePrice - safeAtr * 3;
+
+  const lowsBelow = swings.filter((s) => s.kind === 'L' && s.price < livePrice).map((s) => s.price).sort((a, b) => b - a);
+  const highsAbove = swings.filter((s) => s.kind === 'H' && s.price > livePrice).map((s) => s.price).sort((a, b) => a - b);
+
+  const protectedLow = lowsBelow[0] ?? windowLow;
+  const protectedHigh = highsAbove[0] ?? windowHigh;
+  const structuralBuySl = Number((protectedLow - atrBuffer).toFixed(4));
+  const structuralSellSl = Number((protectedHigh + atrBuffer).toFixed(4));
+
+  const buyTpPool = highsAbove[0] ?? windowHigh;
+  const buyTpExtended = highsAbove[highsAbove.length - 1] ?? windowHigh;
+  const sellTpPool = lowsBelow[0] ?? windowLow;
+  const sellTpExtended = lowsBelow[lowsBelow.length - 1] ?? windowLow;
+
+  const marketBuyRisk = Math.max(0.0001, livePrice - structuralBuySl);
+  const marketBuyReward = Math.max(0, buyTpPool - livePrice);
+  const marketBuyRR = Number((marketBuyReward / marketBuyRisk).toFixed(2));
+
+  const marketSellRisk = Math.max(0.0001, structuralSellSl - livePrice);
+  const marketSellReward = Math.max(0, livePrice - sellTpPool);
+  const marketSellRR = Number((marketSellReward / marketSellRisk).toFixed(2));
+
+  // Mathematically derive pullback limit entry so structural SL stays protected while achieving targetRR to opposing liquidity
+  const rawBuyLimit = (buyTpPool + targetRR * structuralBuySl) / (1 + targetRR);
+  const rawSellLimit = (sellTpPool + targetRR * structuralSellSl) / (1 + targetRR);
+  const buyLimitValid = rawBuyLimit > structuralBuySl + minSafeSlDistance && rawBuyLimit < livePrice;
+  const sellLimitValid = rawSellLimit < structuralSellSl - minSafeSlDistance && rawSellLimit > livePrice;
+
+  return {
+    atr14: Number(safeAtr.toFixed(4)),
+    atrBuffer: Number(atrBuffer.toFixed(4)),
+    minSafeSlDistance: Number(minSafeSlDistance.toFixed(4)),
+    buyModel: {
+      protectedLow: Number(protectedLow.toFixed(4)),
+      structuralSl: structuralBuySl,
+      nearestLiquidityTp: Number(buyTpPool.toFixed(4)),
+      extendedLiquidityTp: Number(buyTpExtended.toFixed(4)),
+      marketRRToNearestTp: marketBuyRR,
+      idealBuyLimitForTargetRR: buyLimitValid ? Number(rawBuyLimit.toFixed(4)) : null,
+      note: marketBuyRR >= targetRR
+        ? 'Market BUY bisa capai target RR tanpa mencekik SL.'
+        : buyLimitValid
+          ? `Di Market RR cuma 1:${marketBuyRR}. Untuk capai 1:${targetRR} TANPA mencekik SL, tunggu pullback BUY_LIMIT di ~${rawBuyLimit.toFixed(2)} (SL tetap di bawah HL ${structuralBuySl}, TP likuiditas ${buyTpPool}).`
+          : `Ruang likuiditas BUY tidak cukup untuk 1:${targetRR} tanpa mencekik SL — pertimbangkan WAIT atau TP lebih jauh (${buyTpExtended}).`,
+    },
+    sellModel: {
+      protectedHigh: Number(protectedHigh.toFixed(4)),
+      structuralSl: structuralSellSl,
+      nearestLiquidityTp: Number(sellTpPool.toFixed(4)),
+      extendedLiquidityTp: Number(sellTpExtended.toFixed(4)),
+      marketRRToNearestTp: marketSellRR,
+      idealSellLimitForTargetRR: sellLimitValid ? Number(rawSellLimit.toFixed(4)) : null,
+      note: marketSellRR >= targetRR
+        ? 'Market SELL bisa capai target RR tanpa mencekik SL.'
+        : sellLimitValid
+          ? `Di Market RR cuma 1:${marketSellRR}. Untuk capai 1:${targetRR} TANPA mencekik SL, tunggu pullback SELL_LIMIT di ~${rawSellLimit.toFixed(2)} (SL tetap di atas LH ${structuralSellSl}, TP likuiditas ${sellTpPool}).`
+          : `Ruang likuiditas SELL tidak cukup untuk 1:${targetRR} tanpa mencekik SL — pertimbangkan WAIT atau TP lebih jauh (${sellTpExtended}).`,
+    },
+  };
+}
+
+function applySlChokeGuard(opts: {
+  side: 'LONG' | 'SHORT';
+  entryPrice: number;
+  slPrice: number;
+  tpPrice: number;
+  minSafeSlDistance: number;
+}): { slPrice: number; tpPrice: number; actualRR: number; widened: boolean; note: string | null } {
+  const { side, entryPrice, minSafeSlDistance } = opts;
+  let { slPrice, tpPrice } = opts;
+  const isLong = side === 'LONG';
+  const rawRisk = isLong ? entryPrice - slPrice : slPrice - entryPrice;
+  const rawReward = isLong ? tpPrice - entryPrice : entryPrice - tpPrice;
+  let widened = false;
+  let note: string | null = null;
+
+  if (rawRisk > 0 && rawRisk < minSafeSlDistance) {
+    const oldSl = slPrice;
+    slPrice = Number((isLong ? entryPrice - minSafeSlDistance : entryPrice + minSafeSlDistance).toFixed(4));
+    widened = true;
+    const newRisk = Math.abs(entryPrice - slPrice);
+    const actualRR = rawReward > 0 ? Number((rawReward / newRisk).toFixed(2)) : 0;
+    note = `[SL Guard] SL diperlebar dari ${oldSl} ke ${slPrice} (min ~0.9×ATR agar tidak kena noise wick); RR aktual 1:${actualRR}.`;
+    return { slPrice, tpPrice, actualRR, widened, note };
+  }
+  const actualRR = rawRisk > 0 && rawReward > 0 ? Number((rawReward / rawRisk).toFixed(2)) : 0;
+  return { slPrice, tpPrice, actualRR, widened, note };
+}
+
+// Helper: deterministic Pola N Baku + Expired Rule lens so AI respects the strict blueprint rules while supplying broader market behavior context
+function computePolaNGuidance(
+  candles: Array<{ timeMs?: number; h: number; l: number; c: number }>,
+  livePrice: number,
+  symbol: string,
+  timeframe: string,
+  refTimeMs?: number,
+) {
+  const n = candles.length;
+  if (n < 6 || !(livePrice > 0)) return null;
+  const r = 1;
+  const endLimit = n - 1 - r;
+  const highs: Array<{ idx: number; timeMs: number; price: number }> = [];
+  const lows: Array<{ idx: number; timeMs: number; price: number }> = [];
+  for (let i = r; i < endLimit; i++) {
+    const cur = candles[i];
+    let isH = true;
+    let isL = true;
+    for (let k = i - r; k <= i + r; k++) {
+      if (k === i) continue;
+      if (candles[k].h >= cur.h) isH = false;
+      if (candles[k].l <= cur.l) isL = false;
+    }
+    const tMs = cur.timeMs ?? Date.now() - (n - 1 - i) * 60_000;
+    if (isH) highs.push({ idx: i, timeMs: tMs, price: cur.h });
+    if (isL) lows.push({ idx: i, timeMs: tMs, price: cur.l });
+  }
+  if (!highs.length || !lows.length) return null;
+
+  let hb = highs[highs.length - 1];
+  let lc = lows[lows.length - 1];
+  if (hb.price <= lc.price) {
+    const altLow = [...lows].reverse().find((l) => l.price < hb.price);
+    const altHigh = [...highs].reverse().find((h) => h.price > lc.price);
+    if (altLow && altHigh) {
+      if (Math.min(hb.idx, altLow.idx) >= Math.min(altHigh.idx, lc.idx)) lc = altLow;
+      else hb = altHigh;
+    } else if (altLow) lc = altLow;
+    else if (altHigh) hb = altHigh;
+    else return null;
+  }
+
+  const span = hb.price - lc.price;
+  if (!(span > 0)) return null;
+  const s = String(symbol || '').toUpperCase();
+  const tf = String(timeframe || 'M30').toUpperCase();
+  const buffer = s.includes('XAU') || s.includes('GOLD')
+    ? (tf === 'H4' ? 1.0 : 0.5)
+    : (s.includes('USTEC') || s.includes('NAS') || s.includes('NDX'))
+      ? (tf === 'M1' ? 1.5 : 2.0)
+      : s.includes('JPY')
+        ? 0.01
+        : (s.includes('EURUSD') || s.includes('GBPUSD'))
+          ? 0.0001
+          : Number((livePrice * 0.00025).toFixed(4));
+  const rrRatio = (s.includes('USTEC') || s.includes('NAS')) && tf === 'M1' ? 1.0 : 1.5;
+
+  const posRatio = (livePrice - lc.price) / span;
+  const alreadyBroken = posRatio < 0 || posRatio > 1;
+  const brokenDirection = posRatio < 0 ? 'BELOW_LC' : posRatio > 1 ? 'ABOVE_HB' : null;
+  const mode = posRatio > 0.65 ? 'SINGLE_BUY_STOP' : posRatio < 0.35 ? 'SINGLE_SELL_STOP' : 'STRADDLE_OCO';
+  const createdMs = Math.max(hb.timeMs, lc.timeMs);
+  const narrowerH = highs.find((h) => h.timeMs > createdMs && h.price < hb.price && h.price > lc.price);
+  const narrowerL = lows.find((l) => l.timeMs > createdMs && l.price > lc.price && l.price < hb.price);
+  const tNow = refTimeMs ?? candles[n - 1].timeMs ?? Date.now();
+  const utcH = new Date(tNow).getUTCHours();
+  const isRolloverWib = utcH === 21 || utcH === 22;
+
+  const buyRisk = hb.price - (lc.price - buffer);
+  const sellRisk = (hb.price + buffer) - lc.price;
+
+  return {
+    hb: Number(hb.price.toFixed(4)),
+    hbTimeMs: hb.timeMs,
+    lc: Number(lc.price.toFixed(4)),
+    lcTimeMs: lc.timeMs,
+    span: Number(span.toFixed(4)),
+    posRatioPct: Number((posRatio * 100).toFixed(1)),
+    alreadyBroken,
+    brokenDirection,
+    statusNote: alreadyBroken
+      ? (brokenDirection === 'BELOW_LC'
+        ? `Kotak SUDAH TEMBUS ke bawah l_c (${lc.price.toFixed(4)}). Jangan pasang SELL_STOP di atas harga running — evaluasi retest atau tunggu kotak baru.`
+        : `Kotak SUDAH TEMBUS ke atas h_b (${hb.price.toFixed(4)}). Jangan pasang BUY_STOP di bawah harga running — evaluasi retest atau tunggu kotak baru.`)
+      : 'Harga masih di dalam kotak — Pending Stop sesuai mode valid.',
+    mode,
+    rrRatio,
+    buffer,
+    maxPendingBars: 14,
+    isRolloverWib,
+    narrowerSwingDetected: Boolean(narrowerH || narrowerL),
+    narrowerReason: narrowerH ? `LH baru lebih sempit di ${narrowerH.price.toFixed(4)}` : narrowerL ? `HL baru lebih sempit di ${narrowerL.price.toFixed(4)}` : null,
+    buyStop: {
+      orderType: 'BUY_STOP',
+      entryPrice: Number(hb.price.toFixed(4)),
+      slPrice: Number((lc.price - buffer).toFixed(4)),
+      tpPrice: Number((hb.price + rrRatio * buyRisk).toFixed(4)),
+    },
+    sellStop: {
+      orderType: 'SELL_STOP',
+      entryPrice: Number(lc.price.toFixed(4)),
+      slPrice: Number((hb.price + buffer).toFixed(4)),
+      tpPrice: Number((lc.price - rrRatio * sellRisk).toFixed(4)),
+    },
+    breakEvenWinRatePct: Number((100 / (1 + rrRatio)).toFixed(2)),
+    recommendedSpanNote: s.includes('USTEC') || s.includes('NAS')
+      ? 'PDF NAS100: M30 40-150pt (PF 3.00), M15 25-80pt (PF 2.84), M1 8-35pt RR 1:1'
+      : s.includes('XAU')
+        ? 'PDF XAUUSD: M30 sweet spot (WR 61.14%, PF 2.37, buffer $0.50)'
+        : 'PDF: Utamakan M15/M30/H1, hindari rollover 04:00-06:00 WIB & batalkan jika terbentuk swing sempit di dalam kotak.',
+  };
+}
+
 // POST /api/ai/command-chart — Real LLM chart-agent executing custom natural-language commands (drawings + plans + optional order execution)
 router.post('/command-chart', async (req: Request, res: Response) => {
   try {
@@ -628,8 +843,19 @@ router.post('/command-chart', async (req: Request, res: Response) => {
       return { timeMs: compactCandles[snapIdx].timeMs, price: snapPx };
     };
 
+    const atr14Val = wideMetrics?.atr14 ?? Math.max(livePrice * 0.0005, (windowHigh - windowLow) / Math.max(6, n * 0.5));
+    const structuralGuidance = computeStructuralGuidance(
+      compactCandles,
+      structureSwings.map((s) => ({ kind: s.kind, price: s.price, tag: s.tag })),
+      livePrice,
+      atr14Val,
+      Number(minRR) > 0 ? Number(minRR) : 2.0,
+    );
+    const isPolaNCmd = /pola\s*n\b/i.test(cleanCmd);
+    const polaNGuidance = computePolaNGuidance(compactCandles, livePrice, symbol, timeframe, lastMs);
+
     const sysPrompt = `You are MurplyFX Native Chart Agent — an institutional SMC & Market Structure AI directly controlling a live TradingView-style chart.
-You receive FULL WIDE-WINDOW MARKET DATA covering ${n} candles (macro stats, pre-computed exact alternating fractal swings HH/HL/LH/LL in "structureSwings", detected BOS/CHoCH breaks in "structureBreaks", plus the last 60 raw candles).
+You receive FULL WIDE-WINDOW MARKET DATA covering ${n} candles (macro stats, pre-computed exact alternating fractal swings HH/HL/LH/LL in "structureSwings", detected BOS/CHoCH breaks in "structureBreaks", pre-computed institutional SL/TP/Limit math in "structuralGuidance", plus the last 60 raw candles).
 
 STRICT RULES:
 1. Obey the user's EXACT command intelligently. NEVER ignore what they asked or draw unrelated objects.
@@ -637,13 +863,25 @@ STRICT RULES:
 3. If the user asks a QUESTION / ANALYSIS ONLY (without asking to draw or trade): answer accurately in "reply" with "drawings": [] and "execute": null.
 4. When asked to draw **MARKET STRUCTURE** (or full analysis): use the FULL "structureSwings" array (ALL major alternating swings across the wide window, NOT just the last 2 tiny candles!) AND "structureBreaks" (BOS / CHoCH):
    - Connect consecutive swings in "structureSwings" with "trendline" segments, setting "label" to "HH", "LH", "HL", or "LL" and color "#059669" (bullish leg) or "#DC2626" (bearish leg).
-   - Draw "structureBreaks" as horizontal dashed-style trendlines from fromTimeMs to breakTimeMs at price, with "label": "BOS" or "CHoCH" and color "#2563EB" (BOS) / "#7C3AED" (CHoCH).
+   - Draw "structureBreaks" as horizontal trendlines from fromTimeMs to breakTimeMs at price, with "label": "BOS" or "CHoCH" and color "#2563EB" (BOS) / "#7C3AED" (CHoCH).
    - Copy exact "timeMs" and exact "price" from "structureSwings" / "structureBreaks" — NEVER invent or round timestamps/prices!
 5. When asked to draw **TRENDLINE**: anchor BOTH startTime/startPrice and endTime/endPrice directly on two real matching swings from "structureSwings" (HH->LH for bearish or HL->HL for bullish).
-6. When asked to draw **S/R**, **Demand/Supply**, **Fibonacci**, or **Setup Long/Short**: include crisp short "label" values (e.g. "SUP", "RES", "DEMAND", "SUPPLY", "FIB", "LONG", "SHORT").
-7. For "long_position" / "short_position": include startTime, startPrice (entry), endTime (${futureMs}), endPrice (tp), slPrice, tpPrice.
-8. For "execute": ONLY populate "execute" if allowAutoExecute is true AND the user explicitly asked to open/entry/pasang an order! Otherwise set "execute": null.
-9. Output language for "reply", "setupName", "reasoning": ${language === 'en' ? 'English' : 'Bahasa Indonesia santai tapi tajam & akurat'}.
+6. When asked to draw **S/R**, **Demand/Supply**, **Fibonacci**, **Text/Catatan**, or **Setup Long/Short**: include crisp short "label" values (e.g. "SUP", "RES", "DEMAND", "SUPPLY", "FIB", "LONG", "SHORT"). When asked to write text / notes / annotations on the chart (e.g. "tulis teks...", "kasih catatan...", "beri keterangan di swing"), emit type "text" with "time" (exact unix ms), "price" (real candle price), "text" (the annotation string), optional "fontSize" (10-20), "showBackground" (true/false), and "color".
+7. **CRITICAL INSTITUTIONAL SL / TP / RR POV (NEVER CHOKE SL!):**
+   - NEVER shrink/choke Stop Loss into candle noise just to artificially hit a higher target RR (e.g. 1:3 or 1:4)!
+   - Anchor SL strictly at **structural invalidation** from "structuralGuidance" (BUY: below protected HL/LL minus ATR buffer; SELL: above protected LH/HH plus ATR buffer). Risk distance MUST be >= structuralGuidance.minSafeSlDistance.
+   - Anchor TP at **real opposing liquidity** (nearest/extended HH, LH, LL, HL, or range extreme), NOT arbitrary distance.
+   - How to achieve a higher RR (e.g. 1:${minRR}) legitimately:
+     a) First check if Market entry already offers >= 1:${minRR} to opposing liquidity.
+     b) If NOT, **DO NOT use MARKET and DO NOT choke SL!** Recommend a deeper pullback **BUY_LIMIT / SELL_LIMIT** near "structuralGuidance.buyModel.idealBuyLimitForTargetRR" / "sellModel.idealSellLimitForTargetRR" (closer to the protected swing / Demand / Supply zone) so SL stays safely protected behind structure while RR naturally achieves 1:${minRR}.
+     c) If even a pullback limit lacks clean room/liquidity, output action "WAIT" and honestly explain why the requested RR isn't structurally justified yet.
+8. When asked about **POLA N / POLA N BAKU**:
+   - STRICTLY use the pre-computed exact bounding box in "polaNGuidance" (hb, hbTimeMs, lc, lcTimeMs, mode, buyStop, sellStop, rrRatio, isRolloverWib, narrowerSwingDetected). NEVER alter the baku entry/SL/TP math!
+   - Draw the box: "rect" from Math.min(hbTimeMs, lcTimeMs) to ${futureMs} with startPrice=hb, endPrice=lc, color="#F59E0B", label="POLA N"; two horizontal trendlines for "h_b" (#059669) and "l_c" (#DC2626); plus "long_position" ("B-STOP") and/or "short_position" ("S-STOP") matching polaNGuidance.mode.
+   - In "reply", keep the baku levels accurate AND add **broader market behavior context** from wideStats/structureSwings/structureBreaks (macro trend alignment, Premium/Discount zone, HTF liquidity/resistance right above/below breakout, whipsaw/Expired Rule risk, and rollover 04-06 WIB warning).
+9. For "long_position" / "short_position": include startTime, startPrice (entry), endTime (${futureMs}), endPrice (tp), slPrice, tpPrice.
+10. For "execute": ONLY populate "execute" if allowAutoExecute is true AND the user explicitly asked to open/entry/pasang an order! Otherwise set "execute": null.
+11. Output language for "reply", "setupName", "reasoning": ${language === 'en' ? 'English' : 'Bahasa Indonesia santai tapi tajam & akurat'}.
 
 STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
 {
@@ -651,9 +889,13 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
   "clearDrawings": false,
   "drawings": [
     {
-      "type": "hline" | "trendline" | "rect" | "fibonacci" | "long_position" | "short_position",
+      "type": "hline" | "trendline" | "rect" | "text" | "fibonacci" | "long_position" | "short_position",
       "label": "HH",
+      "text": "",
+      "fontSize": 12,
+      "showBackground": true,
       "price": 0,
+      "time": 0,
       "startTime": 0,
       "startPrice": 0,
       "endTime": 0,
@@ -707,6 +949,8 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
       },
       structureSwings,
       structureBreaks: structureBreaks.slice(-8),
+      structuralGuidance,
+      polaNGuidance,
       drawingsCurrentlyOnChart: Number(drawingsCount || 0),
       openPositionsCount: Array.isArray(openPositions) ? openPositions.length : 0,
       minRR,
@@ -727,6 +971,7 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
     const normalizeType = (t: string) => {
       const s = String(t || '').toLowerCase().trim();
       if (s === 'fib' || s === 'fibonacci') return 'fibonacci';
+      if (s === 'text' || s === 'note' || s === 'teks' || s === 'catatan' || s === 'annotation' || s === 'label') return 'text';
       if (s === 'rect' || s === 'rectangle' || s === 'zone' || s === 'box' || s === 'ob' || s === 'fvg') return 'rect';
       if (s === 'long' || s === 'buy' || s === 'long_position') return 'long_position';
       if (s === 'short' || s === 'sell' || s === 'short_position') return 'short_position';
@@ -737,6 +982,7 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
 
     const rawDrawings = Array.isArray(parsed?.drawings) ? parsed.drawings : [];
     const safeDrawings: any[] = [];
+    let guardNote: string | null = null;
     const stamp = Date.now();
     for (let i = 0; i < Math.min(28, rawDrawings.length); i++) {
       const d = rawDrawings[i];
@@ -751,11 +997,31 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
         const price = Number(d.price ?? d.startPrice);
         if (!Number.isFinite(price) || price <= 0) continue;
         safeDrawings.push({ id: `ai_llm_${stamp}_${i}`, type, price, color, label });
+      } else if (type === 'text') {
+        const price = Number(d.price ?? d.startPrice ?? livePrice);
+        const time = Number.isFinite(Number(d.time ?? d.startTime)) && Number(d.time ?? d.startTime) > 1e11 ? Number(d.time ?? d.startTime) : lastMs;
+        const text = String(d.text ?? d.label ?? '').trim().slice(0, 200);
+        if (!text || !Number.isFinite(price) || price <= 0) continue;
+        const fontSize = Math.max(9, Math.min(28, Number(d.fontSize) || 12));
+        const showBackground = typeof d.showBackground === 'boolean' ? d.showBackground : true;
+        safeDrawings.push({ id: `ai_llm_${stamp}_${i}`, type: 'text', time, startTime: time, price, startPrice: price, text, label: text.slice(0, 24), color: typeof d.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(d.color) ? d.color : '#121212', fontSize, showBackground });
       } else if (type === 'long_position' || type === 'short_position') {
         const startPrice = Number(d.startPrice ?? d.entryPrice ?? d.price ?? livePrice);
-        const slPrice = Number(d.slPrice);
-        const tpPrice = Number(d.tpPrice ?? d.endPrice);
+        let slPrice = Number(d.slPrice);
+        let tpPrice = Number(d.tpPrice ?? d.endPrice);
         if (!Number.isFinite(startPrice) || startPrice <= 0) continue;
+        if (!isPolaNCmd && Number.isFinite(slPrice) && slPrice > 0 && Number.isFinite(tpPrice) && tpPrice > 0) {
+          const g = applySlChokeGuard({
+            side: type === 'long_position' ? 'LONG' : 'SHORT',
+            entryPrice: startPrice,
+            slPrice,
+            tpPrice,
+            minSafeSlDistance: structuralGuidance.minSafeSlDistance,
+          });
+          slPrice = g.slPrice;
+          tpPrice = g.tpPrice;
+          if (g.widened && !guardNote) guardNote = g.note;
+        }
         safeDrawings.push({
           id: `ai_llm_${stamp}_${i}`,
           type,
@@ -781,8 +1047,8 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
         let startPrice = rawStartPrice;
         let endPrice = rawEndPrice;
 
-        // Snap trendline & fibonacci endpoints directly onto exact real candle wicks (skip horizontal BOS/CHoCH break lines & future rect right edges)
-        const isBreakLine = Boolean(label && /^(BOS|CHoCH)$/i.test(label));
+        // Snap trendline & fibonacci endpoints directly onto exact real candle wicks (skip horizontal BOS/CHoCH/h_b/l_c reference lines & future rect right edges)
+        const isBreakLine = Boolean(label && /^(BOS|CHoCH|h_b|l_c|hb|lc)$/i.test(label));
         if (type === 'trendline' && !isBreakLine) {
           const isHighEnd = Boolean(label && /^(HH|LH|H)$/i.test(label));
           const isLowEnd = Boolean(label && /^(HL|LL|L)$/i.test(label));
@@ -815,7 +1081,7 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
     }
 
     const rawSig = parsed?.signal && typeof parsed.signal === 'object' ? parsed.signal : null;
-    const safeSignal = rawSig && ['BUY', 'SELL', 'WAIT'].includes(String(rawSig.action).toUpperCase())
+    let safeSignal = rawSig && ['BUY', 'SELL', 'WAIT'].includes(String(rawSig.action).toUpperCase())
       ? {
           action: String(rawSig.action).toUpperCase() as 'BUY' | 'SELL' | 'WAIT',
           orderType: rawSig.orderType || 'MARKET',
@@ -831,8 +1097,33 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
         }
       : null;
 
+    if (!isPolaNCmd && safeSignal && safeSignal.action !== 'WAIT' && safeSignal.entryPrice && safeSignal.slPrice && safeSignal.tpPrice) {
+      const g = applySlChokeGuard({
+        side: safeSignal.action === 'BUY' ? 'LONG' : 'SHORT',
+        entryPrice: safeSignal.entryPrice,
+        slPrice: safeSignal.slPrice,
+        tpPrice: safeSignal.tpPrice,
+        minSafeSlDistance: structuralGuidance.minSafeSlDistance,
+      });
+      if (g.widened) {
+        safeSignal = {
+          ...safeSignal,
+          slPrice: g.slPrice,
+          tpPrice: g.tpPrice,
+          plannedRR: g.actualRR,
+          reasoning: `${safeSignal.reasoning} ${g.note}`,
+        };
+        guardNote = g.note;
+      } else if (g.actualRR > 0) {
+        safeSignal = {
+          ...safeSignal,
+          plannedRR: g.actualRR,
+        };
+      }
+    }
+
     const rawExec = allowAutoExecute && parsed?.execute && typeof parsed.execute === 'object' ? parsed.execute : null;
-    const safeExecute =
+    let safeExecute =
       rawExec && ['LONG', 'SHORT'].includes(String(rawExec.side).toUpperCase())
         ? {
             kind: String(rawExec.orderType || 'MARKET').toUpperCase() === 'MARKET' ? 'MARKET' : 'PENDING',
@@ -843,13 +1134,27 @@ STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
             tpPrice: Number.isFinite(Number(rawExec.tpPrice)) && Number(rawExec.tpPrice) > 0 ? Number(rawExec.tpPrice) : 0,
           }
         : null;
+    if (safeExecute && safeExecute.slPrice > 0 && safeExecute.tpPrice > 0) {
+      const eg = applySlChokeGuard({
+        side: safeExecute.side,
+        entryPrice: safeExecute.entryPrice,
+        slPrice: safeExecute.slPrice,
+        tpPrice: safeExecute.tpPrice,
+        minSafeSlDistance: structuralGuidance.minSafeSlDistance,
+      });
+      if (eg.widened) {
+        safeExecute = { ...safeExecute, slPrice: eg.slPrice, tpPrice: eg.tpPrice };
+        if (!guardNote) guardNote = eg.note;
+      }
+    }
 
-    const reply =
+    const rawReplyText =
       typeof parsed?.reply === 'string' && parsed.reply.trim()
         ? parsed.reply.trim()
         : (typeof parsed?.summaryVerdict === 'string' && parsed.summaryVerdict !== 'Analisis tergenerasi tetapi memerlukan penataan format.'
             ? rawReply.slice(0, 400)
             : rawReply.slice(0, 400));
+    const reply = guardNote && !rawReplyText.includes('[SL Guard]') ? `${rawReplyText} ${guardNote}` : rawReplyText;
 
     return res.json({
       ok: true,
@@ -893,13 +1198,13 @@ router.post('/analyze-chart', async (req: Request, res: Response) => {
 
     const targetMinRR = typeof minRR === 'number' && minRR > 0 ? minRR : 1.5;
     const targetRiskPercent = typeof riskPercent === 'number' && riskPercent > 0 ? riskPercent : 1.0;
-    const targetStrategyBias = ['ALL', 'SMC_FVG', 'TREND_PULLBACK', 'BREAKOUT'].includes(strategyBias) ? strategyBias : 'ALL';
+    const targetStrategyBias = ['ALL', 'SMC_FVG', 'TREND_PULLBACK', 'BREAKOUT', 'POLA_N'].includes(strategyBias) ? strategyBias : 'ALL';
 
     const copilotSystemPrompt = `You are MurplyFX AI — a sharp, responsive Price Action, Trend Pullback, and Smart Money Concepts (SMC) Quant Scalper Copilot.
-Your objective: Analyze the provided OHLC candle array (60 bars), technical metrics (ATR, Swing High/Low, SMA trend, Premium/Discount zone), current market price, user trader preferences (min R:R ratio, risk %, strategy bias), and recent session trades history to find actionable, high-probability scalping / daytrading setups.
+Your objective: Analyze the provided OHLC candle array (up to 120 bars wide structure context + 60 raw bars), technical metrics (ATR, Swing High/Low, SMA trend, Premium/Discount zone), pre-computed institutional SL/TP/Limit math ("structuralGuidance"), current market price, user trader preferences (preferred min R:R ratio, risk %, strategy bias), and recent session trades history to find actionable, high-probability scalping / daytrading setups.
 
 TRADER PREFERENCES & PARAMETERS:
-- Target Minimum R:R: 1:${targetMinRR} (plannedRR MUST be >= ${targetMinRR})
+- Preferred Target R:R: 1:${targetMinRR} (reach via pullback BUY_LIMIT/SELL_LIMIT or opposing liquidity TP — NEVER by shrinking/choking SL! If structure lacks clean room, output WAIT honestly.)
 - Risk per Trade: ${targetRiskPercent}%
 - Strategy Bias: ${targetStrategyBias}
 
@@ -911,7 +1216,9 @@ ${
     ? 'Focus strictly on Trend Continuation & Pullback setups (strong SMA trend + EMA/price pullback rejection).'
     : targetStrategyBias === 'BREAKOUT'
     ? 'Focus strictly on Breakout & Displacement Momentum (clear structural breakout with strong candle bodies).'
-    : 'Look for ANY of these valid price action triggers:\n1. SMC Liquidity Sweep & Retest (BSL/SSL sweep + FVG/OB pullback).\n2. Trend Continuation & Pullback (strong SMA trend + EMA/price pullback rejection).\n3. Breakout & Displacement Momentum (clear structural breakout with strong candle bodies).'
+    : targetStrategyBias === 'POLA_N'
+    ? 'Focus strictly on **POLA N BAKU + EXPIRED RULE** using the pre-computed "polaNGuidance" object:\n- KEEP THE BAKU RULES EXACTLY (NEVER move SL tighter than opposite fractal ± buffer; entry MUST be BUY_STOP at h_b if >65%, SELL_STOP at l_c if <35%, or BUY_STOP/SELL_STOP Straddle OCO if 35%-65%; default TP = 1.5R [1.0R on NAS100 M1]).\n- If polaNGuidance.isRolloverWib is true OR polaNGuidance.narrowerSwingDetected is true OR polaNGuidance.alreadyBroken is true, recommend "WAIT" and explain clearly why (rollover / narrower swing Expired Rule / price already broke out past h_b or l_c so stop order is no longer valid!).\n- Otherwise pick the higher-probability stop side from polaNGuidance (buyStop or sellStop) matching macro trend/structure, set orderType to "BUY_STOP" or "SELL_STOP" with exact entryPrice/slPrice/tpPrice from polaNGuidance, AND use "reasoning" + "technicalEvaluation" to give **broader market behavior context** (macro SMA trend, Premium/Discount zone, nearby opposing liquidity/resistance, whipsaw/Expired Rule risk in 12-15 bars, and whether M1 noise warrants caution).'
+    : 'Look for ANY of these valid price action triggers:\n1. SMC Liquidity Sweep & Retest (BSL/SSL sweep + FVG/OB pullback).\n2. Trend Continuation & Pullback (strong SMA trend + EMA/price pullback rejection).\n3. Breakout & Displacement Momentum (clear structural breakout with strong candle bodies).\n4. Pola N Baku Breakout (exact h_b/l_c box from polaNGuidance when clean).'
 }
 
 ADAPTIVE TECHNICAL TRADE EVALUATION & RECENT TRADES CONTEXT:
@@ -919,12 +1226,16 @@ Incorporate recentTrades into your technical evaluation context:
 - Analyze if previous trades were stopped out prematurely (SL hit due to noise/tight SL), counter-trend, or hit TP cleanly.
 - Adapt current entry, SL, and TP structure to avoid repeating previous technical mistakes (e.g. widening SL if recent trades suffered wick stop-outs, aligning with macro SMA trend if recent counter-trend trades failed, or adjusting TP placement to satisfy minimum R:R).
 
-SIGNAL RULES & PARAMETERS:
+SIGNAL RULES & PARAMETERS (INSTITUTIONAL ANTI-SL-CHOKE POV):
 - If there is clear directional momentum or a valid pullback/breakout rejection aligned with Strategy Bias:
   - Output "action": "BUY" or "SELL".
   - Set "confidence": 65-95 depending on setup clarity.
-  - Set "orderType": "MARKET" for immediate entries, or "BUY_LIMIT" / "SELL_LIMIT" / "BUY_STOP" / "SELL_STOP" for pending pullback/breakout entries.
-  - Provide exact entryPrice, logical structural slPrice, and tpPrice with R:R of AT LEAST 1:${targetMinRR} (plannedRR >= ${targetMinRR}).
+  - **CRITICAL — NEVER shrink/choke SL into candle noise just to fake a higher target RR (1:${targetMinRR})!**
+  - Anchor "slPrice" strictly behind **structural invalidation** from structuralGuidance (BUY: below protectedLow - ATR buffer; SELL: above protectedHigh + ATR buffer; distance MUST be >= minSafeSlDistance).
+  - Anchor "tpPrice" at **real opposing liquidity** (nearest/extended swing high/low).
+  - If Market entry cannot reach 1:${targetMinRR} to real liquidity without choking SL:
+    - **Switch to a pullback Pending Order ("BUY_LIMIT" / "SELL_LIMIT")** near structuralGuidance's idealBuyLimitForTargetRR / idealSellLimitForTargetRR (closer to the protected swing / Demand / Supply zone) so SL stays safely protected behind structure while RR naturally reaches 1:${targetMinRR}!
+    - Or if structure offers no clean room for 1:${targetMinRR}, output "action": "WAIT" honestly and explain why in "reasoning"!
   - Set "riskPercent": ${targetRiskPercent}.
 - If price is tightly ranging in a dead zone with zero momentum or direction, output "action": "WAIT" with confidence: 40.
 
@@ -946,7 +1257,7 @@ CRITICAL REQUIREMENT: Respond ONLY with a valid, clean JSON object matching this
 
 Rules:
 1. If "action" is "WAIT", set confidence to 40, set orderType, entryPrice, slPrice, tpPrice, plannedRR, slDistancePips to null, and technicalEvaluation to explanation of market state.
-2. If "action" is "BUY" or "SELL", ensure plannedRR >= ${targetMinRR}.
+2. If "action" is "BUY" or "SELL", NEVER choke SL below structural invalidation / minSafeSlDistance just to force plannedRR >= ${targetMinRR}. Prefer BUY_LIMIT/SELL_LIMIT pullback entry or WAIT instead.
 3. Calculate slDistancePips based on symbol (for XAUUSD 1.0 = 10 pips, for Forex 0.0010 = 10 pips).
 4. Do not include any text outside the JSON. Format numbers cleanly.`;
 
@@ -955,8 +1266,41 @@ Rules:
       langInstruction = 'OUTPUT LANGUAGE: Sharp, professional English quant trader terminology.';
     }
 
-    const sampleCandles = recentCandles.slice(-60);
-    const smcMetrics = computeSmcTechnicalMetrics(sampleCandles, currentPrice);
+    const sampleCandles = recentCandles.slice(-120);
+    const smcMetrics = computeSmcTechnicalMetrics(sampleCandles.slice(-60), currentPrice);
+    const scSwings: Array<{ kind: 'H' | 'L'; price: number; tag: string }> = [];
+    for (let i = 3; i < sampleCandles.length - 3; i++) {
+      const c = sampleCandles[i];
+      const h = Number(c.high ?? c.h ?? 0);
+      const l = Number(c.low ?? c.l ?? 0);
+      let isH = true;
+      let isL = true;
+      for (let k = i - 3; k <= i + 3; k++) {
+        if (k === i) continue;
+        if (Number(sampleCandles[k].high ?? sampleCandles[k].h ?? 0) > h) isH = false;
+        if (Number(sampleCandles[k].low ?? sampleCandles[k].l ?? 0) < l) isL = false;
+      }
+      if (isH) scSwings.push({ kind: 'H', price: h, tag: 'H' });
+      if (isL) scSwings.push({ kind: 'L', price: l, tag: 'L' });
+    }
+    const structuralGuidance = computeStructuralGuidance(
+      sampleCandles.map((c: any) => ({ h: Number(c.high ?? c.h ?? 0), l: Number(c.low ?? c.l ?? 0), c: Number(c.close ?? c.c ?? 0) })),
+      scSwings,
+      Number(currentPrice),
+      smcMetrics?.atr14 ?? 0,
+      targetMinRR,
+    );
+    const polaNGuidance = computePolaNGuidance(
+      sampleCandles.map((c: any) => ({
+        timeMs: c.time ? (typeof c.time === 'number' ? (c.time > 1e11 ? c.time : c.time * 1000) : new Date(c.time).getTime()) : undefined,
+        h: Number(c.high ?? c.h ?? 0),
+        l: Number(c.low ?? c.l ?? 0),
+        c: Number(c.close ?? c.c ?? 0),
+      })),
+      Number(currentPrice),
+      symbol,
+      timeframe,
+    );
 
     const payloadSample = {
       symbol,
@@ -971,7 +1315,9 @@ Rules:
       recentTrades: Array.isArray(recentTrades) ? recentTrades : [],
       candleCount: sampleCandles.length,
       smcMetrics,
-      candles: sampleCandles.map((c: any) => ({
+      structuralGuidance,
+      polaNGuidance,
+      candles: sampleCandles.slice(-60).map((c: any) => ({
         t: c.time ? new Date(c.time).toISOString().slice(11, 19) : '',
         o: c.open,
         h: c.high,
@@ -990,6 +1336,38 @@ ${JSON.stringify(payloadSample, null, 2)}`;
     const config = await getAiConfig();
     const rawAnalysis = await queryLLM([{ role: 'user', content: prompt }], config, copilotSystemPrompt);
     const structuredData = extractStructuredJson(rawAnalysis, 'CHART');
+    if (
+      structuredData &&
+      (structuredData.action === 'BUY' || structuredData.action === 'SELL') &&
+      Number(structuredData.entryPrice) > 0 &&
+      Number(structuredData.slPrice) > 0 &&
+      Number(structuredData.tpPrice) > 0
+    ) {
+      if (targetStrategyBias === 'POLA_N') {
+        const rawRisk = Math.abs(Number(structuredData.entryPrice) - Number(structuredData.slPrice));
+        const rawReward = Math.abs(Number(structuredData.tpPrice) - Number(structuredData.entryPrice));
+        if (rawRisk > 0 && rawReward > 0) structuredData.plannedRR = Number((rawReward / rawRisk).toFixed(2));
+        if (rawRisk > 0 && rawRisk < structuralGuidance.minSafeSlDistance) {
+          structuredData.technicalEvaluation = `${structuredData.technicalEvaluation || ''} [Konteks Pola N] Span kotak (${rawRisk.toFixed(2)}) lebih sempit dari ~0.9×ATR (${structuralGuidance.minSafeSlDistance}); aturan baku SL tetap dipertahankan, waspadai noise wick terutama di TF rendah.`.trim();
+        }
+      } else {
+        const g = applySlChokeGuard({
+          side: structuredData.action === 'BUY' ? 'LONG' : 'SHORT',
+          entryPrice: Number(structuredData.entryPrice),
+          slPrice: Number(structuredData.slPrice),
+          tpPrice: Number(structuredData.tpPrice),
+          minSafeSlDistance: structuralGuidance.minSafeSlDistance,
+        });
+        if (g.widened) {
+          structuredData.slPrice = g.slPrice;
+          structuredData.tpPrice = g.tpPrice;
+          structuredData.plannedRR = g.actualRR;
+          structuredData.technicalEvaluation = `${structuredData.technicalEvaluation || ''} ${g.note}`.trim();
+        } else if (g.actualRR > 0) {
+          structuredData.plannedRR = g.actualRR;
+        }
+      }
+    }
 
     return res.json({
       ok: true,

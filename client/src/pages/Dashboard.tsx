@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   DollarSign, TrendingUp, TrendingDown,
   Clock, Activity, ChevronLeft, Upload, RefreshCw, CheckCircle2,
-  AlertTriangle, X, Target, Camera, FileText, Shield, Wallet, Info
+  AlertTriangle, X, Target, Camera, FileText, Shield, Wallet, Info, Play
 } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useJournalStore } from '../store/useJournalStore';
@@ -237,9 +237,17 @@ export default function Dashboard() {
               <Badge variant={session.sourceMode === 'CSV' ? 'yellow' : session.sourceMode === 'WEBHOOK' ? 'profit' : 'blue'}>
                 {session.sourceMode}
               </Badge>
-              {session.notes?.includes('[LIVE_BACKTEST') && (
-                <Badge variant="yellow">LIVE BACKTEST</Badge>
-              )}
+              {session.notes?.includes('[LIVE_BACKTEST') && (() => {
+                const m = session.notes.match(/\[LIVE_BACKTEST:[^:\]]+:[^:\]]+:[^:\]]+(?::([^\]]+))?\]/);
+                const strat = m?.[1] || 'MANUAL';
+                const stratLabel = strat === 'POLA_N' ? 'POLA N BAKU' : strat === 'GRID' ? 'GRID / MARTI' : strat === 'MIXED' ? 'GRID + POLA N' : 'LIVE BACKTEST';
+                return (
+                  <>
+                    <Badge variant="yellow">LIVE BACKTEST</Badge>
+                    <Badge variant={strat === 'POLA_N' ? 'blue' : strat === 'GRID' ? 'profit' : 'neutral'}>{stratLabel}</Badge>
+                  </>
+                );
+              })()}
               {session.notes?.includes('[LIVE_TERMINAL_ACC:') && (
                 <Badge variant="profit">LIVE FORWARD</Badge>
               )}
@@ -281,7 +289,16 @@ export default function Dashboard() {
             )}
           </div>
 
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
+          <div className="flex flex-wrap items-center gap-2">
+            {session.notes?.includes('[LIVE_BACKTEST') && (
+              <Button
+                variant="yellow"
+                onClick={() => navigate(`/live-terminal?resumeSession=${encodeURIComponent(session.id)}`)}
+                className="text-xs font-black whitespace-nowrap min-h-[38px]"
+              >
+                <Play className="w-3.5 h-3.5" /> Lanjut Backtest
+              </Button>
+            )}
             <Button variant="secondary" onClick={() => setShowUpdatePanel(!showUpdatePanel)} className="text-xs font-bold whitespace-nowrap min-h-[38px]">
               <RefreshCw className="w-3.5 h-3.5" /> {t('update_csv')}
             </Button>

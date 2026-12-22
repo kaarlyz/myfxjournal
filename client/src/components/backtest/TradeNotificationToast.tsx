@@ -84,23 +84,34 @@ export const TradeNotificationToast: React.FC<TradeNotificationToastProps> = ({
     }
   };
 
+  const duration = toast?.durationMs || (toast?.kind === 'TP' || toast?.kind === 'SL' ? 5000 : 3400);
+
   return (
     <AnimatePresence mode="wait">
       {toast && (
         <motion.div
           key={toast.id}
-          initial={{ opacity: 0, y: -12, scale: 0.96 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: -10, scale: 0.96 }}
-          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-          className="pointer-events-auto w-full max-w-[340px] bg-white border-2 border-[#121212] shadow-[5px_5px_0px_0px_#121212] select-none overflow-hidden"
+          initial={{ opacity: 0, x: -24, y: 18, scale: 0.9, rotate: -0.6 }}
+          animate={{ opacity: 1, x: 0, y: 0, scale: 1, rotate: 0 }}
+          exit={{ opacity: 0, x: -18, y: 16, scale: 0.92, transition: { duration: 0.18, ease: [0.4, 0, 1, 1] } }}
+          transition={{ type: 'spring', stiffness: 460, damping: 32, mass: 0.75 }}
+          className="pointer-events-auto w-full max-w-[300px] bg-white/95 backdrop-blur-sm border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] select-none overflow-hidden"
           role="status"
           aria-live="polite"
         >
-          {/* Top colored accent bar */}
-          <div className={`h-1.5 w-full ${getAccentColor(toast.kind)}`} />
+          {/* Top colored accent bar + Remotion-style spring progress bar showing auto-dismiss countdown */}
+          <div className="relative h-1.5 w-full bg-[#E5E5E5] overflow-hidden">
+            <motion.div
+              key={`${toast.id}_bar`}
+              initial={{ scaleX: 1 }}
+              animate={{ scaleX: 0 }}
+              transition={{ duration: duration / 1000, ease: 'linear' }}
+              style={{ transformOrigin: 'left center' }}
+              className={`h-full w-full ${getAccentColor(toast.kind)}`}
+            />
+          </div>
 
-          <div className="p-3.5 flex items-start gap-3">
+          <div className="p-2.5 flex items-start gap-2.5">
             {/* Icon Status Indicator */}
             <div
               className={`w-7 h-7 flex items-center justify-center shrink-0 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] ${

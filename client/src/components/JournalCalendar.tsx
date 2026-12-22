@@ -150,6 +150,7 @@ export default function JournalCalendar({
     .map(day => day.stats)
     .filter(Boolean) as DailyStats[];
   const monthPnl = monthStats.reduce((sum, stat) => sum + stat.totalPnl, 0);
+  const monthTradeCount = monthStats.reduce((sum, stat) => sum + stat.tradeCount, 0);
   const profitableDays = monthStats.filter(stat => stat.totalPnl > 0).length;
   const losingDays = monthStats.filter(stat => stat.totalPnl < 0).length;
   const breakEvenDays = monthStats.filter(stat => stat.tradeCount > 0 && stat.totalPnl === 0).length;
@@ -265,8 +266,14 @@ export default function JournalCalendar({
             </h3>
             <Badge variant="blue">{mode}</Badge>
           </div>
-          <p className="text-[11px] sm:text-xs text-[#717182] mt-0.5 sm:mt-1 font-bold">
-            Daily trading performance by realized PnL and trade count.
+          <p className="text-[11px] sm:text-xs text-[#717182] mt-0.5 sm:mt-1 font-bold flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span>Daily trading performance by realized PnL and trade count.</span>
+            {safeTrades.length > 0 && (
+              <span className="text-[#121212] bg-[#F0F0F0] border border-[#121212]/25 px-1.5 py-0.5 text-[10px] font-mono">
+                {monthTradeCount} / {safeTrades.length} trade di bulan ini
+                {safeTrades.length > monthTradeCount ? ' (pakai < / > untuk bulan lain)' : ''}
+              </span>
+            )}
           </p>
         </div>
 

@@ -6,6 +6,7 @@ import {
   SplitSquareVertical,
   TrendingUp,
   Square,
+  Type,
   Binary,
   Ruler,
   ArrowUpRight,
@@ -24,6 +25,7 @@ export type DrawingTool =
   | 'vline'
   | 'trendline'
   | 'rect'
+  | 'text'
   | 'fibonacci'
   | 'measure'
   | 'long_position'
@@ -61,6 +63,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
     { id: 'vline', label: 'Vertical Line', icon: <SplitSquareVertical className="w-4 h-4" />, shortcut: 'V' },
     { id: 'trendline', label: 'Trendline', icon: <TrendingUp className="w-4 h-4" />, shortcut: 'T' },
     { id: 'rect', label: 'Rectangle (Zone)', icon: <Square className="w-4 h-4" />, shortcut: 'R' },
+    { id: 'text', label: 'Teks / Catatan', icon: <Type className="w-4 h-4" />, shortcut: 'X' },
     { id: 'fibonacci', label: 'Fibonacci Retracement', icon: <Binary className="w-4 h-4" />, shortcut: 'F' },
     { id: 'measure', label: 'Measure Ruler', icon: <Ruler className="w-4 h-4" />, shortcut: 'M' },
     { id: 'long_position', label: 'Long Position Tool', icon: <ArrowUpRight className="w-4 h-4 text-[#059669]" />, shortcut: 'L' },

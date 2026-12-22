@@ -28,8 +28,10 @@
 |-------|-----------|
 | **Universal Read-Only MT5 EA (`v2.11`)** | Cukup pasang **1 kali di 1 chart** (`server/integrations/mt5/ReplayFX_LiveQuoteFeed.mq5`), otomatis memindai semua pair broker (`SymbolsTotal(false)`), streaming Bid/Ask, spec akun `1:1` (tick value, margin, swap, stop-out), dan menarik riwayat dalam hingga **`250.000` bar M1** — **100% read-only (tanpa `OrderSend`)** |
 | **Compact CSV History Storage** | Riwayat live disimpan lokal dalam `.meta.json` + `.{TF}.bars.csv` (`server/data/live-history/`, otomatis di-ignore Git) lengkap dengan **Download Progress Monitor** (`%`, progress bar, `bar/dtk`, `ETA`, `Chunk #`, antrean multi-TF `M1–D1`, tanggal tertua, dan pengingat compile `F7`) |
-| **Isolated Live Backtest + `TICK`/`BAR` Replay** | Klik **`Backtest`** atau **double-tap/double-click candle → `Set Replay Start`** untuk masuk simulasi terisolasi (tanpa mengubah akun/trade SQLite live). Mendukung mode **`TICK`** halus (micro-tick / tick real) dan **`BAR`** cepat (`1x–25x`) |
-| **Unified `Bot Grid` + `OrderPanel`** | Kartu **`Bot Grid`** ringkas & bisa dilipat langsung di atas `OrderPanel` (tanpa pindah mode/tab). Mendukung Martingale + **Grid Buy/Sell Stop searah** (`Base / Last / Mult`), `TP Manual`, `DD Stop`, serta garis `BE / TP / SL / Grid / Stop` yang selalu tampil bersama di chart |
+| **Isolated Live Backtest + Session Setup** | Klik **`Backtest`** atau **double-tap/double-click candle → `Set Replay Start`** untuk masuk simulasi terisolasi (tanpa mengubah akun/trade SQLite live). Lengkap dengan **Setup Sesi** (nama, tipe akun `IDC/USC/USD`, saldo awal, strategi awal `Manual/Grid/Pola N`, daftar otomatis di Dashboard), mode **`TICK`/`BAR`**, **switch timeframe tanpa lookahead (`M1–D1`)**, dan **`Lanjut Backtest`** dari Dashboard/`/sessions` |
+| **Unified `Bot Grid` + `Pola N Baku`** | Switcher strategi terpadu **`GRID / MARTI` | `POLA N BAKU`** di atas `OrderPanel`. Mendukung Martingale + **Grid Buy/Sell Stop searah** serta **engine deterministik Pola N Baku** (indikator box `h_b/l_c` + zona `35%/65%` native Canvas2D, `OCO Straddle`, *Expired Rule*, jam rollover WIB, bar `long_position`/`short_position` tracking real-time) |
+| **Realtime Equity & Floating HUD** | Kartu **`Equity Realtime`** dinamis (hijau saat profit, merah saat rugi, `tabular-nums`) selalu tampil di sidebar & strip telemetri chart di mode **Live maupun Backtest/Replay**, lengkap dengan badge `Saldo`, `Float`, dan net PnL Pola N |
+| **Drawing Tools: Teks & Fibonacci OTE** | Tool **`Teks / Catatan`** (`X`) editable (multiline, warna bebas, ukuran, background ON/OFF) dan **Fibonacci Retracement** (`F`) bergaya TradingView: **tanpa background** default, label **samping kanan**, default **`0 / 0.618 / 0.705 / 1`**, plus popover setting (tambah/hapus/toggle level, warna per level, toggle harga/bg, tersimpan otomatis) |
 | **Mobile-First `QuickTradePill`** | Pill putih draggable (`[::: BUY SELL v]`, minimize ke `ORDER`) identik di `/live-terminal` dan `/backtest`, dengan toolbar mobile ringkas & drawing bottom-sheet bebas overflow |
 | **Live Forward vs Live Backtest Dashboard** | Akun Forward Test tersimpan di `TradingAccount` + `LiveTrade` (badge **`LIVE FORWARD`**), sedangkan sesi simulasi backtest terisolasi disimpan terpisah lewat **`Simpan→Dash`** (badge **`LIVE BACKTEST`**) |
 | **Sound & Browser Notifications** | Synthesizer Web Audio offline (chime naik saat **TP**, nada turun saat **SL**, ping saat **Entry**, blip saat **AI/MCP**) + notifikasi browser saat tab di background, tombol mute/unmute di toolbar, dan tombol **`Tes TP` / `Tes SL`** |
@@ -37,7 +39,7 @@
 ### 🤖 MurplyFX AI Copilot, Native Charting & MCP Bridge
 | Fitur | Deskripsi |
 |-------|-----------|
-| **Perintah Custom AI (Chart & Entry)** | Ketik perintah bahasa Indonesia/Inggris (mis. `"gambar S/R"`, `"gambar trendline"`, `"gambar demand supply"`, `"gambar fibonacci"`, `"cari setup buy RR 1:2"`, `"hapus semua gambar"`) atau klik chip cepat — AI langsung menggambar objek native draggable di chart |
+| **Perintah Custom AI (Chart & Entry)** | Ketik perintah bahasa Indonesia/Inggris (mis. `"gambar S/R"`, `"gambar trendline"`, `"gambar demand supply"`, `"gambar fibonacci"`, `"tulis catatan ..."`, `"evaluasi Pola N"`, `"cari setup buy RR 1:2"`, `"hapus semua gambar"`) atau klik chip cepat — AI langsung menggambar objek native draggable termasuk anotasi **`text`** dan struktur pasar luas |
 | **Safety Toggle `Auto-Entry`** | Default **`OFF`** di mode LIVE (hanya menggambar & mengisi preview); aktifkan untuk auto-eksekusi simulasi order |
 | **Real-time SMC Scan & Auto-Pilot** | Analisis confluence SMC/Price Action, 1-click execution, smart R:R recalibration, dan Auto-Pilot Backtest |
 | **MCP Chart Bridge (`replayfx-chart-mcp.mjs`)** | Server MCP stdio zero-dependency untuk menghubungkan **Antigravity / Claude Desktop / Cursor / Codex** langsung ke chart terbuka (`chart_get_state`, `chart_add_drawing`, `chart_delete_drawing`, `chart_clear_drawings`, `chart_apply_plan`, `chart_execute_order`, `chart_set_symbol_tf`, `chart_control_replay`, `chart_notify`) |
@@ -49,7 +51,7 @@
 | **Import CSV** | Import langsung dari TradingView Strategy Tester dengan mode Replace / Append / Smart Merge |
 | **Import MT5 XLSX** | Parse report Strategy Tester MT5 format XLSX secara otomatis |
 | **Dashboard Analisa** | 6 tab analitik: Overview, Risk Recalc, RR Lab, Timing, Streaks, Pair Breakdown |
-| **Journal Calendar** | Kalender bulanan dengan snapshot PnL harian dan catatan jurnal persisten per hari |
+| **Journal Calendar** | Kalender bulanan dengan snapshot PnL harian bertanda `+/-`, badge jumlah trade per bulan vs total sesi, dan catatan jurnal persisten per hari |
 | **Compare Sessions** | Bandingkan 2 sesi backtest side-by-side dengan synchronized crosshair Recharts |
 | **Report Print** | Export laporan profesional siap cetak ke PDF |
 | **Setup Review** | Filter dan review trade berdasarkan setup tag |

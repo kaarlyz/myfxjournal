@@ -1,20 +1,26 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { GripHorizontal, ChevronDown, ChevronUp, Plus, X, Edit3, Trash2, XCircle } from 'lucide-react';
+import { GripHorizontal, ChevronDown, ChevronUp, Plus, X, Edit3, Trash2, XCircle, SlidersHorizontal } from 'lucide-react';
 import { format } from 'date-fns';
 import { getOrderTypeLabel, validateOrderPrices } from './OrderTypes';
 import { calculateAdaptiveSlDistance } from '../../shared/backtestEngine';
 import {
   applyDrawingHandleDrag,
+  CLASSIC_FIBONACCI_LEVELS,
   createChartCoordMapper,
   DEFAULT_FIBONACCI_LEVELS,
   DrawingHandleType,
+  FibLevelConfig,
+  formatFibRatio,
   getTimeframeSeconds,
   hitTestDrawings,
   HoveredDrawingState,
+  loadSavedFibTemplate,
   OverlayCandlePoint,
   OverlayDrawingItem,
   renderDrawingsOnCanvas,
+  saveFibTemplate,
 } from './chartDrawingOverlay';
+import { PolaNVisualData, renderPolaNIndicatorOnCanvas } from './polaNCanvasIndicator';
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import {
   createChart,
@@ -132,6 +138,7 @@ export interface CandlestickChartProps {
   floatingR?: number;
   hasOpenPositions?: boolean;
   overlayLines?: ChartOverlayLine[];
+  polaNVisual?: PolaNVisualData | null;
 }
 
 // Convert any ISO string / Date / timestamp to Unix seconds integer (UTCTimestamp)
@@ -303,6 +310,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   onCloseActiveTrade,
   onModifyActiveTrade,
   overlayLines = [],
+  polaNVisual = null,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
@@ -326,6 +334,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [activeModifyError, setActiveModifyError] = useState<string | null>(null);
   const [isSavingActiveModify, setIsSavingActiveModify] = useState<boolean>(false);
   const [selectedPendingPopup, setSelectedPendingPopup] = useState<PendingOrderRecord | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [editingFibId, setEditingFibId] = useState<string | null>(null);
+  const [newFibRatioStr, setNewFibRatioStr] = useState<string>('1.618');
+  const [newFibColor, setNewFibColor] = useState<string>('#D97706');
 
   useEffect(() => {
     if (!activeTrade) {
@@ -426,6 +438,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   activeTradesRef.current = activeTrades;
   const pendingOrdersRef = useRef<PendingOrderRecord[]>(pendingOrders);
   pendingOrdersRef.current = pendingOrders;
+  const polaNVisualRef = useRef<PolaNVisualData | null | undefined>(polaNVisual);
+  polaNVisualRef.current = polaNVisual;
   const onToolChangeRef = useRef(onToolChange);
   onToolChangeRef.current = onToolChange;
   const onDrawingsChangeRef = useRef(onDrawingsChange);
@@ -600,9 +614,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
     }
 
-    // 3. Render user drawings, active draft, and measure overlay
+    // 3. Render native live Pola N Baku indicator + user drawings, active draft, and measure overlay
     const mapper = buildCoordMapper();
     if (mapper) {
+      if (polaNVisualRef.current?.visible) {
+        renderPolaNIndicatorOnCanvas(ctx, mapper, polaNVisualRef.current, sortedCandlesRef.current);
+      }
       renderDrawingsOnCanvas(
         ctx,
         mapper,
@@ -1269,10 +1286,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     requestAnimationFrame(() => redrawDragCanvas());
   }, [candles, indicators, symbol, timeframe, redrawDragCanvas]);
 
-  // Redraw overlay canvas when drawings, selection, trades, pendingOrders, or plannedOrder change
+  // Redraw overlay canvas when drawings, selection, trades, pendingOrders, plannedOrder, or polaNVisual change
   useEffect(() => {
     requestAnimationFrame(() => redrawDragCanvas());
-  }, [plannedOrder, drawings, selectedDrawingId, activeTrade, activeTrades, pendingOrders, redrawDragCanvas]);
+  }, [plannedOrder, drawings, selectedDrawingId, activeTrade, activeTrades, pendingOrders, polaNVisual, redrawDragCanvas]);
 
   // Cancel in-progress drawing draft when switching tools or pressing Escape
   useEffect(() => {
@@ -1697,6 +1714,28 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         return;
       }
 
+      if (tool === 'text') {
+        const nd: DrawingItem = {
+          id: `d-${Date.now()}`,
+          type: 'text',
+          time: timeMs,
+          startTime: timeMs,
+          price,
+          startPrice: price,
+          text: 'Catatan',
+          color: '#121212',
+          fontSize: 12,
+          showBackground: true,
+        };
+        onDrawingsChangeRef.current?.([...drawingsRef.current, nd]);
+        onSelectDrawingRef.current?.(nd.id);
+        setEditingTextId(nd.id);
+        setEditingFibId(null);
+        onToolChangeRef.current?.('cursor');
+        requestAnimationFrame(() => redrawDragCanvas());
+        return;
+      }
+
       if (tool === 'long_position' || tool === 'short_position') {
         const isLong = tool === 'long_position';
         const dist = calculateAdaptiveSlDistance(candlesRef.current, price, symbolRef.current);
@@ -1722,6 +1761,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
       // Multi-point tools: trendline, rect, fibonacci, measure
       if (!drawingDraftRef.current) {
+        const fibTpl = tool === 'fibonacci' ? loadSavedFibTemplate() : null;
         drawingDraftRef.current = {
           id: `d-${Date.now()}`,
           type: tool,
@@ -1729,8 +1769,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           startPrice: price,
           endTime: timeMs,
           endPrice: price,
-          ...(tool === 'fibonacci'
-            ? { fibLevels: DEFAULT_FIBONACCI_LEVELS.map((l) => ({ ...l })) }
+          ...(fibTpl
+            ? {
+                fibLevels: fibTpl.fibLevels.map((l) => ({ ...l })),
+                showPrice: fibTpl.showPrice,
+                showFibBg: fibTpl.showFibBg,
+              }
             : {}),
         };
         draftOriginPxRef.current = { x: relX, y: relY };
@@ -2199,7 +2243,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         </div>
       )}
 
-      {/* Selected Drawing Floating Delete Bar (essential for touch / mobile without keyboard Delete key) */}
+      {/* Selected Drawing Floating Action Bar & Inline Text / Fibonacci Settings */}
       {selectedDrawingId &&
         !isVisualOrderActive &&
         !selectedActiveTradePopup &&
@@ -2213,23 +2257,82 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             vline: 'V-LINE',
             trendline: 'TRENDLINE',
             rect: 'RECT ZONE',
+            text: 'TEKS',
             fibonacci: 'FIBONACCI',
             long_position: 'LONG POS',
             short_position: 'SHORT POS',
           };
           const label = labelMap[selDrawing.type] || selDrawing.type.toUpperCase();
+          const updateSelectedDrawing = (patch: Partial<DrawingItem>, syncFibTemplate = false) => {
+            const next = drawingsRef.current.map((d) => (d.id === selDrawing.id ? { ...d, ...patch } : d));
+            drawingsRef.current = next;
+            onDrawingsChangeRef.current?.(next);
+            if (syncFibTemplate) {
+              const updated = next.find((d) => d.id === selDrawing.id);
+              if (updated && updated.type === 'fibonacci') {
+                saveFibTemplate({
+                  fibLevels: (updated.fibLevels || DEFAULT_FIBONACCI_LEVELS).map((l: FibLevelConfig) => ({ ...l })),
+                  showPrice: updated.showPrice !== false,
+                  showFibBg: updated.showFibBg === true,
+                });
+              }
+            }
+            requestAnimationFrame(() => redrawDragCanvas());
+          };
+          const isTextOpen = selDrawing.type === 'text' && editingTextId === selDrawing.id;
+          const isFibOpen = selDrawing.type === 'fibonacci' && editingFibId === selDrawing.id;
+          const fibLevels: FibLevelConfig[] =
+            selDrawing.fibLevels && selDrawing.fibLevels.length > 0
+              ? selDrawing.fibLevels
+              : DEFAULT_FIBONACCI_LEVELS;
+          const TEXT_COLORS = ['#121212', '#1040C0', '#059669', '#DC2626', '#D97706', '#7C3AED'];
+
           return (
             <div
-              className="absolute top-2 left-1/2 -translate-x-1/2 z-40 pointer-events-auto max-w-[calc(100%-16px)]"
+              className="absolute top-2 left-1/2 -translate-x-1/2 z-40 pointer-events-auto max-w-[calc(100%-16px)] flex flex-col items-center gap-1.5"
               onPointerDown={(e) => e.stopPropagation()}
               onPointerUp={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
               role="toolbar"
               aria-label="Aksi gambar terpilih"
             >
-              <div className="bg-white/95 backdrop-blur-md border-2 border-[#121212] shadow-[3px_3px_0px_0px_#121212] rounded-lg px-2 py-1 flex items-center gap-1.5">
+              <div className="bg-white/95 backdrop-blur-md border-2 border-[#121212] shadow-[3px_3px_0px_0px_#121212] rounded-lg px-2 py-1 flex items-center gap-1.5 flex-wrap justify-center">
                 <span className="px-1.5 py-0.5 text-[10px] font-mono font-black uppercase bg-[#EBF2FF] text-[#1040C0] border border-[#121212] rounded whitespace-nowrap">
                   {label}
                 </span>
+                {selDrawing.type === 'text' && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditingFibId(null);
+                      setEditingTextId((cur) => (cur === selDrawing.id ? null : selDrawing.id));
+                    }}
+                    className={`min-h-[30px] flex items-center gap-1 px-2 py-1 font-mono font-black text-[10.5px] uppercase border border-[#121212] rounded cursor-pointer whitespace-nowrap ${
+                      isTextOpen ? 'bg-[#FFD000] text-[#121212]' : 'bg-[#FFFDEB] hover:bg-[#FEF3C7] text-[#121212]'
+                    }`}
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>Edit Teks</span>
+                  </button>
+                )}
+                {selDrawing.type === 'fibonacci' && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditingTextId(null);
+                      setEditingFibId((cur) => (cur === selDrawing.id ? null : selDrawing.id));
+                    }}
+                    className={`min-h-[30px] flex items-center gap-1 px-2 py-1 font-mono font-black text-[10.5px] uppercase border border-[#121212] rounded cursor-pointer whitespace-nowrap ${
+                      isFibOpen ? 'bg-[#FFD000] text-[#121212]' : 'bg-[#EBF2FF] hover:bg-[#DBEAFE] text-[#1040C0]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Setting Fib</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={(e) => {
@@ -2238,6 +2341,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                     drawingsRef.current = next;
                     onDrawingsChangeRef.current?.(next);
                     onSelectDrawingRef.current?.(null);
+                    setEditingTextId(null);
+                    setEditingFibId(null);
                     requestAnimationFrame(() => redrawDragCanvas());
                   }}
                   className="min-h-[30px] flex items-center gap-1 px-2.5 py-1 bg-[#FEE2E2] hover:bg-[#FCA5A5] active:scale-95 text-[#DC2626] font-mono font-black text-[11px] uppercase border border-[#DC2626] rounded cursor-pointer whitespace-nowrap"
@@ -2251,6 +2356,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectDrawingRef.current?.(null);
+                    setEditingTextId(null);
+                    setEditingFibId(null);
                     requestAnimationFrame(() => redrawDragCanvas());
                   }}
                   className="min-h-[30px] min-w-[30px] flex items-center justify-center text-[#525252] hover:text-[#121212] hover:bg-slate-100 rounded cursor-pointer"
@@ -2259,6 +2366,215 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   <X className="w-4 h-4 stroke-[2.5]" />
                 </button>
               </div>
+
+              {/* Inline Text Annotation Editor */}
+              {isTextOpen && (
+                <div className="w-[min(290px,calc(100vw-24px))] bg-white border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] rounded-lg p-2.5 space-y-2 text-[10px] font-mono">
+                  <div className="flex items-center justify-between">
+                    <span className="font-black uppercase text-[#121212]">Edit Catatan Teks</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingTextId(null)}
+                      className="p-0.5 hover:bg-slate-100 rounded cursor-pointer"
+                      aria-label="Tutup editor teks"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    autoFocus
+                    value={String(selDrawing.text ?? selDrawing.label ?? '')}
+                    onChange={(e) => updateSelectedDrawing({ text: e.target.value, label: e.target.value.slice(0, 24) })}
+                    placeholder="Tulis catatan chart..."
+                    className="w-full px-2 py-1.5 border-2 border-[#121212] rounded bg-[#FAF9F5] text-xs font-bold text-[#121212] focus:outline-none focus:border-[#1040C0] resize-none select-text"
+                  />
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1">
+                      {TEXT_COLORS.map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => updateSelectedDrawing({ color: c })}
+                          style={{ backgroundColor: c }}
+                          className={`w-5 h-5 rounded border cursor-pointer ${
+                            (selDrawing.color || '#121212').toLowerCase() === c.toLowerCase() ? 'border-2 border-[#FFD000] scale-110' : 'border-[#121212]/40'
+                          }`}
+                          aria-label={`Warna ${c}`}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        value={selDrawing.color || '#121212'}
+                        onChange={(e) => updateSelectedDrawing({ color: e.target.value })}
+                        title="Pilih warna bebas"
+                        className="w-5 h-5 p-0 border border-[#121212] rounded cursor-pointer"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <select
+                        value={Number(selDrawing.fontSize) || 12}
+                        onChange={(e) => updateSelectedDrawing({ fontSize: Number(e.target.value) })}
+                        className="px-1 py-0.5 border border-[#121212] rounded bg-white text-[10px] font-bold cursor-pointer"
+                      >
+                        {[10, 12, 14, 18, 22].map((sz) => (
+                          <option key={sz} value={sz}>{sz}px</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => updateSelectedDrawing({ showBackground: selDrawing.showBackground === false ? true : false })}
+                        className={`px-1.5 py-0.5 border border-[#121212] rounded font-black uppercase text-[9px] cursor-pointer ${
+                          selDrawing.showBackground !== false ? 'bg-[#121212] text-white' : 'bg-white text-[#525252]'
+                        }`}
+                      >
+                        BG {selDrawing.showBackground !== false ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TradingView-Style Fibonacci Settings Editor */}
+              {isFibOpen && (
+                <div className="w-[min(320px,calc(100vw-24px))] max-h-[60vh] overflow-y-auto bg-white border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] rounded-lg p-2.5 space-y-2 text-[10px] font-mono">
+                  <div className="flex items-center justify-between border-b border-[#121212]/15 pb-1.5">
+                    <span className="font-black uppercase text-[#121212]">Setting Fibonacci</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingFibId(null)}
+                      className="p-0.5 hover:bg-slate-100 rounded cursor-pointer"
+                      aria-label="Tutup setting fibonacci"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Toggles & Presets */}
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <label className="inline-flex items-center gap-1 font-bold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={selDrawing.showPrice !== false}
+                        onChange={(e) => updateSelectedDrawing({ showPrice: e.target.checked }, true)}
+                        className="accent-[#1040C0]"
+                      />
+                      <span>Harga Kanan</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1 font-bold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={selDrawing.showFibBg === true}
+                        onChange={(e) => updateSelectedDrawing({ showFibBg: e.target.checked }, true)}
+                        className="accent-[#1040C0]"
+                      />
+                      <span>Background</span>
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => updateSelectedDrawing({ fibLevels: DEFAULT_FIBONACCI_LEVELS.map((l) => ({ ...l })), showFibBg: false, showPrice: true }, true)}
+                      className="py-1 px-1.5 bg-[#E7F9F0] hover:bg-[#D1FAE5] border border-[#059669] text-[#065F46] font-black text-[9px] uppercase rounded cursor-pointer"
+                    >
+                      OTE (0 / 0.618 / 0.705 / 1)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateSelectedDrawing({ fibLevels: CLASSIC_FIBONACCI_LEVELS.map((l) => ({ ...l })) }, true)}
+                      className="py-1 px-1.5 bg-[#F4F4F0] hover:bg-[#FFFDEB] border border-[#121212] text-[#121212] font-black text-[9px] uppercase rounded cursor-pointer"
+                    >
+                      Klasik (Semua)
+                    </button>
+                  </div>
+
+                  {/* Per-level controls */}
+                  <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
+                    {fibLevels.map((lvl, idx) => (
+                      <div key={idx} className="flex items-center gap-1.5 bg-[#FAF9F5] border border-[#121212]/20 rounded px-1.5 py-1">
+                        <input
+                          type="checkbox"
+                          checked={lvl.visible}
+                          onChange={(e) => {
+                            const updated = fibLevels.map((x, i) => (i === idx ? { ...x, visible: e.target.checked } : x));
+                            updateSelectedDrawing({ fibLevels: updated }, true);
+                          }}
+                          className="accent-[#1040C0] shrink-0"
+                        />
+                        <input
+                          type="number"
+                          step="0.001"
+                          value={lvl.value}
+                          onChange={(e) => {
+                            const num = Number(e.target.value);
+                            if (!Number.isFinite(num)) return;
+                            const updated = fibLevels.map((x, i) => (i === idx ? { ...x, value: num } : x));
+                            updateSelectedDrawing({ fibLevels: updated }, true);
+                          }}
+                          className="w-16 px-1 py-0.5 bg-white border border-[#121212]/40 rounded text-[10px] font-bold text-[#121212] select-text"
+                        />
+                        <input
+                          type="color"
+                          value={lvl.color || '#64748B'}
+                          onChange={(e) => {
+                            const updated = fibLevels.map((x, i) => (i === idx ? { ...x, color: e.target.value } : x));
+                            updateSelectedDrawing({ fibLevels: updated }, true);
+                          }}
+                          className="w-6 h-5 p-0 border border-[#121212]/50 rounded cursor-pointer shrink-0"
+                          title={`Warna level ${formatFibRatio(lvl.value)}`}
+                        />
+                        <span className="flex-1 text-[9px] text-[#525252] truncate tabular-nums">
+                          {selDrawing.startPrice != null && selDrawing.endPrice != null
+                            ? formatPriceDisplay(selDrawing.startPrice + (selDrawing.endPrice - selDrawing.startPrice) * lvl.value, symbol)
+                            : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const updated = fibLevels.filter((_, i) => i !== idx);
+                            updateSelectedDrawing({ fibLevels: updated.length > 0 ? updated : DEFAULT_FIBONACCI_LEVELS.map((l) => ({ ...l })) }, true);
+                          }}
+                          className="p-0.5 text-[#DC2626] hover:bg-[#FEE2E2] rounded cursor-pointer shrink-0"
+                          title="Hapus level"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Add custom level */}
+                  <div className="pt-1.5 border-t border-[#121212]/15 flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      step="0.001"
+                      value={newFibRatioStr}
+                      onChange={(e) => setNewFibRatioStr(e.target.value)}
+                      placeholder="1.618"
+                      className="w-20 px-1.5 py-1 bg-white border-2 border-[#121212] rounded text-[10px] font-bold select-text"
+                    />
+                    <input
+                      type="color"
+                      value={newFibColor}
+                      onChange={(e) => setNewFibColor(e.target.value)}
+                      className="w-6 h-6 p-0 border border-[#121212] rounded cursor-pointer shrink-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const val = Number(newFibRatioStr);
+                        if (!Number.isFinite(val)) return;
+                        const nextLevels = [...fibLevels, { value: val, visible: true, color: newFibColor }].sort((a, b) => a.value - b.value);
+                        updateSelectedDrawing({ fibLevels: nextLevels }, true);
+                      }}
+                      className="flex-1 py-1 px-2 bg-[#121212] hover:bg-[#2a2a2a] text-white font-black text-[9.5px] uppercase rounded inline-flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Tambah</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           );
         })()}

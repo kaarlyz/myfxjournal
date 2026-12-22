@@ -38,6 +38,7 @@ function roundPx(px: number, ref: number): number {
 export function normalizeMcpDrawingType(raw: string): string {
   const t = String(raw || '').toLowerCase().trim();
   if (t === 'fib') return 'fibonacci';
+  if (t === 'note' || t === 'teks' || t === 'catatan' || t === 'annotation' || t === 'label') return 'text';
   if (t === 'rectangle' || t === 'zone' || t === 'box' || t === 'ob' || t === 'fvg') return 'rect';
   if (t === 'long' || t === 'buy') return 'long_position';
   if (t === 'short' || t === 'sell') return 'short_position';
@@ -143,6 +144,8 @@ export function parseCustomAiCommand(
     cmd.includes('order block') ||
     cmd.includes('fvg');
   const wantsFib = cmd.includes('fib');
+  const textMatch = rawCommand.match(/(?:tulis(?:\s+teks)?|teks|catatan|note|label)\s*[:\-]?\s*["']?([^"'\n]{2,120})["']?/i);
+  const wantsText = Boolean(textMatch);
   const wantsBuy = /\b(buy|long|bull|naik)\b/.test(cmd);
   const wantsSell = /\b(sell|short|bear|turun)\b/.test(cmd);
   const wantsSetup =
@@ -266,6 +269,26 @@ export function parseCustomAiCommand(
       color: '#2563EB',
     });
     actionsDone.push('Fibonacci Retracement');
+  }
+
+  if (wantsText && textMatch) {
+    const noteText = textMatch[1].trim();
+    if (noteText.length >= 2) {
+      drawingsToAdd.push({
+        id: `ai_txt_${stamp}`,
+        type: 'text',
+        time: lastMs,
+        startTime: lastMs,
+        price: roundPx(price + atr * 0.4, price),
+        startPrice: roundPx(price + atr * 0.4, price),
+        text: noteText,
+        label: noteText.slice(0, 24),
+        color: '#121212',
+        fontSize: 12,
+        showBackground: true,
+      });
+      actionsDone.push(`Teks ("${noteText.slice(0, 20)}")`);
+    }
   }
 
   let signal: AiCopilotSignal | undefined;

@@ -1051,7 +1051,7 @@ int OnInit()
 
    int interval = MathMax(50, InpIntervalMs);
    EventSetMillisecondTimer(interval);
-   Print("[ReplayFX LiveFeed] v2.10 Started UNIVERSAL READ-ONLY hub (", n, " initial, ", SymbolsTotal(false), " broker symbols, seed=", InpSeedBars, ", deepM1=", InpDeepM1Bars, ", ", interval, " ms) -> ", InpApiUrl);
+   Print("[ReplayFX LiveFeed] v2.11 Started UNIVERSAL READ-ONLY hub (", n, " initial, ", SymbolsTotal(false), " broker symbols, seed=", InpSeedBars, ", deepM1=", InpDeepM1Bars, ", ", interval, " ms) -> ", InpApiUrl);
    return(INIT_SUCCEEDED);
 }
 

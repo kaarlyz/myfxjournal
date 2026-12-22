@@ -13,6 +13,17 @@ export interface FibLevelConfig {
 
 export const DEFAULT_FIBONACCI_LEVELS: FibLevelConfig[] = [
   { value: 0.0, visible: true, color: '#64748B' },
+  { value: 0.236, visible: false, color: '#DC2626' },
+  { value: 0.382, visible: false, color: '#EA580C' },
+  { value: 0.5, visible: false, color: '#16A34A' },
+  { value: 0.618, visible: true, color: '#059669' },
+  { value: 0.705, visible: true, color: '#2563EB' },
+  { value: 0.786, visible: false, color: '#9333EA' },
+  { value: 1.0, visible: true, color: '#64748B' },
+];
+
+export const CLASSIC_FIBONACCI_LEVELS: FibLevelConfig[] = [
+  { value: 0.0, visible: true, color: '#64748B' },
   { value: 0.236, visible: true, color: '#DC2626' },
   { value: 0.382, visible: true, color: '#EA580C' },
   { value: 0.5, visible: true, color: '#16A34A' },
@@ -21,6 +32,60 @@ export const DEFAULT_FIBONACCI_LEVELS: FibLevelConfig[] = [
   { value: 0.786, visible: true, color: '#9333EA' },
   { value: 1.0, visible: true, color: '#64748B' },
 ];
+
+export interface FibTemplateConfig {
+  fibLevels: FibLevelConfig[];
+  showPrice: boolean;
+  showFibBg: boolean;
+}
+
+const FIB_TEMPLATE_KEY = 'replayfx_fib_template_v1';
+
+export function formatFibRatio(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  return Number(value.toFixed(4)).toString();
+}
+
+export function loadSavedFibTemplate(): FibTemplateConfig {
+  try {
+    if (typeof window !== 'undefined') {
+      const raw = window.localStorage.getItem(FIB_TEMPLATE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.fibLevels) && parsed.fibLevels.length > 0) {
+          return {
+            fibLevels: parsed.fibLevels
+              .filter((l: any) => l && Number.isFinite(Number(l.value)))
+              .map((l: any) => ({
+                value: Number(l.value),
+                visible: Boolean(l.visible),
+                color: typeof l.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(l.color) ? l.color : '#64748B',
+              })),
+            showPrice: parsed.showPrice !== false,
+            showFibBg: Boolean(parsed.showFibBg),
+          };
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    fibLevels: DEFAULT_FIBONACCI_LEVELS.map((l) => ({ ...l })),
+    showPrice: true,
+    showFibBg: false,
+  };
+}
+
+export function saveFibTemplate(tpl: FibTemplateConfig): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(FIB_TEMPLATE_KEY, JSON.stringify(tpl));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface OverlayDrawingItem {
   id: string;
@@ -36,7 +101,41 @@ export interface OverlayDrawingItem {
   lockRR?: boolean;
   color?: string;
   label?: string;
+  text?: string;
+  fontSize?: number;
+  showBackground?: boolean;
+  showPrice?: boolean;
+  showFibBg?: boolean;
   fibLevels?: FibLevelConfig[];
+}
+
+function measureTextAnnotationBox(
+  ctx: CanvasRenderingContext2D,
+  d: OverlayDrawingItem,
+): { lines: string[]; fontSize: number; lineH: number; padX: number; padY: number; w: number; h: number } {
+  const raw = String(d.text ?? d.label ?? 'Catatan');
+  const lines = raw.split('\n').map((s) => (s.length > 0 ? s : ' '));
+  const fontSize = Math.max(9, Math.min(28, Number(d.fontSize) || 12));
+  const lineH = Math.round(fontSize * 1.32);
+  const padX = 7;
+  const padY = 4;
+  ctx.save();
+  ctx.font = `700 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+  let maxW = 24;
+  for (const line of lines) {
+    const lw = ctx.measureText(line).width;
+    if (lw > maxW) maxW = lw;
+  }
+  ctx.restore();
+  return {
+    lines,
+    fontSize,
+    lineH,
+    padX,
+    padY,
+    w: Math.ceil(maxW + padX * 2),
+    h: Math.ceil(lines.length * lineH + padY * 2),
+  };
 }
 
 function hexToRgba(hex: string | undefined, alpha: number, fallback: string): string {
@@ -121,13 +220,44 @@ export function createChartCoordMapper(
     return Math.max(0, hi);
   };
 
+  let barSpacingPx = 10;
+  if (sortedTimesSec.length >= 2) {
+    const iB = sortedTimesSec.length - 1;
+    const iA = iB - 1;
+    const xA = timeScale.logicalToCoordinate(iA as Logical);
+    const xB = timeScale.logicalToCoordinate(iB as Logical);
+    if (xA !== null && xB !== null && Math.abs(xB - xA) > 0.5) {
+      barSpacingPx = Math.abs(xB - xA);
+    }
+  } else {
+    const optSpacing = timeScale.options().barSpacing;
+    if (typeof optSpacing === 'number' && optSpacing > 0.5) barSpacingPx = optSpacing;
+  }
+
   const timeMsToX = (timeMs: number): number | null => {
     const sec = Math.round(timeMs / 1000) as UTCTimestamp;
     const direct = timeScale.timeToCoordinate(sec);
     if (direct !== null) return direct;
     const logical = timeMsToLogical(timeMs);
-    if (logical === null) return null;
-    return timeScale.logicalToCoordinate(logical as Logical);
+    if (logical === null || !Number.isFinite(logical)) return null;
+    const n = sortedTimesSec.length;
+    if (n === 0) return null;
+    // lightweight-charts v5 _internal_indexToCoordinate() returns 0 (not null!) for non-integer logical indices.
+    // Always pass integer indices and linearly interpolate/extrapolate fractional positions.
+    if (Number.isInteger(logical)) {
+      return timeScale.logicalToCoordinate(logical as Logical);
+    }
+    const floorIdx = Math.floor(logical);
+    const ceilIdx = Math.ceil(logical);
+    const xFloor = timeScale.logicalToCoordinate(floorIdx as Logical);
+    const xCeil = timeScale.logicalToCoordinate(ceilIdx as Logical);
+    if (xFloor !== null && xCeil !== null && Math.abs(xCeil - xFloor) > 0.01) {
+      return xFloor + (logical - floorIdx) * (xCeil - xFloor);
+    }
+    const anchorIdx = Math.max(0, Math.min(n - 1, Math.round(logical)));
+    const xAnchor = timeScale.logicalToCoordinate(anchorIdx as Logical);
+    if (xAnchor === null) return null;
+    return xAnchor + (logical - anchorIdx) * barSpacingPx;
   };
 
   const xToTimeMs = (x: number): number | null => {
@@ -148,15 +278,6 @@ export function createChartCoordMapper(
     const sec = sortedTimesSec[i0] + frac * (sortedTimesSec[i1] - sortedTimesSec[i0]);
     return sec * 1000;
   };
-
-  let barSpacingPx = 10;
-  if (sortedTimesSec.length >= 2) {
-    const xA = timeScale.logicalToCoordinate(0 as Logical);
-    const xB = timeScale.logicalToCoordinate(1 as Logical);
-    if (xA !== null && xB !== null && Math.abs(xB - xA) > 0.5) {
-      barSpacingPx = Math.abs(xB - xA);
-    }
-  }
 
   return {
     timeMsToX,
@@ -360,6 +481,48 @@ export function renderDrawingsOnCanvas(
         ctx.lineWidth = 2;
         ctx.stroke();
       }
+    } else if (d.type === 'text' && (d.time != null || d.startTime != null) && (d.price != null || d.startPrice != null)) {
+      const tx = mapper.timeMsToX((d.time ?? d.startTime)!);
+      const ty = mapper.priceToY((d.price ?? d.startPrice)!);
+      if (tx === null || ty === null || tx < -200 || tx > mapper.plotWidth + 200 || ty < -100 || ty > mapper.plotHeight + 100) {
+        continue;
+      }
+      const box = measureTextAnnotationBox(ctx, d);
+      const textColor = d.color || '#121212';
+      const showBg = d.showBackground !== false;
+      ctx.save();
+      if (showBg) {
+        ctx.fillStyle = isSel ? 'rgba(235, 242, 255, 0.96)' : 'rgba(255, 255, 255, 0.92)';
+        ctx.strokeStyle = isSel ? '#2563EB' : textColor;
+        ctx.lineWidth = isSel ? 2 : 1.25;
+        ctx.beginPath();
+        ctx.roundRect(tx, ty - box.h / 2, box.w, box.h, 4);
+        ctx.fill();
+        ctx.stroke();
+      } else if (isSel) {
+        ctx.strokeStyle = '#2563EB';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 3]);
+        ctx.strokeRect(tx - 2, ty - box.h / 2 - 2, box.w + 4, box.h + 4);
+        ctx.setLineDash([]);
+      }
+      ctx.fillStyle = textColor;
+      ctx.font = `700 ${box.fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      box.lines.forEach((line, idx) => {
+        ctx.fillText(line, tx + box.padX, ty - box.h / 2 + box.padY + idx * box.lineH + 1);
+      });
+      if (isSel) {
+        ctx.fillStyle = '#2563EB';
+        ctx.beginPath();
+        ctx.arc(tx, ty, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      ctx.restore();
     } else if (d.type === 'vline' && d.time != null) {
       const x = mapper.timeMsToX(d.time);
       if (x === null || x < -40 || x > mapper.plotWidth + 40) continue;
@@ -498,15 +661,32 @@ export function renderDrawingsOnCanvas(
         ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
         ctx.fillText(`${dBars} bars`, cx, cy + 9);
       } else {
-        // Fibonacci Retracement
+        // TradingView-Style Fibonacci Retracement (default: NO background fill, crisp lines ONLY, right-side labels!)
         const levels = d.fibLevels && d.fibLevels.length > 0 ? d.fibLevels : DEFAULT_FIBONACCI_LEVELS;
         const diff = d.endPrice - d.startPrice;
         const lx = Math.min(x1, x2);
         const rx = Math.max(x1, x2);
-        const rightExtent = Math.min(mapper.plotWidth - 4, Math.max(rx + 48, rx + (rx - lx) * 0.25));
+        const showPrice = d.showPrice !== false;
+        const visLevels = levels.filter((l) => l.visible).sort((a, b) => a.value - b.value);
+
+        // Reserve room on the right side so labels ("0.618 (45210.50)") stay cleanly inside plotWidth
+        ctx.save();
+        ctx.font = 'bold 10px "JetBrains Mono", monospace';
+        let maxLabelW = 48;
+        for (const fl of visLevels) {
+          const price = d.startPrice! + diff * fl.value;
+          const txt = showPrice ? `${formatFibRatio(fl.value)} (${formatPrice(price)})` : formatFibRatio(fl.value);
+          const tw = ctx.measureText(txt).width;
+          if (tw > maxLabelW) maxLabelW = tw;
+        }
+        ctx.restore();
+
+        const rawRight = Math.max(rx + 36, rx + (rx - lx) * 0.22);
+        const maxLineEnd = Math.max(lx + 40, mapper.plotWidth - maxLabelW - 12);
+        const lineEnd = Math.min(rawRight, maxLineEnd);
 
         ctx.save();
-        ctx.strokeStyle = 'rgba(71, 85, 105, 0.5)';
+        ctx.strokeStyle = 'rgba(71, 85, 105, 0.42)';
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
@@ -515,44 +695,49 @@ export function renderDrawingsOnCanvas(
         ctx.stroke();
         ctx.restore();
 
-        const visLevels = levels.filter((l) => l.visible).sort((a, b) => a.value - b.value);
-        for (let bi = 0; bi < visLevels.length - 1; bi++) {
-          const lA = visLevels[bi];
-          const lB = visLevels[bi + 1];
-          const yA = mapper.priceToY(d.startPrice + diff * lA.value);
-          const yB = mapper.priceToY(d.startPrice + diff * lB.value);
-          if (yA === null || yB === null) continue;
-          const topY = Math.min(yA, yB);
-          const bandH = Math.abs(yA - yB);
-          if (Math.abs(lA.value - 0.5) < 0.02 && Math.abs(lB.value - 0.618) < 0.02) {
-            ctx.fillStyle = 'rgba(5, 150, 105, 0.14)';
-          } else if (lA.value >= 0.382 && lB.value <= 0.786) {
-            ctx.fillStyle = 'rgba(37, 99, 235, 0.07)';
-          } else {
-            ctx.fillStyle = 'rgba(100, 116, 139, 0.04)';
+        // Optional background fill ONLY when user explicitly enables showFibBg in Fib Settings
+        if (d.showFibBg === true) {
+          for (let bi = 0; bi < visLevels.length - 1; bi++) {
+            const lA = visLevels[bi];
+            const lB = visLevels[bi + 1];
+            const yA = mapper.priceToY(d.startPrice + diff * lA.value);
+            const yB = mapper.priceToY(d.startPrice + diff * lB.value);
+            if (yA === null || yB === null) continue;
+            const topY = Math.min(yA, yB);
+            const bandH = Math.abs(yA - yB);
+            if (Math.abs(lA.value - 0.618) < 0.02 || Math.abs(lB.value - 0.705) < 0.02) {
+              ctx.fillStyle = 'rgba(5, 150, 105, 0.11)';
+            } else {
+              ctx.fillStyle = 'rgba(37, 99, 235, 0.05)';
+            }
+            ctx.fillRect(lx, topY, Math.max(20, lineEnd - lx), bandH);
           }
-          ctx.fillRect(lx, topY, Math.max(20, rightExtent - lx), bandH);
         }
 
         visLevels.forEach((fl) => {
           const price = d.startPrice! + diff * fl.value;
           const fy = mapper.priceToY(price);
           if (fy === null) return;
-          const color = fl.color || '#D97706';
+          const color = fl.color || '#64748B';
           ctx.strokeStyle = color;
-          ctx.lineWidth = isSel ? 1.75 : 1.25;
-          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = isSel ? 1.8 : 1.35;
+          ctx.setLineDash([]);
           ctx.beginPath();
           ctx.moveTo(lx, fy);
-          ctx.lineTo(Math.max(lx + 40, rightExtent), fy);
+          ctx.lineTo(lineEnd, fy);
           ctx.stroke();
-          ctx.setLineDash([]);
 
-          ctx.fillStyle = color;
+          // Right-side clean ratio (+ optional price) label aligned beside the right end of the line
+          const labelTxt = showPrice ? `${formatFibRatio(fl.value)} (${formatPrice(price)})` : formatFibRatio(fl.value);
           ctx.font = 'bold 10px "JetBrains Mono", monospace';
           ctx.textAlign = 'left';
-          ctx.textBaseline = 'bottom';
-          ctx.fillText(`${fl.value.toFixed(3)} (${formatPrice(price)})`, lx + 6, fy - 2);
+          ctx.textBaseline = 'middle';
+          const lblX = Math.min(mapper.plotWidth - maxLabelW - 4, lineEnd + 6);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+          const tw = ctx.measureText(labelTxt).width;
+          ctx.fillRect(lblX - 2, fy - 7, tw + 4, 14);
+          ctx.fillStyle = color;
+          ctx.fillText(labelTxt, lblX, fy + 0.5);
         });
 
         if (isSel) {
@@ -670,7 +855,8 @@ export function renderDrawingsOnCanvas(
           ctx.font = 'bold 9px "JetBrains Mono", monospace';
           const pillW = ctx.measureText(pillLabel).width + 10;
           const pillH = 15;
-          const pillX = px + boxW - pillW - 6;
+          const visBoxRight = Math.min(px + boxW, mapper.plotWidth);
+          const pillX = Math.max(px + 4, visBoxRight - pillW - 6);
           const pillY = exitY < eY
             ? Math.max(boxTop + 3, exitY - pillH - 4)
             : Math.min(boxBottom - pillH - 3, exitY + 4);
@@ -851,6 +1037,20 @@ export function hitTestDrawings(
       if (dy !== null && Math.abs(y - dy) <= THRESH) {
         return { drawing: d, handleType: 'MOVE_ALL' };
       }
+    } else if (d.type === 'text' && (d.time != null || d.startTime != null) && (d.price != null || d.startPrice != null)) {
+      const tx = mapper.timeMsToX((d.time ?? d.startTime)!);
+      const ty = mapper.priceToY((d.price ?? d.startPrice)!);
+      if (tx === null || ty === null) return null;
+      const lines = String(d.text ?? d.label ?? 'Catatan').split('\n');
+      const fontSize = Math.max(9, Math.min(28, Number(d.fontSize) || 12));
+      const lineH = Math.round(fontSize * 1.32);
+      const maxChars = lines.reduce((m, l) => Math.max(m, l.length), 3);
+      const estW = Math.max(40, maxChars * fontSize * 0.62 + 14);
+      const estH = Math.max(20, lines.length * lineH + 8);
+      const pad = isTouch ? 12 : 6;
+      if (x >= tx - pad && x <= tx + estW + pad && y >= ty - estH / 2 - pad && y <= ty + estH / 2 + pad) {
+        return { drawing: d, handleType: 'MOVE_ALL' };
+      }
     } else if (d.type === 'vline' && d.time != null) {
       const dx = mapper.timeMsToX(d.time);
       if (dx !== null && Math.abs(x - dx) <= THRESH) {
@@ -940,7 +1140,7 @@ export function hitTestDrawings(
       } else if (d.type === 'fibonacci') {
         const lx = Math.min(x1, x2);
         const rx = Math.max(x1, x2);
-        const rightExtent = Math.min(mapper.plotWidth - 4, Math.max(rx + 48, rx + (rx - lx) * 0.25));
+        const rightExtent = Math.min(mapper.plotWidth - 4, Math.max(rx + 96, rx + (rx - lx) * 0.25 + 64));
         const levels = d.fibLevels && d.fibLevels.length > 0 ? d.fibLevels : DEFAULT_FIBONACCI_LEVELS;
         const diff = d.endPrice - d.startPrice;
         if (x >= lx - 10 && x <= Math.max(lx + 40, rightExtent) + 10) {
@@ -994,6 +1194,11 @@ export function applyDrawingHandleDrag(
     }
     if (initial.type === 'vline') {
       return { ...initial, time: (initial.time ?? 0) + dTime };
+    }
+    if (initial.type === 'text') {
+      const nextTime = (initial.time ?? initial.startTime ?? 0) + dTime;
+      const nextPrice = stepPrice((initial.price ?? initial.startPrice ?? 0) + dPrice);
+      return { ...initial, time: nextTime, startTime: nextTime, price: nextPrice, startPrice: nextPrice };
     }
     if (initial.type === 'long_position' || initial.type === 'short_position') {
       return {

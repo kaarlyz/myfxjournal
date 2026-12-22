@@ -631,12 +631,23 @@ router.post('/backtest-session/save', async (req: Request, res: Response) => {
     const tradesInput: Array<any> = Array.isArray(body.trades) ? body.trades : [];
     const existingSessionId = body.sessionId ? String(body.sessionId).trim() : null;
     const broker = String(body.broker || 'Exness');
+    const rawStrat = String(body.strategyType || 'MANUAL').toUpperCase();
+    const strategyType = ['POLA_N', 'GRID', 'MIXED', 'MANUAL'].includes(rawStrat) ? rawStrat : 'MANUAL';
+    const replayState = body.replayState && typeof body.replayState === 'object' ? body.replayState : null;
 
     const balanceCurrency = currency === 'IDC' ? 'IDR' : currency === 'USC' ? 'CENT' : 'USD';
     const initialForSession = currency === 'IDC' ? initialBalanceRaw / idcPerIdr : initialBalanceRaw;
-    const tag = `[LIVE_BACKTEST:${symbol}:${timeframe}:${replayMode}]`;
+    const stratLabel =
+      strategyType === 'POLA_N'
+        ? 'Pola N Baku'
+        : strategyType === 'GRID'
+          ? 'Grid/Marti'
+          : strategyType === 'MIXED'
+            ? 'Grid+Pola N'
+            : 'Manual';
+    const tag = `[LIVE_BACKTEST:${symbol}:${timeframe}:${replayMode}:${strategyType}]`;
     const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    const sessionName = String(body.name || `Live Backtest • ${symbol} ${timeframe} (${replayMode}) ${nowLabel}`);
+    const sessionName = String(body.name || `${stratLabel} • ${symbol} ${timeframe} (${replayMode}) ${nowLabel}`);
 
     let session = existingSessionId
       ? await prisma.backtestSession.findUnique({ where: { id: existingSessionId } })
@@ -657,7 +668,7 @@ router.post('/backtest-session/save', async (req: Request, res: Response) => {
           riskMode: 'NO_R',
           riskValue: 0,
           priceFeedBroker: broker,
-          notes: `${tag} Isolated backtest saved from Live Terminal (/live-terminal) on ${new Date().toISOString()}`,
+          notes: `${tag} Isolated ${stratLabel} backtest saved from Live Terminal (/live-terminal) on ${new Date().toISOString()}`,
         },
       });
     } else {
@@ -668,8 +679,18 @@ router.post('/backtest-session/save', async (req: Request, res: Response) => {
           timeframe,
           usdIdrRate,
           priceFeedBroker: broker,
+          notes: `${tag} Updated from Live Terminal (/live-terminal) on ${new Date().toISOString()}`,
           updatedAt: new Date(),
         },
+      });
+    }
+
+    // Persist full resumable state inside systemSetting (no Prisma migration required!)
+    if (replayState) {
+      await prisma.systemSetting.upsert({
+        where: { key: `live_bt_state:${session.id}` },
+        update: { value: JSON.stringify({ ...replayState, strategyType, symbol, timeframe, replayMode, updatedAt: new Date().toISOString() }) },
+        create: { key: `live_bt_state:${session.id}`, value: JSON.stringify({ ...replayState, strategyType, symbol, timeframe, replayMode, updatedAt: new Date().toISOString() }) },
       });
     }
 
@@ -716,10 +737,11 @@ router.post('/backtest-session/save', async (req: Request, res: Response) => {
         netPnlPct,
         netPnlIdr,
         durationMinutes,
-        setupTag: `Live BT (${t.reason || 'CLOSE'})`,
+        setupTag: String(t.setupTag || `Live BT (${t.reason || 'CLOSE'})`),
+        rMultiple: Number.isFinite(Number(t.rMultiple)) ? Number(t.rMultiple) : null,
         status: 'CLOSED',
         result,
-        notes: `Isolated Live Backtest (${replayMode}) | ${t.layers || 1} layer | ${pnlAccount.toFixed(2)} ${currency}`,
+        notes: `Isolated Live Backtest (${replayMode} • ${strategyType}) | ${t.layers || 1} layer | ${pnlAccount.toFixed(2)} ${currency}`,
         importFingerprint: fingerprint,
       };
 
@@ -738,11 +760,50 @@ router.post('/backtest-session/save', async (req: Request, res: Response) => {
       ok: true,
       sessionId: session.id,
       sessionName: session.name,
+      strategyType,
+      resumable: Boolean(replayState),
       savedTradesCount: savedCount,
     });
   } catch (error: any) {
     console.error('Error saving isolated live backtest session:', error);
     return res.status(500).json({ ok: false, error: error.message || 'Gagal menyimpan sesi Live Backtest.' });
+  }
+});
+
+// GET /api/live-terminal/backtest-session/:id/resume — Fetch full resumable snapshot for Live Terminal replay continuation
+router.get('/backtest-session/:id/resume', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, error: 'sessionId required.' });
+    const session = await prisma.backtestSession.findUnique({ where: { id } });
+    if (!session) return res.status(404).json({ ok: false, error: 'Session tidak ditemukan.' });
+    const stateRow = await prisma.systemSetting.findUnique({ where: { key: `live_bt_state:${id}` } });
+    let replayState: any = null;
+    if (stateRow?.value) {
+      try {
+        replayState = JSON.parse(stateRow.value);
+      } catch {
+        replayState = null;
+      }
+    }
+    const tagMatch = session.notes?.match(/\[LIVE_BACKTEST:([^:\]]+):([^:\]]+):([^:\]]+)(?::([^\]]+))?\]/);
+    return res.json({
+      ok: true,
+      session: {
+        id: session.id,
+        name: session.name,
+        symbol: session.symbol,
+        timeframe: session.timeframe,
+        balanceCurrency: session.balanceCurrency,
+        initialBalance: session.initialBalance,
+        notes: session.notes,
+        strategyType: tagMatch?.[4] || replayState?.strategyType || 'MANUAL',
+        replayMode: (tagMatch?.[3] || replayState?.replayMode || 'BAR').toLowerCase(),
+      },
+      replayState,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ ok: false, error: error.message || 'Gagal memuat state resume.' });
   }
 });
 
@@ -761,18 +822,29 @@ router.get('/backtest-sessions', async (_req: Request, res: Response) => {
       take: 50,
     });
 
-    const items = sessions.map((s) => ({
-      id: s.id,
-      name: s.name,
-      symbol: s.symbol,
-      timeframe: s.timeframe,
-      balanceCurrency: s.balanceCurrency,
-      initialBalance: s.initialBalance,
-      tradeCount: s._count.trades,
-      kind: s.notes?.includes('[LIVE_BACKTEST') ? 'LIVE_BACKTEST' : 'LIVE_FORWARD',
-      createdAt: s.createdAt,
-      updatedAt: s.updatedAt,
-    }));
+    const stateKeys = sessions.map((s) => `live_bt_state:${s.id}`);
+    const stateRows = stateKeys.length > 0
+      ? await prisma.systemSetting.findMany({ where: { key: { in: stateKeys } }, select: { key: true } })
+      : [];
+    const resumableSet = new Set(stateRows.map((r) => r.key.replace('live_bt_state:', '')));
+
+    const items = sessions.map((s) => {
+      const m = s.notes?.match(/\[LIVE_BACKTEST:([^:\]]+):([^:\]]+):([^:\]]+)(?::([^\]]+))?\]/);
+      return {
+        id: s.id,
+        name: s.name,
+        symbol: s.symbol,
+        timeframe: s.timeframe,
+        balanceCurrency: s.balanceCurrency,
+        initialBalance: s.initialBalance,
+        tradeCount: s._count.trades,
+        kind: s.notes?.includes('[LIVE_BACKTEST') ? 'LIVE_BACKTEST' : 'LIVE_FORWARD',
+        strategyType: m?.[4] || 'MANUAL',
+        hasResumeState: resumableSet.has(s.id),
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+      };
+    });
 
     return res.json({ ok: true, sessions: items });
   } catch (error: any) {

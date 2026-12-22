@@ -45,6 +45,8 @@ export interface OrderPanelProps {
   candles?: Array<{ high: number; low: number; close?: number }>;
   currentPrice: number;
   balance: number;
+  equity?: number;
+  floatingPnL?: number;
   riskPercent: number;
   onRiskPercentChange: (risk: number) => void;
   activeTrade?: BacktestTradeRecord | null;
@@ -112,6 +114,8 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     candles,
     currentPrice,
     balance,
+    equity,
+    floatingPnL,
     riskPercent,
     onRiskPercentChange,
     activeTrade,
@@ -700,14 +704,36 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
           </div>
         </div>
 
-        <div className="bg-[#EBF2FF] border-2 border-[#121212] p-2 sm:p-2.5 shadow-[2px_2px_0px_0px_#121212]">
-          <div className="text-[9px] font-black uppercase tracking-wider text-[#1040C0] flex items-center justify-between">
-            <span>Saldo Akun</span>
+        <div className={`border-2 border-[#121212] p-2 sm:p-2.5 shadow-[2px_2px_0px_0px_#121212] ${
+          floatingPnL && floatingPnL > 0.005
+            ? 'bg-[#E7F9F0]'
+            : floatingPnL && floatingPnL < -0.005
+              ? 'bg-[#FDECEC]'
+              : 'bg-[#EBF2FF]'
+        }`}>
+          <div className="text-[9px] font-black uppercase tracking-wider text-[#1040C0] flex items-center justify-between gap-1">
+            <span>{equity != null ? 'Equity Live' : 'Saldo Akun'}</span>
             <span className="text-[9px] font-mono font-black text-[#1040C0]">USD</span>
           </div>
-          <div className="text-lg sm:text-xl font-mono font-black text-[#1040C0] mt-0.5 tracking-tight">
-            ${balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          <div className={`text-lg sm:text-xl font-mono font-black mt-0.5 tracking-tight tabular-nums ${
+            floatingPnL && floatingPnL > 0.005
+              ? 'text-[#059669]'
+              : floatingPnL && floatingPnL < -0.005
+                ? 'text-[#DC2626]'
+                : 'text-[#1040C0]'
+          }`}>
+            ${(equity ?? balance).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
+          {equity != null && (
+            <div className="text-[9px] font-mono font-bold text-[#525252] flex items-center justify-between gap-1 mt-0.5 tabular-nums">
+              <span className="truncate">Bal: ${balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+              {floatingPnL != null && Math.abs(floatingPnL) >= 0.005 && (
+                <span className={`font-black shrink-0 ${floatingPnL > 0 ? 'text-[#059669]' : 'text-[#DC2626]'}`}>
+                  {floatingPnL > 0 ? '+' : '-'}${Math.abs(floatingPnL).toFixed(2)}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

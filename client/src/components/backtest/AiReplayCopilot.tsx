@@ -79,6 +79,7 @@ interface AiReplayCopilotProps {
   autoPilotSpeed?: number;
   onChangeAutoPilotSpeed?: (speed: number) => void;
   autoPilotStatusLog?: string;
+  initialStrategyBias?: 'ALL' | 'SMC_FVG' | 'TREND_PULLBACK' | 'BREAKOUT' | 'POLA_N';
 }
 
 export function AiReplayCopilot({
@@ -103,7 +104,8 @@ export function AiReplayCopilot({
   onToggleAutoPilot,
   autoPilotSpeed = 1000,
   onChangeAutoPilotSpeed,
-  autoPilotStatusLog = ''
+  autoPilotStatusLog = '',
+  initialStrategyBias,
 }: AiReplayCopilotProps) {
   const [copilotTab, setCopilotTab] = useState<'agent' | 'mcp'>('agent');
   const [customCmd, setCustomCmd] = useState<string>('');
@@ -124,7 +126,14 @@ export function AiReplayCopilot({
   // Trader Preferences State
   const [minRR, setMinRR] = useState<number>(1.5);
   const [riskPercent, setRiskPercent] = useState<number>(1.0);
-  const [strategyBias, setStrategyBias] = useState<'ALL' | 'SMC_FVG' | 'TREND_PULLBACK' | 'BREAKOUT'>('ALL');
+  const [strategyBias, setStrategyBias] = useState<'ALL' | 'SMC_FVG' | 'TREND_PULLBACK' | 'BREAKOUT' | 'POLA_N'>(initialStrategyBias ?? 'ALL');
+
+  React.useEffect(() => {
+    if (initialStrategyBias) {
+      setStrategyBias(initialStrategyBias);
+      if (initialStrategyBias === 'POLA_N') setMinRR(1.5);
+    }
+  }, [initialStrategyBias]);
 
   // Compute Live Market R:R if signal active
   const liveMarketRR = React.useMemo(() => {
@@ -139,9 +148,13 @@ export function AiReplayCopilot({
 
   const isPullbackLimitSetup = React.useMemo(() => {
     if (!signal || signal.action === 'WAIT' || !signal.entryPrice) return false;
-    const isLimitType = signal.orderType === 'BUY_LIMIT' || signal.orderType === 'SELL_LIMIT';
+    const isPendingType =
+      signal.orderType === 'BUY_LIMIT' ||
+      signal.orderType === 'SELL_LIMIT' ||
+      signal.orderType === 'BUY_STOP' ||
+      signal.orderType === 'SELL_STOP';
     const priceDiff = Math.abs(signal.entryPrice - currentPrice);
-    return isLimitType || priceDiff > (currentPrice * 0.0005);
+    return isPendingType || priceDiff > (currentPrice * 0.0005);
   }, [signal, currentPrice]);
 
   const runChartScan = async () => {
@@ -676,12 +689,14 @@ export function AiReplayCopilot({
                 )}
                 <div className="flex flex-wrap gap-1">
                   {[
+                    ['Pola N', 'Evaluasi & gambar kotak Pola N Baku (h_b, l_c, span, zona %, order BUY_STOP/SELL_STOP/OCO sesuai polaNGuidance) lalu jelaskan konteks pasar lebih luas: tren makro, zona premium/discount, likuiditas di luar kotak, risiko whipsaw/expired rule, dan status jam rollover WIB.', false],
                     ['Market Structure', 'Petakan seluruh market structure HH, HL, LH, LL serta BOS dan CHoCH dari seluruh riwayat structureSwings & structureBreaks (bukan cuma 2 swing terakhir).', false],
                     ['Analisis Full', 'Analisis struktur market luas (300 bar), lalu gambar support resistance utama, trendline dari swing nyata, zona demand/supply, dan setup terbaik jika valid.', false],
                     ['S/R', 'Gambar garis horizontal support dan resistance utama dari rentang penuh data candle.', false],
                     ['Trendline', 'Gambar trendline sesuai arah tren dominan yang menempel tepat pada dua swing wick nyata dari structureSwings.', false],
                     ['Demand/Supply', 'Gambar zona rectangle demand dan supply terbaru.', false],
-                    ['Fib', 'Gambar fibonacci retracement dari swing high ke swing low utama.', false],
+                    ['Fib', 'Gambar fibonacci retracement dari swing high ke swing low utama (default OTE 0, 0.618, 0.705, 1 tanpa background).', false],
+                    ['Teks', 'Tulis catatan teks singkat di chart dekat harga saat ini yang merangkum bias tren dan level penting.', false],
                     ['Setup Buy', 'Evaluasi setup BUY terbaik dengan RR minimal sesuai preferensi dan gambar long_position jika valid; jika tidak valid jelaskan kenapa.', false],
                     ['Setup Sell', 'Evaluasi setup SELL terbaik dengan RR minimal sesuai preferensi dan gambar short_position jika valid; jika tidak valid jelaskan kenapa.', false],
                     ['Hapus', 'hapus semua gambar', true],
@@ -786,20 +801,24 @@ export function AiReplayCopilot({
             {/* Strategy Bias Selector */}
             <div className="space-y-1">
               <div className="text-[9px] font-mono font-bold text-[#717182] uppercase">Strategy Bias</div>
-              <div className="grid grid-cols-4 gap-1">
+              <div className="flex flex-wrap gap-1">
                 {[
                   { id: 'ALL', label: 'All' },
                   { id: 'SMC_FVG', label: 'SMC FVG' },
                   { id: 'TREND_PULLBACK', label: 'Pullback' },
                   { id: 'BREAKOUT', label: 'Breakout' },
+                  { id: 'POLA_N', label: 'Pola N' },
                 ].map((bias) => (
                   <button
                     key={bias.id}
                     type="button"
-                    onClick={() => setStrategyBias(bias.id as any)}
-                    className={`py-1 text-[9px] font-mono font-black truncate rounded border border-[#121212] transition-all cursor-pointer px-1 text-center ${
+                    onClick={() => {
+                      setStrategyBias(bias.id as any);
+                      if (bias.id === 'POLA_N') setMinRR(1.5);
+                    }}
+                    className={`flex-1 min-w-[54px] py-1 text-[9px] font-mono font-black truncate rounded border border-[#121212] transition-all cursor-pointer px-1 text-center ${
                       strategyBias === bias.id
-                        ? 'bg-[#121212] text-white shadow-[1px_1px_0px_0px_#121212]'
+                        ? (bias.id === 'POLA_N' ? 'bg-[#1040C0] text-white shadow-[1px_1px_0px_0px_#121212]' : 'bg-[#121212] text-white shadow-[1px_1px_0px_0px_#121212]')
                         : 'bg-white text-[#121212] hover:bg-[#F0F0F0]'
                     }`}
                   >

@@ -40,7 +40,7 @@ export const formatPnL = (value: any, currency = "USD"): string => {
     return currency === 'USD' ? '$0.00' : '0.00';
   }
   const num = Number(value);
-  const sign = num > 0 ? '+' : '';
+  const sign = num > 0 ? '+' : num < 0 ? '-' : '';
   const formatted = Math.abs(num).toFixed(2);
   if (currency === 'USD') return `${sign}$${formatted}`;
   return `${sign}${formatted} ${currency}`;

@@ -11,6 +11,7 @@ import {
   Clock,
   Activity,
   Download,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { apiFetch, apiUrl } from '../../utils/api';
 import { DownloadProgressCard, HistoryProgressSnapshot } from './DownloadProgressCard';
@@ -51,6 +52,18 @@ export interface LiveHistorySummary {
   lastTickMs: number | null;
 }
 
+export type LiveSessionAccountMode = 'EXNESS_IDC' | 'EXNESS_USC' | 'STANDARD_USD';
+export type LiveSessionStrategyType = 'MANUAL' | 'GRID' | 'POLA_N';
+
+export interface LiveBacktestSessionSetup {
+  createSession: boolean;
+  name: string;
+  accountMode: LiveSessionAccountMode;
+  initialBalanceIdr: number;
+  initialBalanceUsd: number;
+  strategyType: LiveSessionStrategyType;
+}
+
 export interface StartLiveBacktestPayload {
   symbol: string;
   timeframe: LiveReplayTimeframe;
@@ -63,12 +76,18 @@ export interface StartLiveBacktestPayload {
   bars: LiveReplayBar[];
   ticks: LiveReplayTick[];
   startIndex: number;
+  sessionSetup?: LiveBacktestSessionSetup;
 }
 
 interface LiveBacktestModalProps {
   open: boolean;
   defaultSymbol: string;
   defaultTimeframe: LiveReplayTimeframe;
+  defaultAccountMode?: LiveSessionAccountMode;
+  defaultBalanceIdr?: number;
+  defaultBalanceUsd?: number;
+  defaultIdcPerIdr?: number;
+  defaultStrategyType?: LiveSessionStrategyType;
   onClose: () => void;
   onStartBacktest: (payload: StartLiveBacktestPayload) => void;
   onStartSimulator: () => void;
@@ -92,6 +111,11 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
   open,
   defaultSymbol,
   defaultTimeframe,
+  defaultAccountMode = 'EXNESS_IDC',
+  defaultBalanceIdr = 100_000,
+  defaultBalanceUsd = 100,
+  defaultIdcPerIdr = 100,
+  defaultStrategyType = 'POLA_N',
   onClose,
   onStartBacktest,
   onStartSimulator,
@@ -111,6 +135,16 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
   const [pullProgress, setPullProgress] = useState<HistoryProgressSnapshot | null>(null);
   const [allPullProgress, setAllPullProgress] = useState<HistoryProgressSnapshot[]>([]);
   const [pulling, setPulling] = useState(false);
+  const [createSession, setCreateSession] = useState(true);
+  const [sessionName, setSessionName] = useState('');
+  const [sessionNameEdited, setSessionNameEdited] = useState(false);
+  const [accountMode, setAccountMode] = useState<LiveSessionAccountMode>(defaultAccountMode);
+  const [balanceIdr, setBalanceIdr] = useState<number>(Math.max(10_000, Math.round(defaultBalanceIdr)));
+  const [balanceUsd, setBalanceUsd] = useState<number>(Math.max(1, defaultBalanceUsd));
+  const [strategyType, setStrategyType] = useState<LiveSessionStrategyType>(defaultStrategyType);
+
+  const strategyLabel = (s: LiveSessionStrategyType) =>
+    s === 'POLA_N' ? 'Pola N Baku' : s === 'GRID' ? 'Grid/Marti' : 'Manual';
 
   const loadList = async () => {
     setLoadingList(true);
@@ -143,9 +177,21 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setTf(defaultTimeframe);
+    setAccountMode(defaultAccountMode);
+    setBalanceIdr(Math.max(10_000, Math.round(defaultBalanceIdr)));
+    setBalanceUsd(Math.max(1, defaultBalanceUsd));
+    setStrategyType(defaultStrategyType);
+    setSessionNameEdited(false);
+    setCreateSession(true);
     void loadList();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  useEffect(() => {
+    if (!open || sessionNameEdited) return;
+    const sym = selectedSym || defaultSymbol || 'BTCUSDc';
+    setSessionName(`${strategyLabel(strategyType)} • ${sym} ${tf}`);
+  }, [open, sessionNameEdited, selectedSym, defaultSymbol, tf, strategyType]);
 
   const reloadReplayData = async (sym: string, targetTf: LiveReplayTimeframe, preserveStart = false) => {
     setLoadingData(true);
@@ -318,6 +364,9 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
 
   const handleLaunch = () => {
     if (!canStart || !summary) return;
+    const cleanIdr = Math.max(1_000, Number(balanceIdr) || 100_000);
+    const cleanUsd = Math.max(1, Number(balanceUsd) || 100);
+    const cleanName = sessionName.trim() || `${strategyLabel(strategyType)} • ${summary.symbol} ${tf}`;
     onStartBacktest({
       symbol: summary.symbol,
       timeframe: tf,
@@ -330,6 +379,14 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
       bars,
       ticks,
       startIndex: clampedStart,
+      sessionSetup: {
+        createSession,
+        name: cleanName,
+        accountMode,
+        initialBalanceIdr: cleanIdr,
+        initialBalanceUsd: cleanUsd,
+        strategyType,
+      },
     });
   };
 
@@ -632,6 +689,179 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
                     <button type="button" onClick={() => setPreset(totalCount - 30)} className="px-2 py-0.5 border border-[#121212] bg-[#F4F4F0] hover:bg-[#FFFDEB] font-mono text-[9.5px] font-bold cursor-pointer">
                       30 Terakhir
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Session Setup (Isolated balance + Dashboard link) */}
+              {summary && (
+                <div className="bg-[#FAF9F5] border-2 border-[#121212] p-2.5 space-y-2.5 font-mono">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] font-black uppercase text-[#121212] flex items-center gap-1">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#059669]" />
+                      <span>5. Setup Sesi Backtest (Terisolasi)</span>
+                    </span>
+                    <label className="inline-flex items-center gap-1.5 text-[9.5px] font-bold text-[#065F46] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={createSession}
+                        onChange={(e) => setCreateSession(e.target.checked)}
+                        className="accent-[#059669] w-3.5 h-3.5"
+                      />
+                      <span>Buat sesi di Dashboard</span>
+                    </label>
+                  </div>
+
+                  {/* Session Name */}
+                  <div className="space-y-1">
+                    <label htmlFor="bt-session-name" className="block text-[9.5px] font-black uppercase text-[#525252]">
+                      Nama Sesi
+                    </label>
+                    <input
+                      id="bt-session-name"
+                      type="text"
+                      value={sessionName}
+                      onChange={(e) => {
+                        setSessionNameEdited(true);
+                        setSessionName(e.target.value);
+                      }}
+                      placeholder={`${strategyLabel(strategyType)} • ${summary.symbol} ${tf}`}
+                      className="w-full px-2 py-1.5 bg-white border-2 border-[#121212] text-[11px] font-bold text-[#121212] focus:outline-none focus:border-[#1040C0]"
+                    />
+                  </div>
+
+                  {/* Account Mode + Strategy */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <div className="text-[9.5px] font-black uppercase text-[#525252]">Tipe Akun Simulasi</div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {([
+                          { id: 'EXNESS_IDC', label: 'IDC' },
+                          { id: 'EXNESS_USC', label: 'USC' },
+                          { id: 'STANDARD_USD', label: 'USD' },
+                        ] as const).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setAccountMode(opt.id);
+                              if (opt.id === 'STANDARD_USD' && balanceUsd < 500) setBalanceUsd(1000);
+                              if (opt.id === 'EXNESS_USC' && balanceUsd > 500) setBalanceUsd(100);
+                            }}
+                            className={`py-1 px-1.5 border border-[#121212] text-[10px] font-black cursor-pointer ${
+                              accountMode === opt.id ? 'bg-[#121212] text-white' : 'bg-white text-[#121212] hover:bg-[#FFFDEB]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="text-[9.5px] font-black uppercase text-[#525252]">Strategi Awal</div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {([
+                          { id: 'MANUAL', label: 'Manual' },
+                          { id: 'GRID', label: 'Grid' },
+                          { id: 'POLA_N', label: 'Pola N' },
+                        ] as const).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setStrategyType(opt.id)}
+                            className={`py-1 px-1.5 border border-[#121212] text-[10px] font-black cursor-pointer ${
+                              strategyType === opt.id ? 'bg-[#1040C0] text-white' : 'bg-white text-[#121212] hover:bg-[#FFFDEB]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Starting Balance */}
+                  {accountMode === 'EXNESS_IDC' ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="bt-session-bal-idr" className="text-[9.5px] font-black uppercase text-[#525252]">
+                          Saldo Awal (Rupiah)
+                        </label>
+                        <span className="text-[10px] font-black text-[#059669]">
+                          = {((Math.max(0, Number(balanceIdr) || 0)) * defaultIdcPerIdr).toLocaleString('id-ID')} IDC
+                        </span>
+                      </div>
+                      <input
+                        id="bt-session-bal-idr"
+                        type="number"
+                        min={1000}
+                        step={10000}
+                        value={balanceIdr}
+                        onChange={(e) => setBalanceIdr(Number(e.target.value))}
+                        className="w-full px-2 py-1.5 bg-white border-2 border-[#121212] text-[11px] font-black text-[#121212] focus:outline-none focus:border-[#059669]"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {[50_000, 100_000, 500_000, 1_000_000].map((v) => (
+                          <button
+                            key={v}
+                            type="button"
+                            onClick={() => setBalanceIdr(v)}
+                            className={`px-2 py-0.5 border border-[#121212] text-[9.5px] font-bold cursor-pointer ${
+                              balanceIdr === v ? 'bg-[#FFD000] text-[#121212]' : 'bg-white hover:bg-[#FFFDEB]'
+                            }`}
+                          >
+                            Rp {v >= 1_000_000 ? `${v / 1_000_000}jt` : `${v / 1000}rb`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="bt-session-bal-usd" className="text-[9.5px] font-black uppercase text-[#525252]">
+                          Saldo Awal (USD)
+                        </label>
+                        {accountMode === 'EXNESS_USC' ? (
+                          <span className="text-[10px] font-black text-[#059669]">
+                            = {((Math.max(0, Number(balanceUsd) || 0)) * 100).toLocaleString('en-US')} USC
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-black text-[#1040C0]">
+                            = ${(Math.max(0, Number(balanceUsd) || 0)).toLocaleString('en-US')} USD
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        id="bt-session-bal-usd"
+                        type="number"
+                        min={1}
+                        step={accountMode === 'EXNESS_USC' ? 10 : 100}
+                        value={balanceUsd}
+                        onChange={(e) => setBalanceUsd(Number(e.target.value))}
+                        className="w-full px-2 py-1.5 bg-white border-2 border-[#121212] text-[11px] font-black text-[#121212] focus:outline-none focus:border-[#059669]"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {(accountMode === 'EXNESS_USC' ? [10, 50, 100, 500] : [500, 1000, 5000, 10000]).map((v) => (
+                          <button
+                            key={v}
+                            type="button"
+                            onClick={() => setBalanceUsd(v)}
+                            className={`px-2 py-0.5 border border-[#121212] text-[9.5px] font-bold cursor-pointer ${
+                              balanceUsd === v ? 'bg-[#FFD000] text-[#121212]' : 'bg-white hover:bg-[#FFFDEB]'
+                            }`}
+                          >
+                            ${v.toLocaleString('en-US')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="text-[9.5px] text-[#525252] leading-snug">
+                    {createSession
+                      ? 'Sesi langsung terdaftar di Dashboard & halaman Sessions — bisa dilanjutkan kapan saja via "Lanjut Backtest".'
+                      : 'Berjalan sementara tanpa membuat sesi baru (bisa disimpan manual lewat tombol "Simpan Dash").'}
                   </div>
                 </div>
               )}

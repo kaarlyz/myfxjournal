@@ -18,6 +18,7 @@ import {
   SplitSquareVertical,
   TrendingUp,
   Square,
+  Type,
   Binary,
   Ruler,
   Trash2,
@@ -57,7 +58,22 @@ import { BacktestStats } from '../components/backtest/BacktestStats';
 import { TradeHistory } from '../components/backtest/TradeHistory';
 import { TradeNotificationToast, type TradeToastItem } from '../components/backtest/TradeNotificationToast';
 import { AiReplayCopilot, type AiCopilotSignal } from '../components/backtest/AiReplayCopilot';
-import { MartingaleSimPanel } from '../components/backtest/MartingaleSimPanel';
+import { BotStrategyPanel, type ActiveBotStrategy } from '../components/backtest/BotStrategyPanel';
+import {
+  DEFAULT_POLA_N_CONFIG,
+  PolaNConfig,
+  PolaNState,
+  armPolaNOrders,
+  buildPolaNOverlayLines,
+  cancelPolaNPending,
+  closePolaNPositionManual,
+  computePolaNMetrics,
+  createInitialPolaNState,
+  detectPolaNBox,
+  getPolaNSymbolPreset,
+  stepPolaNBar,
+  toTimeMs,
+} from '../components/backtest/polaNEngine';
 import {
   DEFAULT_MARTINGALE_CONFIG,
   MartingaleConfig,
@@ -440,6 +456,14 @@ export default function Backtest() {
   const [martingaleState, setMartingaleState] = useState<MartingaleState>(() =>
     createInitialMartingaleState(DEFAULT_MARTINGALE_CONFIG),
   );
+  const [activeBotStrategy, setActiveBotStrategy] = useState<ActiveBotStrategy>('GRID');
+  const [aiStrategyHint, setAiStrategyHint] = useState<'ALL' | 'POLA_N' | undefined>(undefined);
+  const [polaNConfig, setPolaNConfig] = useState<PolaNConfig>(DEFAULT_POLA_N_CONFIG);
+  const [polaNState, setPolaNState] = useState<PolaNState>(createInitialPolaNState);
+  const polaNConfigRef = useRef<PolaNConfig>(polaNConfig);
+  polaNConfigRef.current = polaNConfig;
+  const polaNLastBarMsRef = useRef<number | null>(null);
+  const polaNSymbolRef = useRef<string>(symbol);
   const martingaleConfigRef = useRef<MartingaleConfig>(martingaleConfig);
   const rightSidebarTabRef = useRef<'ORDER' | 'MARTINGALE'>(rightSidebarTab);
   const lastMartingaleCandleMsRef = useRef<number | null>(null);
@@ -499,10 +523,119 @@ export default function Backtest() {
     [martingaleState, martingaleConfig],
   );
 
+  // ── Pola N Baku + Expired Rule State Tracking ──
+  const polaNBox = useMemo(
+    () => detectPolaNBox(candles, polaNConfig, candles.length > 0 ? candles[candles.length - 1].close : undefined, true),
+    [candles, polaNConfig],
+  );
+  const polaNMetrics = useMemo(
+    () => computePolaNMetrics(polaNState, polaNConfig, martingaleConfig, martingaleMetrics.bid, martingaleMetrics.ask),
+    [polaNState, polaNConfig, martingaleConfig, martingaleMetrics.bid, martingaleMetrics.ask],
+  );
+
+  useEffect(() => {
+    if (symbol !== polaNSymbolRef.current) {
+      polaNSymbolRef.current = symbol;
+      polaNLastBarMsRef.current = null;
+      const refPx = candles.length > 0 ? candles[candles.length - 1].close : 0;
+      const preset = getPolaNSymbolPreset(symbol, timeframe, refPx);
+      setPolaNConfig((prev) => ({
+        ...prev,
+        slBufferPrice: preset.slBufferPrice,
+        minSpanPrice: preset.minSpanPrice,
+        maxSpanPrice: preset.maxSpanPrice,
+        rrRatio: preset.rrRatio,
+      }));
+      setPolaNState(createInitialPolaNState());
+      return;
+    }
+    if (candles.length < 5 || appMode !== 'replay') return;
+    const latest = candles[candles.length - 1];
+    const barMs = new Date(latest.time).getTime();
+    if (!Number.isFinite(barMs)) return;
+    if (polaNLastBarMsRef.current !== null && barMs === polaNLastBarMsRef.current) return;
+    if (polaNLastBarMsRef.current !== null && barMs < polaNLastBarMsRef.current) {
+      polaNLastBarMsRef.current = null;
+    }
+    polaNLastBarMsRef.current = barMs;
+    setPolaNState((prev) => {
+      if (!prev.isRunning && prev.positions.length === 0 && prev.pendingOrders.length === 0) return prev;
+      const res = stepPolaNBar(prev, candles, latest, martingaleState.balance, polaNConfigRef.current, martingaleConfigRef.current, true);
+      if (res.events.length > 0) {
+        const ev = res.events[res.events.length - 1];
+        if (ev.type === 'TP' || ev.type === 'SL') {
+          showToast({ kind: ev.type, title: ev.type === 'TP' ? 'Pola N TP!' : 'Pola N SL', message: ev.message, symbol });
+        } else if (ev.type === 'EXPIRED' || ev.type === 'FILL' || ev.type === 'ARMED') {
+          showToast({ kind: 'INFO', title: ev.type === 'FILL' ? 'Pola N Fill' : ev.type === 'ARMED' ? 'Pola N Armed' : 'Expired Rule', message: ev.message, symbol });
+        }
+      }
+      return res.state;
+    });
+  }, [candles, symbol, timeframe, appMode, martingaleState.balance]);
+
+  const handleTogglePolaNBot = useCallback(() => {
+    setPolaNState((prev) => {
+      const nextRunning = !prev.isRunning;
+      if (nextRunning && appMode !== 'replay') {
+        showToast({ kind: 'INFO', symbol, title: 'Masuk Mode Replay Dulu', message: 'Pola N di-arm: aktifkan Chart Replay & tekan PLAY untuk menjalankan.' });
+      }
+      if (nextRunning && prev.positions.length === 0 && prev.pendingOrders.length === 0 && polaNBox) {
+        const armed = armPolaNOrders(
+          { ...prev, isRunning: true },
+          polaNBox,
+          martingaleState.balance,
+          polaNConfigRef.current,
+          martingaleConfigRef.current,
+          polaNBox.lastCandleTimeMs,
+        );
+        if (appMode === 'replay') {
+          showToast({ kind: 'INFO', symbol, title: armed.pendingOrders.length > 0 ? 'Pola N AKTIF & Terpasang' : 'Pola N AKTIF (Menunggu)', message: armed.statusNote });
+        }
+        return armed;
+      }
+      return { ...prev, isRunning: nextRunning, statusNote: nextRunning ? 'Pola N AKTIF — menunggu kotak baru.' : 'Pola N DI-PAUSE.' };
+    });
+  }, [polaNBox, martingaleState.balance, appMode, symbol]);
+
+  const handleArmPolaNNow = useCallback(() => {
+    if (!polaNBox) return;
+    setPolaNState((prev) => {
+      const next = armPolaNOrders(prev, polaNBox, martingaleState.balance, polaNConfigRef.current, martingaleConfigRef.current, polaNBox.lastCandleTimeMs, true);
+      showToast({ kind: 'INFO', symbol, title: 'Pola N Dipasang', message: next.statusNote });
+      return next;
+    });
+  }, [polaNBox, martingaleState.balance, symbol]);
+
+  const handleDrawPolaNBox = useCallback(() => {
+    setDrawings((prev) => prev.filter((d) => !String(d.id).startsWith('polan_')));
+    setPolaNConfig((prev) => ({ ...prev, showLinesOnChart: !prev.showLinesOnChart }));
+  }, []);
+
+  const polaNVisual = useMemo(
+    () => ({
+      visible:
+        polaNConfig.showLinesOnChart &&
+        (activeBotStrategy === 'POLA_N' ||
+          polaNState.isRunning ||
+          polaNState.pendingOrders.length > 0 ||
+          polaNState.positions.length > 0),
+      isRunning: polaNState.isRunning,
+      box: polaNBox,
+      pendingOrders: polaNState.pendingOrders,
+      positions: polaNState.positions,
+      livePrice: martingaleMetrics.bid > 0 ? martingaleMetrics.bid : (polaNBox?.lastClosedPrice ?? 0),
+      rrRatio: polaNConfig.rrRatio,
+      digits: symbol.includes('JPY') ? 3 : symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('NAS') || symbol.includes('USTEC') ? 2 : 5,
+      lastCandleTimeMs: candles.length > 0 ? toTimeMs(candles[candles.length - 1].time) : Date.now(),
+      statusText: polaNState.statusNote,
+    }),
+    [polaNConfig.showLinesOnChart, polaNConfig.rrRatio, activeBotStrategy, polaNState, polaNBox, martingaleMetrics.bid, symbol, candles],
+  );
+
   const martingaleOverlayLines = useMemo<ChartOverlayLine[]>(() => {
-    const active = martingaleState.isRunning || martingaleState.positions.length > 0 || (martingaleConfig.showGridLines && rightSidebarTab === 'MARTINGALE');
-    if (!active || martingaleMetrics.bid <= 0) return [];
+    const active = martingaleState.isRunning || martingaleState.positions.length > 0 || (martingaleConfig.showGridLines && activeBotStrategy === 'GRID');
     const lines: ChartOverlayLine[] = [];
+    if (active && martingaleMetrics.bid > 0) {
     const { bid, ask, buyBasket, sellBasket } = martingaleMetrics;
     const fmtCompact = (val: number) => {
       const sign = val >= 0 ? '+' : '-';
@@ -596,9 +729,20 @@ export default function Backtest() {
         }
       }
     }
-
+    }
+    const pnLines = buildPolaNOverlayLines(polaNState, polaNBox, polaNConfig);
+    for (const pl of pnLines) {
+      lines.push({
+        id: pl.id,
+        price: pl.price,
+        title: pl.title,
+        color: pl.color,
+        lineWidth: pl.lineWidth ?? 1,
+        lineStyle: pl.lineStyle ?? 'dashed',
+      });
+    }
     return lines;
-  }, [rightSidebarTab, martingaleState, martingaleConfig, martingaleMetrics]);
+  }, [activeBotStrategy, martingaleState, martingaleConfig, martingaleMetrics, polaNState, polaNBox, polaNConfig]);
 
   const handleMartingaleConfigChange = useCallback((patch: Partial<MartingaleConfig>) => {
     setMartingaleConfig((prev) => ({ ...prev, ...patch }));
@@ -3058,6 +3202,7 @@ export default function Backtest() {
           floatingR={liveFloatingR}
           hasOpenPositions={Boolean(activeTrade && activeTrade.status === 'OPEN')}
           overlayLines={martingaleOverlayLines}
+          polaNVisual={polaNVisual}
         />
         {activeTool !== 'cursor' && (
           <div className="md:hidden absolute top-2 left-2 z-30 flex items-center gap-1.5 bg-[#121212] text-white px-2.5 py-1 border border-white/20 shadow-[2px_2px_0px_0px_#FFD000] text-[10px] font-mono font-bold">
@@ -3079,6 +3224,17 @@ export default function Backtest() {
         <div className="flex items-center gap-1.5 bg-[#FFFDEB] border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0">
           <span className="text-[9px] font-black uppercase tracking-wider text-[#B45309]">Price</span>
           <span className="text-xs font-number font-black text-[#121212]">{currentPrice > 0 ? currentPrice.toFixed(2) : '--.--'}</span>
+        </div>
+
+        <div className={`flex items-center gap-1 border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0 tabular-nums ${
+          liveFloatingPnl > 0.005 ? 'bg-[#E7F9F0]' : liveFloatingPnl < -0.005 ? 'bg-[#FDECEC]' : 'bg-white'
+        }`}>
+          <span className="text-[9px] font-black uppercase tracking-wider text-[#525252]">EQ</span>
+          <span className={`text-xs font-mono font-black ${
+            liveFloatingPnl > 0.005 ? 'text-[#065F46]' : liveFloatingPnl < -0.005 ? 'text-[#991B1B]' : 'text-[#121212]'
+          }`}>
+            ${(balance + liveFloatingPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </span>
         </div>
 
         <div className="flex items-center gap-1 bg-white border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0">
@@ -3465,24 +3621,52 @@ export default function Backtest() {
 
             {mobileSheetKind === 'ORDER' && (
               <div className="flex flex-col">
-                <MartingaleSimPanel
-                  compactBot
-                  symbol={symbol}
-                  config={martingaleConfig}
-                  state={martingaleState}
-                  metrics={martingaleMetrics}
-                  isReplayMode={appMode === 'replay'}
-                  isChartPlaying={isPlaying}
-                  onConfigChange={handleMartingaleConfigChange}
-                  onToggleBot={handleToggleMartingaleBot}
-                  onToggleChartPlay={togglePlayback}
-                  onStepForward={stepForward}
-                  onActivateReplay={handleActivateBarReplay}
-                  onManualEntry={handleMartingaleManualEntry}
-                  onManualCloseAll={handleMartingaleCloseAll}
-                  onManualCloseSide={handleMartingaleCloseSide}
-                  onClosePosition={handleMartingaleClosePos}
-                  onReset={handleMartingaleReset}
+                <BotStrategyPanel
+                  activeStrategy={activeBotStrategy}
+                  onChangeStrategy={setActiveBotStrategy}
+                  martingaleProps={{
+                    compactBot: true,
+                    symbol,
+                    config: martingaleConfig,
+                    state: martingaleState,
+                    metrics: martingaleMetrics,
+                    isReplayMode: appMode === 'replay',
+                    isChartPlaying: isPlaying,
+                    onConfigChange: handleMartingaleConfigChange,
+                    onToggleBot: handleToggleMartingaleBot,
+                    onToggleChartPlay: togglePlayback,
+                    onStepForward: stepForward,
+                    onActivateReplay: handleActivateBarReplay,
+                    onManualEntry: handleMartingaleManualEntry,
+                    onManualCloseAll: handleMartingaleCloseAll,
+                    onManualCloseSide: handleMartingaleCloseSide,
+                    onClosePosition: handleMartingaleClosePos,
+                    onReset: handleMartingaleReset,
+                  }}
+                  polaNProps={{
+                    symbol,
+                    timeframe,
+                    digits: symbol.includes('JPY') ? 3 : symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('NAS') || symbol.includes('USTEC') ? 2 : 5,
+                    config: polaNConfig,
+                    acctConfig: martingaleConfig,
+                    state: polaNState,
+                    box: polaNBox,
+                    metrics: polaNMetrics,
+                    onConfigChange: (patch) => setPolaNConfig((prev) => ({ ...prev, ...patch })),
+                    onToggleBot: handleTogglePolaNBot,
+                    onArmNow: handleArmPolaNNow,
+                    onDrawBox: handleDrawPolaNBox,
+                    onAskAi: () => {
+                      setAiStrategyHint('POLA_N');
+                      setMobileSheetKind('AI');
+                    },
+                    onCancelPending: (id) => setPolaNState((prev) => cancelPolaNPending(prev, id, Date.now())),
+                    onClosePosition: (id) => setPolaNState((prev) => closePolaNPositionManual(prev, id, martingaleMetrics.bid, martingaleMetrics.ask, Date.now(), martingaleConfigRef.current)),
+                    onReset: () => {
+                      polaNLastBarMsRef.current = null;
+                      setPolaNState(createInitialPolaNState());
+                    },
+                  }}
                 />
                 <OrderPanel
                   ref={mobileOrderPanelRef}
@@ -3490,6 +3674,8 @@ export default function Backtest() {
                   candles={candles}
                   currentPrice={currentPrice}
                   balance={balance}
+                  equity={balance + liveFloatingPnl}
+                  floatingPnL={liveFloatingPnl}
                   riskPercent={riskPercent}
                   onRiskPercentChange={setRiskPercent}
                   activeTrade={activeTrade}
@@ -3628,6 +3814,20 @@ export default function Backtest() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => { setActiveTool('text'); setMobileSheetOpen(false); }}
+                      className={`flex items-center gap-2.5 p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer ${
+                        activeTool === 'text'
+                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
+                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
+                      }`}
+                    >
+                      <div className="w-7 h-7 rounded border border-[#121212] bg-[#F0F0F0] flex items-center justify-center shrink-0">
+                        <Type className="w-4 h-4 text-[#121212]" />
+                      </div>
+                      <span className="text-[10px] font-black uppercase tracking-wider">Teks / Catatan</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => { setActiveTool('fibonacci'); setMobileSheetOpen(false); }}
                       className={`flex items-center gap-2.5 p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer ${
                         activeTool === 'fibonacci'
@@ -3747,6 +3947,7 @@ export default function Backtest() {
                 candles={candles}
                 balance={balance}
                 recentTrades={tradeHistory.slice(-5)}
+                initialStrategyBias={aiStrategyHint}
                 isAutoPilotActive={isAutoPilotActive}
                 onToggleAutoPilot={(active) => {
                   stopPlayback();
@@ -3989,6 +4190,7 @@ export default function Backtest() {
               floatingR={liveFloatingR}
               hasOpenPositions={Boolean(activeTrade && activeTrade.status === 'OPEN')}
               overlayLines={martingaleOverlayLines}
+          polaNVisual={polaNVisual}
             />
 
             {/* ── Floating Draggable AI Replay Copilot Overlay ── */}
@@ -4011,6 +4213,7 @@ export default function Backtest() {
                     candles={candles}
                     balance={balance}
                     recentTrades={tradeHistory.slice(-5)}
+                    initialStrategyBias={aiStrategyHint}
                     isAutoPilotActive={isAutoPilotActive}
                     onToggleAutoPilot={(active) => {
                       stopPlayback();
@@ -4200,24 +4403,52 @@ export default function Backtest() {
           >
             <div className="w-72 lg:w-80 h-full flex flex-col overflow-hidden">
               <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
-                <MartingaleSimPanel
-                  compactBot
-                  symbol={symbol}
-                  config={martingaleConfig}
-                  state={martingaleState}
-                  metrics={martingaleMetrics}
-                  isReplayMode={appMode === 'replay'}
-                  isChartPlaying={isPlaying}
-                  onConfigChange={handleMartingaleConfigChange}
-                  onToggleBot={handleToggleMartingaleBot}
-                  onToggleChartPlay={togglePlayback}
-                  onStepForward={stepForward}
-                  onActivateReplay={handleActivateBarReplay}
-                  onManualEntry={handleMartingaleManualEntry}
-                  onManualCloseAll={handleMartingaleCloseAll}
-                  onManualCloseSide={handleMartingaleCloseSide}
-                  onClosePosition={handleMartingaleClosePos}
-                  onReset={handleMartingaleReset}
+                <BotStrategyPanel
+                  activeStrategy={activeBotStrategy}
+                  onChangeStrategy={setActiveBotStrategy}
+                  martingaleProps={{
+                    compactBot: true,
+                    symbol,
+                    config: martingaleConfig,
+                    state: martingaleState,
+                    metrics: martingaleMetrics,
+                    isReplayMode: appMode === 'replay',
+                    isChartPlaying: isPlaying,
+                    onConfigChange: handleMartingaleConfigChange,
+                    onToggleBot: handleToggleMartingaleBot,
+                    onToggleChartPlay: togglePlayback,
+                    onStepForward: stepForward,
+                    onActivateReplay: handleActivateBarReplay,
+                    onManualEntry: handleMartingaleManualEntry,
+                    onManualCloseAll: handleMartingaleCloseAll,
+                    onManualCloseSide: handleMartingaleCloseSide,
+                    onClosePosition: handleMartingaleClosePos,
+                    onReset: handleMartingaleReset,
+                  }}
+                  polaNProps={{
+                    symbol,
+                    timeframe,
+                    digits: symbol.includes('JPY') ? 3 : symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('NAS') || symbol.includes('USTEC') ? 2 : 5,
+                    config: polaNConfig,
+                    acctConfig: martingaleConfig,
+                    state: polaNState,
+                    box: polaNBox,
+                    metrics: polaNMetrics,
+                    onConfigChange: (patch) => setPolaNConfig((prev) => ({ ...prev, ...patch })),
+                    onToggleBot: handleTogglePolaNBot,
+                    onArmNow: handleArmPolaNNow,
+                    onDrawBox: handleDrawPolaNBox,
+                    onAskAi: () => {
+                      setAiStrategyHint('POLA_N');
+                      setIsAiCopilotOpen(true);
+                    },
+                    onCancelPending: (id) => setPolaNState((prev) => cancelPolaNPending(prev, id, Date.now())),
+                    onClosePosition: (id) => setPolaNState((prev) => closePolaNPositionManual(prev, id, martingaleMetrics.bid, martingaleMetrics.ask, Date.now(), martingaleConfigRef.current)),
+                    onReset: () => {
+                      polaNLastBarMsRef.current = null;
+                      setPolaNState(createInitialPolaNState());
+                    },
+                  }}
                 />
                 <OrderPanel
                   ref={orderPanelRef}
@@ -4225,6 +4456,8 @@ export default function Backtest() {
                   candles={candles}
                   currentPrice={currentPrice}
                   balance={balance}
+                  equity={balance + liveFloatingPnl}
+                  floatingPnL={liveFloatingPnl}
                   riskPercent={riskPercent}
                   onRiskPercentChange={setRiskPercent}
                   activeTrade={activeTrade}
@@ -4492,8 +4725,8 @@ export default function Backtest() {
         )}
       </AnimatePresence>
 
-      {/* Toast notifications container */}
-      <div className="pointer-events-none fixed top-14 right-4 max-w-[calc(100vw-32px)] z-[80] flex flex-col items-end gap-2">
+      {/* Toast notifications container — calm bottom-left chart corner clear of toolbar, sidebar & Bid/Ask */}
+      <div className="pointer-events-none fixed bottom-20 md:bottom-12 left-3 md:left-16 max-w-[calc(100vw-32px)] z-[80] flex flex-col items-start gap-2">
         <AnimatePresence>
           {systemBanner && (
             <motion.div

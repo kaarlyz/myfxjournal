@@ -765,6 +765,7 @@ export default function Home() {
                 }}
                 manualReplayId={getManualReplayId(s)}
                 onOpenChart={(id) => navigate(`/backtest?sessionId=${id}`)}
+                onResumeLiveBacktest={(id) => navigate(`/live-terminal?resumeSession=${encodeURIComponent(id)}`)}
               />
             ))}
           </div>
@@ -786,6 +787,7 @@ interface SessionCardProps {
   onDelete: () => void;
   manualReplayId?: string | null;
   onOpenChart?: (id: string) => void;
+  onResumeLiveBacktest?: (id: string) => void;
 }
 
 function SessionCard({
@@ -799,6 +801,7 @@ function SessionCard({
   onDelete,
   manualReplayId,
   onOpenChart,
+  onResumeLiveBacktest,
   editingSessionId,
   editingField,
   editingValue,
@@ -860,18 +863,35 @@ function SessionCard({
 
       {/* Header */}
       <div className="flex items-start justify-between mt-1">
-        {/* Source badge */}
-        <span
-          className="px-2 py-0.5 border text-[10px] font-bold uppercase tracking-wider"
-          style={{
-            fontFamily: 'Outfit, sans-serif',
-            color: accentColor,
-            borderColor: accentColor,
-            background: sourceBg[s.sourceMode] ?? 'rgba(113,113,130,0.08)',
-          }}
-        >
-          {s.sourceMode}
-        </span>
+        {/* Source + Strategy badges */}
+        <div className="flex flex-wrap items-center gap-1 min-w-0">
+          <span
+            className="px-2 py-0.5 border text-[10px] font-bold uppercase tracking-wider"
+            style={{
+              fontFamily: 'Outfit, sans-serif',
+              color: accentColor,
+              borderColor: accentColor,
+              background: sourceBg[s.sourceMode] ?? 'rgba(113,113,130,0.08)',
+            }}
+          >
+            {s.sourceMode}
+          </span>
+          {s.notes?.includes('[LIVE_BACKTEST') && (() => {
+            const m = s.notes.match(/\[LIVE_BACKTEST:[^:\]]+:[^:\]]+:[^:\]]+(?::([^\]]+))?\]/);
+            const st = m?.[1] || 'MANUAL';
+            const lbl = st === 'POLA_N' ? 'POLA N' : st === 'GRID' ? 'GRID' : st === 'MIXED' ? 'GRID+N' : 'LIVE BT';
+            return (
+              <span className="px-1.5 py-0.5 border border-[#121212] text-[9px] font-black uppercase tracking-wider font-mono bg-[#FEF08A] text-[#121212]">
+                {lbl}
+              </span>
+            );
+          })()}
+          {s.notes?.includes('[LIVE_TERMINAL_ACC:') && (
+            <span className="px-1.5 py-0.5 border border-[#059669] text-[9px] font-black uppercase tracking-wider font-mono bg-[#E7F9F0] text-[#065F46]">
+              LIVE FWD
+            </span>
+          )}
+        </div>
 
         {/* More menu button */}
         <div className="relative">
@@ -894,6 +914,7 @@ function SessionCard({
             >
               {[
                 { icon: BarChart3, label: t('open_dashboard'),    action: onOpenDashboard,              danger: false },
+                ...(s.notes?.includes('[LIVE_BACKTEST') ? [{ icon: Play, label: 'Lanjut Backtest', action: () => onResumeLiveBacktest?.(s.id), danger: false }] : []),
                 ...(manualReplayId ? [{ icon: Play, label: 'Lanjutkan di Chart', action: () => onOpenChart?.(manualReplayId), danger: false }] : []),
                 { icon: FileUp,    label: t('common:update') + ' CSV', action: () => onImportCsv('SMART_MERGE'), danger: false },
                 { icon: Upload,    label: t('import_csv_append'), action: () => onImportCsv('APPEND'),  danger: false },
