@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useImperativeHandle, forwardRef } from 'react';
+import React, { useState, useEffect, useRef, useImperativeHandle, forwardRef } from 'react';
 import {
   ArrowUpRight,
   ArrowDownRight,
@@ -93,6 +93,10 @@ export interface OrderPanelProps {
   selectedOrderTypeOverride?: OrderExecutionType;
   lockRR?: boolean;
   onToggleLockRR?: () => void;
+  priceSourceLabel?: string;
+  contractSizeOverride?: number;
+  digitsOverride?: number;
+  suppressPlannedSync?: boolean;
 }
 
 const RR_PRESETS = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
@@ -131,12 +135,18 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     onVisualOrderSubmit,
     lockRR,
     onToggleLockRR,
+    priceSourceLabel,
+    contractSizeOverride,
+    digitsOverride,
+    suppressPlannedSync = false,
   }: OrderPanelProps,
   ref
 ) {
   const symUpper = (symbol || '').toUpperCase();
-  const priceDecimals = (symUpper.includes('EUR') || symUpper.includes('GBP') || symUpper.includes('AUD') || symUpper.includes('NZD') || symUpper.includes('CAD') || symUpper.includes('CHF')) ? 4 : (symUpper.includes('JPY') ? 3 : 2);
-  const priceStep = priceDecimals >= 4 ? '0.0001' : '0.01';
+  const priceDecimals = digitsOverride !== undefined && digitsOverride >= 0
+    ? digitsOverride
+    : (symUpper.includes('EUR') || symUpper.includes('GBP') || symUpper.includes('AUD') || symUpper.includes('NZD') || symUpper.includes('CAD') || symUpper.includes('CHF')) ? 4 : (symUpper.includes('JPY') ? 3 : 2);
+  const priceStep = priceDecimals > 0 ? Math.pow(10, -priceDecimals).toFixed(priceDecimals) : '1';
   const roundPrice = (p: number) => {
     const factor = Math.pow(10, priceDecimals);
     return Math.round(p * factor) / factor;
@@ -159,6 +169,8 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
   const [rrInputStr, setRrInputStr] = useState<string>('2');
   const [riskInputStr, setRiskInputStr] = useState<string>(String(riskPercent));
   const [showChartPlannedLines, setShowChartPlannedLines] = useState<boolean>(false);
+  const prevSuppressRef = useRef<boolean>(suppressPlannedSync);
+  const justExitedSuppress = prevSuppressRef.current && !suppressPlannedSync;
   const [isEditingActiveTrade, setIsEditingActiveTrade] = useState<boolean>(false);
   const [editActiveSlStr, setEditActiveSlStr] = useState<string>('');
   const [editActiveTpStr, setEditActiveTpStr] = useState<string>('');
@@ -249,8 +261,11 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     if (controlledSlPrice !== undefined && controlledSlPrice !== null && controlledSlPrice > 0) {
       setSlPriceStr(formatPrice(controlledSlPrice));
       setShowChartPlannedLines(true);
+    } else if (controlledSlPrice === 0) {
+      setSlPriceStr('');
     } else if (controlledSlPrice === null) {
       setSlPriceStr('');
+      setShowChartPlannedLines(false);
     }
   }, [controlledSlPrice, symbol]);
 
@@ -258,8 +273,11 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     if (controlledTpPrice !== undefined && controlledTpPrice !== null && controlledTpPrice > 0) {
       setTpPriceStr(formatPrice(controlledTpPrice));
       setShowChartPlannedLines(true);
+    } else if (controlledTpPrice === 0) {
+      setTpPriceStr('');
     } else if (controlledTpPrice === null) {
       setTpPriceStr('');
+      setShowChartPlannedLines(false);
     }
   }, [controlledTpPrice, symbol]);
 
@@ -332,9 +350,11 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     }
   }, [currentPrice, orderCategory, symbol]);
 
-  // When active trade closes, reset to market price
+  // When active trade opens/closes, clear stale planned preview and reset to market price
   useEffect(() => {
-    if (!activeTrade) {
+    if (activeTrade) {
+      setShowChartPlannedLines(false);
+    } else {
       if (currentPrice > 0 && orderCategory === 'MARKET') {
         setEntryPriceStr(formatPrice(currentPrice));
       }
@@ -422,7 +442,9 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
 
   // Numbers & Metrics
   const riskAmount = (balance * riskPercent) / 100;
-  const contractSize = getSymbolContractSize(symbol);
+  const contractSize = contractSizeOverride && contractSizeOverride > 0
+    ? contractSizeOverride
+    : getSymbolContractSize(symbol);
   const lotSize = calculatePositionSize(balance, riskPercent, effectiveEntry, numSL, contractSize);
 
   // Price validation
@@ -436,6 +458,12 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
   // Emit planned trade preview to parent for chart tool synchronization
   useEffect(() => {
     if (!onPlannedTradeChange) return;
+    if (suppressPlannedSync || justExitedSuppress) {
+      if (justExitedSuppress) {
+        setShowChartPlannedLines(false);
+      }
+      return;
+    }
     if (!showChartPlannedLines || Boolean(activeTrade) || effectiveEntry <= 0) {
       onPlannedTradeChange(null);
       return;
@@ -462,6 +490,8 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
       hasTP,
     });
   }, [
+    suppressPlannedSync,
+    justExitedSuppress,
     showChartPlannedLines,
     activeTrade,
     currentOrderType,
@@ -478,6 +508,10 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
     validation.error,
     onPlannedTradeChange,
   ]);
+
+  useEffect(() => {
+    prevSuppressRef.current = suppressPlannedSync;
+  }, [suppressPlannedSync]);
 
   const handleExecute = () => {
     if (activeTrade || !validation.isValid) return;
@@ -570,6 +604,7 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
         setEntryPriceStr(formatPrice(currentPrice));
         setSlPriceStr(formatPrice(effectiveSL));
         setTpPriceStr(formatPrice(effectiveTP));
+        setShowChartPlannedLines(false);
 
         onOpenTrade({
           side,
@@ -961,7 +996,7 @@ export const OrderPanel = forwardRef<OrderPanelHandle, OrderPanelProps>(function
             {orderCategory === 'MARKET' ? (
               <div className="w-full min-h-[38px] bg-[#F8FAFC] border-2 border-[#121212] rounded-lg px-3 py-2 text-[#121212] font-mono font-black text-sm flex items-center justify-between shadow-[2px_2px_0px_0px_#121212]">
                 <span>{currentPrice > 0 ? formatPrice(currentPrice) : '--.--'}</span>
-                <span className="text-[10px] font-bold text-[#717182]">Terkunci ke Harga Replay</span>
+                <span className="text-[10px] font-bold text-[#717182]">{priceSourceLabel || 'Terkunci ke Harga Replay'}</span>
               </div>
             ) : (
               <div className="relative">

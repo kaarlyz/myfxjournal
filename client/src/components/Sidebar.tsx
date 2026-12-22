@@ -3,7 +3,7 @@ import { NavLink, useNavigate } from 'react-router-dom';
 import {
   Home, PlusCircle, UploadCloud, BarChart3, Settings as SettingsIcon,
   BookOpen, Zap, Layers, Wallet, Calculator, Link2,
-  FileSearch, Bot, Shield, Dices, Trophy, Flame, Wifi, WifiOff, RefreshCw, Database, PlayCircle, Globe, LogOut
+  FileSearch, Bot, Shield, Dices, Trophy, Flame, Wifi, WifiOff, RefreshCw, Database, PlayCircle, Globe, LogOut, Activity
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useJournalStore } from '../store/useJournalStore';
@@ -26,6 +26,7 @@ const menuItems = [
   { path: '/quick-logger',    name: 'Quick Logger',     icon: Zap,           group: 'BACKTEST', key: 'quick_logger' },
   { path: '/dashboard',       name: 'Analisa',          icon: BarChart3,     group: 'BACKTEST', key: 'analytics' },
   { path: '/live-journal',    name: 'Live Journal',     icon: BookOpen,      group: 'LIVE',     key: 'live_journal' },
+  { path: '/live-terminal',   name: 'Live Terminal',    icon: Activity,      group: 'LIVE',     key: 'live_terminal' },
   { path: '/accounts',        name: 'Accounts',         icon: Wallet,        group: 'LIVE',     key: 'accounts' },
   { path: '/mt5-connections', name: 'MT5 Connections', icon: Wifi,          group: 'LIVE',     key: 'mt5_connections' },
   { path: '/market-data',     name: 'Market Data',      icon: Database,      group: 'TOOLS',    key: 'market_data' },

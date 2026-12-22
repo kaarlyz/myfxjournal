@@ -23,8 +23,11 @@ import journalNotesRouter from './routes/journal-notes';
 import mt5ReportsRouter from './routes/mt5-reports';
 import eaControlRouter from './routes/ea-control';
 import mt5SyncRouter from './routes/mt5-sync';
+import liveQuotesRouter from './routes/live-quotes';
+import liveTerminalRouter from './routes/live-terminal';
 import backtestRouter from './routes/backtest';
 import aiRouter from './routes/ai';
+import chartBridgeRouter from './routes/chart-bridge';
 import authRouter, { ensureDemoUser } from './routes/auth';
 import { requireWebAuth } from './middleware/auth';
 import { logIntegration } from './utils/logger';
@@ -89,6 +92,8 @@ app.use('/api/accounts', accountsRouter);
 app.use('/api/live-trades', liveTradesRouter);
 app.use('/api/integrations/mt5', mt5IntegrationRouter);
 app.use('/api/mt5', mt5SyncRouter);
+app.use('/api/live-quotes', liveQuotesRouter);
+app.use('/api/live-terminal', liveTerminalRouter);
 app.use('/api/integrations/settings', integrationSettingsRouter);
 app.use('/api/integrations/telegram', telegramRouter);
 app.use('/api/integrations/whatsapp', whatsappRouter);
@@ -100,6 +105,7 @@ app.use('/api/mt5-reports', mt5ReportsRouter);
 app.use('/api/ea-control', eaControlRouter);
 app.use('/api/backtest', backtestRouter);
 app.use('/api/ai', aiRouter);
+app.use('/api/chart-bridge', chartBridgeRouter);
 
 // Import and use analytics router
 const analyticsRouter = require('./routes/analytics').default;

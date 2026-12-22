@@ -237,6 +237,12 @@ export default function Dashboard() {
               <Badge variant={session.sourceMode === 'CSV' ? 'yellow' : session.sourceMode === 'WEBHOOK' ? 'profit' : 'blue'}>
                 {session.sourceMode}
               </Badge>
+              {session.notes?.includes('[LIVE_BACKTEST') && (
+                <Badge variant="yellow">LIVE BACKTEST</Badge>
+              )}
+              {session.notes?.includes('[LIVE_TERMINAL_ACC:') && (
+                <Badge variant="profit">LIVE FORWARD</Badge>
+              )}
               <Badge variant="neutral">{session.balanceCurrency === 'CENT' ? 'CENT' : session.balanceCurrency === 'IDR' ? 'IDR' : 'USD'}</Badge>
             </div>
           </div>

@@ -35,10 +35,22 @@ export interface OverlayDrawingItem {
   tpPrice?: number;
   lockRR?: boolean;
   color?: string;
+  label?: string;
   fibLevels?: FibLevelConfig[];
 }
 
-export type DrawingHandleType = 'P1' | 'P2' | 'ENTRY' | 'SL' | 'TP' | 'WIDTH' | 'MOVE_ALL';
+function hexToRgba(hex: string | undefined, alpha: number, fallback: string): string {
+  if (!hex || typeof hex !== 'string') return fallback;
+  const clean = hex.replace('#', '').trim();
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return fallback;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+export type DrawingHandleType = 'P1' | 'P2' | 'ENTRY' | 'SL' | 'TP' | 'WIDTH' | 'WIDTH_LEFT' | 'MOVE_ALL';
 
 export interface ChartCoordMapper {
   timeMsToX: (timeMs: number) => number | null;
@@ -50,6 +62,7 @@ export interface ChartCoordMapper {
   plotWidth: number;
   plotHeight: number;
   barSpacingPx: number;
+  tfSec: number;
 }
 
 export function getTimeframeSeconds(tf: ChartTimeframe | string): number {
@@ -86,11 +99,14 @@ export function createChartCoordMapper(
     const n = sortedTimesSec.length;
     if (n === 0) return null;
     const targetSec = timeMs / 1000;
-    if (targetSec <= sortedTimesSec[0]) {
+    if (targetSec < sortedTimesSec[0]) {
       return (targetSec - sortedTimesSec[0]) / tfSec;
     }
-    if (targetSec >= sortedTimesSec[n - 1]) {
-      return (n - 1) + (targetSec - sortedTimesSec[n - 1]) / tfSec;
+    const lastBar = sortedTimesSec[n - 1];
+    if (targetSec >= lastBar) {
+      // Snap to the latest live bar when timestamp lies inside its active timeframe bucket
+      if (targetSec < lastBar + tfSec) return n - 1;
+      return (n - 1) + (targetSec - lastBar) / tfSec;
     }
     let lo = 0;
     let hi = n - 1;
@@ -101,12 +117,8 @@ export function createChartCoordMapper(
       if (v < targetSec) lo = mid + 1;
       else hi = mid - 1;
     }
-    const leftIdx = Math.max(0, hi);
-    const rightIdx = Math.min(n - 1, lo);
-    const t0 = sortedTimesSec[leftIdx];
-    const t1 = sortedTimesSec[rightIdx];
-    if (t1 === t0) return leftIdx;
-    return leftIdx + (targetSec - t0) / (t1 - t0);
+    // Snap to containing candle bar (leftIdx) so M1 drawings stay aligned on M5/M15/H1/H4/D1 (TradingView behavior)
+    return Math.max(0, hi);
   };
 
   const timeMsToX = (timeMs: number): number | null => {
@@ -156,6 +168,7 @@ export function createChartCoordMapper(
     plotWidth,
     plotHeight,
     barSpacingPx,
+    tfSec,
   };
 }
 
@@ -168,6 +181,128 @@ function pointToSegmentDist(px: number, py: number, x1: number, y1: number, x2: 
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
+export interface OverlayCandlePoint {
+  timeMs: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface PositionProgressResult {
+  entered: boolean;
+  status: 'PENDING' | 'OPEN' | 'TP' | 'SL';
+  entryTimeMs: number;
+  exitTimeMs: number;
+  exitPrice: number;
+  pnlR: number;
+}
+
+export function evaluatePositionToolProgress(
+  type: 'long_position' | 'short_position',
+  startTimeMs: number,
+  endTimeMs: number,
+  entryPrice: number,
+  slPrice: number,
+  tpPrice: number,
+  candles: OverlayCandlePoint[],
+  tfSec = 60
+): PositionProgressResult {
+  const empty: PositionProgressResult = {
+    entered: false,
+    status: 'PENDING',
+    entryTimeMs: startTimeMs,
+    exitTimeMs: startTimeMs,
+    exitPrice: entryPrice,
+    pnlR: 0,
+  };
+  if (
+    !candles ||
+    candles.length === 0 ||
+    !(entryPrice > 0) ||
+    !(slPrice > 0) ||
+    !(tpPrice > 0) ||
+    endTimeMs < startTimeMs
+  ) {
+    return empty;
+  }
+
+  const tfMs = Math.max(1, tfSec) * 1000;
+  const endBound = endTimeMs + 1000;
+
+  // Binary search first candle whose interval [barStart, barStart + tfMs) overlaps startTimeMs
+  let lo = 0;
+  let hi = candles.length - 1;
+  let startIdx = candles.length;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].timeMs + tfMs > startTimeMs) {
+      startIdx = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (startIdx >= candles.length) return empty;
+
+  const isLong = type === 'long_position';
+  const riskDist = Math.abs(entryPrice - slPrice);
+
+  let entered = false;
+  let status: 'PENDING' | 'OPEN' | 'TP' | 'SL' = 'PENDING';
+  let entryTimeMs = startTimeMs;
+  let exitTimeMs = startTimeMs;
+  let exitPrice = entryPrice;
+
+  for (let i = startIdx; i < candles.length; i++) {
+    const c = candles[i];
+    if (c.timeMs > endBound) break;
+
+    if (!entered) {
+      const prev = i > 0 ? candles[i - 1] : null;
+      const touched = c.low <= entryPrice && c.high >= entryPrice;
+      const gappedThrough =
+        i > startIdx &&
+        prev !== null &&
+        ((prev.close > entryPrice && c.low <= entryPrice) ||
+          (prev.close < entryPrice && c.high >= entryPrice));
+      if (!touched && !gappedThrough) continue;
+
+      entered = true;
+      status = 'OPEN';
+      entryTimeMs = c.timeMs;
+      exitTimeMs = c.timeMs;
+      exitPrice = c.close;
+    } else {
+      exitTimeMs = c.timeMs;
+    }
+
+    const hitSl = isLong ? c.low <= slPrice : c.high >= slPrice;
+    const hitTp = isLong ? c.high >= tpPrice : c.low <= tpPrice;
+    if (hitSl) {
+      status = 'SL';
+      exitPrice = slPrice;
+      break;
+    }
+    if (hitTp) {
+      status = 'TP';
+      exitPrice = tpPrice;
+      break;
+    }
+    exitPrice = c.close;
+  }
+
+  if (!entered) return empty;
+
+  const delta = isLong ? exitPrice - entryPrice : entryPrice - exitPrice;
+  const pnlR = riskDist > 0 ? delta / riskDist : 0;
+  return { entered, status, entryTimeMs, exitTimeMs, exitPrice, pnlR };
+}
+
+export interface HoveredDrawingState {
+  drawingId: string;
+  handleType: DrawingHandleType;
+}
+
 export function renderDrawingsOnCanvas(
   ctx: CanvasRenderingContext2D,
   mapper: ChartCoordMapper,
@@ -175,7 +310,9 @@ export function renderDrawingsOnCanvas(
   draft: OverlayDrawingItem | null,
   measureBox: OverlayDrawingItem | null,
   selectedDrawingId: string | null | undefined,
-  formatPrice: (p: number) => string
+  formatPrice: (p: number) => string,
+  candles: OverlayCandlePoint[] = [],
+  hoveredDrawing?: HoveredDrawingState | null
 ) {
   const list: OverlayDrawingItem[] = [...drawings];
   if (draft) list.push(draft);
@@ -204,10 +341,10 @@ export function renderDrawingsOnCanvas(
       ctx.stroke();
 
       // Label tag inside right plot border
-      const label = formatPrice(d.price);
+      const label = d.label ? `${d.label} ${formatPrice(d.price)}` : formatPrice(d.price);
       ctx.font = 'bold 10px "JetBrains Mono", monospace';
       const w = ctx.measureText(label).width + 10;
-      ctx.fillStyle = isSel ? '#2563EB' : '#D97706';
+      ctx.fillStyle = isSel ? '#2563EB' : (d.color || '#D97706');
       ctx.fillRect(mapper.plotWidth - w - 4, y - 9, w, 18);
       ctx.fillStyle = '#FFFFFF';
       ctx.textAlign = 'center';
@@ -261,6 +398,24 @@ export function renderDrawingsOnCanvas(
         ctx.lineTo(x2, y2);
         ctx.stroke();
 
+        if (d.label) {
+          const isSwingTag = /^(HH|HL|LH|LL)$/i.test(d.label.trim());
+          const lx = isSwingTag ? x2 : (x1 + x2) / 2;
+          const ly = isSwingTag ? (d.endPrice >= d.startPrice ? y2 - 11 : y2 + 11) : (y1 + y2) / 2 - 9;
+          ctx.save();
+          ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(d.label).width + 8;
+          ctx.fillStyle = d.color || '#121212';
+          ctx.beginPath();
+          ctx.roundRect(lx - tw / 2, ly - 7, tw, 14, 3);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(d.label, lx, ly);
+          ctx.restore();
+        }
+
         if (isSel) {
           [{ x: x1, y: y1 }, { x: x2, y: y2 }].forEach(({ x, y }) => {
             ctx.fillStyle = '#2563EB';
@@ -277,10 +432,23 @@ export function renderDrawingsOnCanvas(
         const ry = Math.min(y1, y2);
         const rw = Math.abs(x2 - x1);
         const rh = Math.abs(y2 - y1);
-        ctx.fillStyle = isSel ? 'rgba(37, 99, 235, 0.16)' : 'rgba(217, 119, 6, 0.14)';
+        ctx.fillStyle = isSel ? 'rgba(37, 99, 235, 0.16)' : hexToRgba(d.color, 0.14, 'rgba(217, 119, 6, 0.14)');
         ctx.strokeStyle = d.color || (isSel ? '#2563EB' : '#D97706');
         ctx.fillRect(rx, ry, rw, rh);
         ctx.strokeRect(rx, ry, rw, rh);
+
+        if (d.label) {
+          ctx.save();
+          ctx.font = 'bold 9px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(d.label).width + 8;
+          ctx.fillStyle = d.color || '#D97706';
+          ctx.fillRect(rx + 2, ry + 2, tw, 14);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(d.label, rx + 6, ry + 9);
+          ctx.restore();
+        }
 
         if (isSel) {
           [{ x: x1, y: y1 }, { x: x2, y: y2 }].forEach(({ x, y }) => {
@@ -419,96 +587,243 @@ export function renderDrawingsOnCanvas(
       if (px === null || eY === null || slY === null || tpY === null) continue;
 
       const rawEndX = d.endTime != null ? mapper.timeMsToX(d.endTime) : null;
-      const boxW = rawEndX !== null ? Math.min(340, Math.max(120, rawEndX - px)) : 160;
+      // Skip drawings fully outside horizontal viewport so Math.max(40, ...) never leaves a phantom stub on x=0
+      if (px > mapper.plotWidth) continue;
+      if (rawEndX !== null && rawEndX < 0) continue;
+      const boxW = rawEndX !== null ? Math.max(40, rawEndX - px) : 160;
+      if (px + boxW <= 0) continue;
+      const effectiveEndTimeMs = d.endTime != null ? d.endTime : (mapper.xToTimeMs(px + boxW) ?? d.startTime);
 
+      const isLong = d.type === 'long_position';
       const rPts = Math.abs(d.startPrice - d.slPrice);
       const rwPts = Math.abs(d.tpPrice - d.startPrice);
       const rr = rPts > 0 ? (rwPts / rPts).toFixed(2) : '0.00';
 
-      // Profit zone
+      // Base translucent target zones (lighter so active candle-tracked area pops clearly like TradingView)
       const profTop = Math.min(eY, tpY);
       const profH = Math.max(2, Math.abs(tpY - eY));
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
       ctx.fillRect(px, profTop, boxW, profH);
-      ctx.strokeStyle = '#059669';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(px, profTop, boxW, profH);
 
-      // Risk zone
       const riskTop = Math.min(eY, slY);
       const riskH = Math.max(2, Math.abs(slY - eY));
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
       ctx.fillRect(px, riskTop, boxW, riskH);
-      ctx.strokeStyle = '#DC2626';
-      ctx.lineWidth = 2;
+
+      // TradingView-style active darkened area tracking candles after entry is touched
+      const progress = evaluatePositionToolProgress(
+        isLong ? 'long_position' : 'short_position',
+        d.startTime,
+        effectiveEndTimeMs,
+        d.startPrice,
+        d.slPrice,
+        d.tpPrice,
+        candles,
+        mapper.tfSec
+      );
+      if (progress.entered) {
+        const rawExitX = mapper.timeMsToX(progress.exitTimeMs) ?? px;
+        const dotX = Math.max(px + 3, Math.min(px + boxW - 3, rawExitX));
+        const minBoxPrice = Math.min(d.startPrice, d.slPrice, d.tpPrice);
+        const maxBoxPrice = Math.max(d.startPrice, d.slPrice, d.tpPrice);
+        const clampedExit = Math.max(minBoxPrice, Math.min(maxBoxPrice, progress.exitPrice));
+        const exitY = mapper.priceToY(clampedExit);
+
+        if (exitY !== null) {
+          const boxTop = Math.min(profTop, riskTop);
+          const boxBottom = Math.max(profTop + profH, riskTop + riskH);
+
+          // Darker PnL fill spanning the full horizontal width of the box, following candle price
+          const isProfit = isLong ? clampedExit >= d.startPrice : clampedExit <= d.startPrice;
+          const fillTop = Math.min(eY, exitY);
+          const fillH = Math.max(2, Math.abs(exitY - eY));
+          ctx.fillStyle = isProfit ? 'rgba(5, 150, 105, 0.38)' : 'rgba(220, 38, 38, 0.38)';
+          ctx.fillRect(px, fillTop, boxW, fillH);
+
+          // Horizontal dashed tracking line spanning full box width at live/exit candle price
+          ctx.save();
+          ctx.strokeStyle = isProfit ? 'rgba(6, 95, 70, 0.85)' : 'rgba(153, 27, 27, 0.85)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(px, exitY);
+          ctx.lineTo(px + boxW, exitY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Endpoint dot marking the active/exit candle along the horizontal level
+          ctx.fillStyle = isProfit ? '#059669' : '#DC2626';
+          ctx.beginPath();
+          ctx.arc(dotX, exitY, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+
+          // Compact status pill right-aligned inside the box (TP HIT / SL HIT / live R)
+          const pillLabel =
+            progress.status === 'TP'
+              ? 'TP HIT'
+              : progress.status === 'SL'
+                ? 'SL HIT'
+                : `${progress.pnlR >= 0 ? '+' : ''}${progress.pnlR.toFixed(2)}R`;
+          ctx.font = 'bold 9px "JetBrains Mono", monospace';
+          const pillW = ctx.measureText(pillLabel).width + 10;
+          const pillH = 15;
+          const pillX = px + boxW - pillW - 6;
+          const pillY = exitY < eY
+            ? Math.max(boxTop + 3, exitY - pillH - 4)
+            : Math.min(boxBottom - pillH - 3, exitY + 4);
+          ctx.fillStyle = isProfit ? 'rgba(6, 95, 70, 0.52)' : 'rgba(153, 27, 27, 0.52)';
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, 3);
+          ctx.fill();
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(pillLabel, pillX + pillW / 2, pillY + pillH / 2);
+          ctx.restore();
+        }
+      }
+
+      // Clamp visible anchor positions so labels & handles remain usable when a wide box extends past viewport edges
+      const visLeft = Math.max(0, px);
+      const visRight = Math.min(mapper.plotWidth, px + boxW);
+      const visW = Math.max(0, visRight - visLeft);
+      const isBoxHovered = hoveredDrawing?.drawingId === d.id;
+      const activeH = isBoxHovered ? hoveredDrawing?.handleType ?? null : null;
+
+      // Crisp slim outer borders drawn above fills (subtle brighten on hover)
+      const baseBorderW = isSel || activeH === 'MOVE_ALL' ? 1.25 : 0.9;
+      ctx.strokeStyle = isSel || isBoxHovered ? 'rgba(5, 150, 105, 0.9)' : 'rgba(5, 150, 105, 0.65)';
+      ctx.lineWidth = activeH === 'TP' ? 1.75 : baseBorderW;
+      ctx.strokeRect(px, profTop, boxW, profH);
+      ctx.strokeStyle = isSel || isBoxHovered ? 'rgba(220, 38, 38, 0.9)' : 'rgba(220, 38, 38, 0.65)';
+      ctx.lineWidth = activeH === 'SL' ? 1.75 : baseBorderW;
       ctx.strokeRect(px, riskTop, boxW, riskH);
 
-      // Entry line
-      ctx.strokeStyle = '#0284C7';
-      ctx.lineWidth = 2.5;
+      // Highlight hovered left/right resize vertical edge
+      const boxTopEdge = Math.min(profTop, riskTop);
+      const boxBotEdge = Math.max(profTop + profH, riskTop + riskH);
+      if (activeH === 'WIDTH_LEFT' && px >= -2 && px <= mapper.plotWidth + 2) {
+        ctx.save();
+        ctx.strokeStyle = '#2563EB';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(px, boxTopEdge);
+        ctx.lineTo(px, boxBotEdge);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (activeH === 'WIDTH' && px + boxW >= -2 && px + boxW <= mapper.plotWidth + 2) {
+        ctx.save();
+        ctx.strokeStyle = '#2563EB';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(px + boxW, boxTopEdge);
+        ctx.lineTo(px + boxW, boxBotEdge);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // High-contrast slim Entry line (crisp navy-slate over both green & red fills without looking thick)
+      ctx.strokeStyle = activeH === 'ENTRY' ? '#1D4ED8' : isSel ? '#0F172A' : 'rgba(15, 23, 42, 0.88)';
+      ctx.lineWidth = activeH === 'ENTRY' ? 1.75 : isSel ? 1.25 : 1;
       ctx.beginPath();
       ctx.moveTo(px, eY);
       ctx.lineTo(px + boxW, eY);
       ctx.stroke();
 
-      // RR badge
-      const centerX = px + boxW / 2;
-      const badgeW = 78;
-      const badgeH = 20;
-      ctx.fillStyle = '#0F172A';
-      ctx.beginPath();
-      ctx.roundRect(centerX - badgeW / 2, eY - badgeH / 2, badgeW, badgeH, 4);
-      ctx.fill();
-      ctx.strokeStyle = isSel ? '#38BDF8' : '#334155';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 10px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`RR 1:${rr}`, centerX, eY);
-
-      if (profH > 20) {
-        ctx.fillStyle = '#065F46';
-        ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(`TP +${formatPrice(rwPts)}`, px + 8, (eY + tpY) / 2);
-      }
-      if (riskH > 20) {
-        ctx.fillStyle = '#991B1B';
-        ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(`SL -${formatPrice(rPts)}`, px + 8, (eY + slY) / 2);
+      // Subtle semi-transparent RR tag pinned to visible top-left (never centered on Entry line or below)
+      if (visW >= 58) {
+        const rrText = `RR 1:${rr}`;
+        ctx.font = 'bold 9px "JetBrains Mono", monospace';
+        const badgeW = Math.min(visW, ctx.measureText(rrText).width + 10);
+        const badgeH = 15;
+        const rrX = visLeft + (px < 0 ? 4 : 0);
+        const rrY = boxTopEdge >= badgeH + 4 ? boxTopEdge - badgeH - 3 : boxTopEdge + 3;
+        ctx.fillStyle = isSel || isBoxHovered ? 'rgba(15, 23, 42, 0.62)' : 'rgba(15, 23, 42, 0.36)';
+        ctx.beginPath();
+        ctx.roundRect(rrX, rrY, badgeW, badgeH, 3);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(rrText, rrX + badgeW / 2, rrY + badgeH / 2);
       }
 
-      if (isSel) {
-        const hx = px + 24;
-        [
-          { y: tpY, color: '#059669', label: 'TP' },
-          { y: eY, color: '#0284C7', label: 'EN' },
-          { y: slY, color: '#DC2626', label: 'SL' },
-        ].forEach(({ y: hy, color, label }) => {
-          ctx.fillStyle = color;
+      // Subtle slightly-transparent TP / SL labels tucked near visible outer corners (not centered)
+      if (profH > 16 && visW >= 90) {
+        ctx.fillStyle = activeH === 'TP' ? 'rgba(6, 95, 70, 0.9)' : 'rgba(6, 95, 70, 0.56)';
+        ctx.font = 'bold 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        const tpOnTop = tpY < eY;
+        ctx.textBaseline = tpOnTop ? 'top' : 'bottom';
+        ctx.fillText(`TP +${formatPrice(rwPts)}`, visLeft + 6, tpOnTop ? tpY + 4 : tpY - 4);
+      }
+      if (riskH > 16 && visW >= 90) {
+        ctx.fillStyle = activeH === 'SL' ? 'rgba(153, 27, 27, 0.9)' : 'rgba(153, 27, 27, 0.56)';
+        ctx.font = 'bold 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        const slOnTop = slY < eY;
+        ctx.textBaseline = slOnTop ? 'top' : 'bottom';
+        ctx.fillText(`SL -${formatPrice(rPts)}`, visLeft + 6, slOnTop ? slY + 4 : slY - 4);
+      }
+
+      // Show interactive handles when selected OR hovered, with soft halo on the exact hovered handle
+      if ((isSel || isBoxHovered) && visW >= 32) {
+        const hx = Math.max(16, Math.min(mapper.plotWidth - 16, visLeft + Math.min(24, Math.max(14, visW * 0.35))));
+        ([
+          { key: 'TP' as DrawingHandleType, y: tpY, color: '#059669', halo: 'rgba(5, 150, 105, 0.28)', label: 'TP' },
+          { key: 'ENTRY' as DrawingHandleType, y: eY, color: '#0F172A', halo: 'rgba(29, 78, 216, 0.28)', label: 'EN' },
+          { key: 'SL' as DrawingHandleType, y: slY, color: '#DC2626', halo: 'rgba(220, 38, 38, 0.28)', label: 'SL' },
+        ]).forEach(({ key, y: hy, color, halo, label }) => {
+          const hOn = activeH === key;
+          const r = hOn ? 8 : isSel ? 6.5 : 5.5;
+          if (hOn) {
+            ctx.fillStyle = halo;
+            ctx.beginPath();
+            ctx.arc(hx, hy, r + 4, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = key === 'ENTRY' && hOn ? '#1D4ED8' : color;
           ctx.beginPath();
-          ctx.arc(hx, hy, 8, 0, Math.PI * 2);
+          ctx.arc(hx, hy, r, 0, Math.PI * 2);
           ctx.fill();
           ctx.strokeStyle = '#FFFFFF';
-          ctx.lineWidth = 2;
+          ctx.lineWidth = 1.5;
           ctx.stroke();
-          ctx.fillStyle = '#FFFFFF';
-          ctx.font = 'bold 7.5px monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(label, hx, hy);
+          if (isSel || hOn) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.font = 'bold 7px monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, hx, hy);
+          }
         });
 
-        ctx.fillStyle = '#2563EB';
-        ctx.beginPath();
-        ctx.arc(px + boxW, eY, 7, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = 2;
-        ctx.stroke();
+        // Left & right horizontal resize handles (drawn when visible in viewport)
+        ([
+          { key: 'WIDTH_LEFT' as DrawingHandleType, wx: px },
+          { key: 'WIDTH' as DrawingHandleType, wx: px + boxW },
+        ]).forEach(({ key, wx }) => {
+          if (wx < -2 || wx > mapper.plotWidth + 2) return;
+          const hOn = activeH === key;
+          const r = hOn ? 7 : isSel ? 5.5 : 4.5;
+          if (hOn) {
+            ctx.fillStyle = 'rgba(37, 99, 235, 0.28)';
+            ctx.beginPath();
+            ctx.arc(wx, eY, r + 4, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#2563EB';
+          ctx.beginPath();
+          ctx.arc(wx, eY, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        });
       }
     }
   }
@@ -521,10 +836,14 @@ export function hitTestDrawings(
   y: number,
   mapper: ChartCoordMapper,
   drawings: OverlayDrawingItem[],
-  selectedDrawingId: string | null | undefined
+  selectedDrawingId: string | null | undefined,
+  options?: { touch?: boolean }
 ): { drawing: OverlayDrawingItem; handleType: DrawingHandleType } | null {
   if (x < 0 || x > mapper.plotWidth || y < 0 || y > mapper.plotHeight) return null;
-  const THRESH = 14;
+  const isTouch = Boolean(options?.touch);
+  const THRESH = isTouch ? 24 : 14;
+  const HANDLE_R = isTouch ? 26 : 16;
+  const EDGE_THRESH = isTouch ? 20 : 10;
 
   const checkItem = (d: OverlayDrawingItem, isSel: boolean): { drawing: OverlayDrawingItem; handleType: DrawingHandleType } | null => {
     if (d.type === 'hline' && d.price != null) {
@@ -550,24 +869,35 @@ export function hitTestDrawings(
       const tpY = mapper.priceToY(d.tpPrice);
       if (px === null || eY === null || slY === null || tpY === null) return null;
       const rawEndX = d.endTime != null ? mapper.timeMsToX(d.endTime) : null;
-      const boxW = rawEndX !== null ? Math.min(340, Math.max(120, rawEndX - px)) : 160;
-      const hx = px + 24;
-
-      if (Math.hypot(x - hx, y - tpY) <= 18 || (x >= px - 8 && x <= px + boxW + 8 && Math.abs(y - tpY) <= THRESH)) {
-        return { drawing: d, handleType: 'TP' };
-      }
-      if (Math.hypot(x - hx, y - slY) <= 18 || (x >= px - 8 && x <= px + boxW + 8 && Math.abs(y - slY) <= THRESH)) {
-        return { drawing: d, handleType: 'SL' };
-      }
-      if (Math.hypot(x - hx, y - eY) <= 18 || (x >= px - 8 && x <= px + boxW + 8 && Math.abs(y - eY) <= THRESH)) {
-        return { drawing: d, handleType: 'ENTRY' };
-      }
-      if (isSel && Math.hypot(x - (px + boxW), y - eY) <= 18) {
-        return { drawing: d, handleType: 'WIDTH' };
-      }
+      if (px > mapper.plotWidth) return null;
+      if (rawEndX !== null && rawEndX < 0) return null;
+      const boxW = rawEndX !== null ? Math.max(40, rawEndX - px) : 160;
+      if (px + boxW <= 0) return null;
+      const visLeft = Math.max(0, px);
+      const visRight = Math.min(mapper.plotWidth, px + boxW);
+      const visW = Math.max(0, visRight - visLeft);
+      if (visW <= 0) return null;
+      const hx = Math.max(16, Math.min(mapper.plotWidth - 16, visLeft + Math.min(24, Math.max(14, visW * 0.35))));
       const minY = Math.min(tpY, slY, eY);
       const maxY = Math.max(tpY, slY, eY);
-      if (x >= px && x <= px + boxW && y >= minY && y <= maxY) {
+
+      // Left & right width resize handles checked FIRST so ENTRY/SL/TP never swallow edge drags
+      if (px + boxW >= -2 && px + boxW <= mapper.plotWidth + 2 && (Math.hypot(x - (px + boxW), y - eY) <= HANDLE_R || (Math.abs(x - (px + boxW)) <= EDGE_THRESH && y >= minY - 6 && y <= maxY + 6))) {
+        return { drawing: d, handleType: 'WIDTH' };
+      }
+      if (px >= -2 && px <= mapper.plotWidth + 2 && (Math.hypot(x - px, y - eY) <= HANDLE_R || (Math.abs(x - px) <= EDGE_THRESH && y >= minY - 6 && y <= maxY + 6))) {
+        return { drawing: d, handleType: 'WIDTH_LEFT' };
+      }
+      if (Math.hypot(x - hx, y - tpY) <= HANDLE_R || (x >= visLeft + 8 && x <= visRight - 8 && Math.abs(y - tpY) <= THRESH)) {
+        return { drawing: d, handleType: 'TP' };
+      }
+      if (Math.hypot(x - hx, y - slY) <= HANDLE_R || (x >= visLeft + 8 && x <= visRight - 8 && Math.abs(y - slY) <= THRESH)) {
+        return { drawing: d, handleType: 'SL' };
+      }
+      if (Math.hypot(x - hx, y - eY) <= HANDLE_R || (x >= visLeft + 8 && x <= visRight - 8 && Math.abs(y - eY) <= THRESH)) {
+        return { drawing: d, handleType: 'ENTRY' };
+      }
+      if ((!isTouch || isSel) && x >= visLeft && x <= visRight && y >= minY && y <= maxY) {
         return { drawing: d, handleType: 'MOVE_ALL' };
       }
     } else if (
@@ -597,7 +927,14 @@ export function hitTestDrawings(
         const maxX = Math.max(x1, x2);
         const minY = Math.min(y1, y2);
         const maxY = Math.max(y1, y2);
-        if (x >= minX - 8 && x <= maxX + 8 && y >= minY - 8 && y <= maxY + 8) {
+        // On touch devices, only let unselected rectangles grab on their borders so interior touches still pan the chart cleanly
+        if (isTouch && !isSel) {
+          const nearVertEdge = (Math.abs(x - minX) <= EDGE_THRESH || Math.abs(x - maxX) <= EDGE_THRESH) && y >= minY - EDGE_THRESH && y <= maxY + EDGE_THRESH;
+          const nearHorzEdge = (Math.abs(y - minY) <= EDGE_THRESH || Math.abs(y - maxY) <= EDGE_THRESH) && x >= minX - EDGE_THRESH && x <= maxX + EDGE_THRESH;
+          if (nearVertEdge || nearHorzEdge) {
+            return { drawing: d, handleType: 'MOVE_ALL' };
+          }
+        } else if (x >= minX - 8 && x <= maxX + 8 && y >= minY - 8 && y <= maxY + 8) {
           return { drawing: d, handleType: 'MOVE_ALL' };
         }
       } else if (d.type === 'fibonacci') {
@@ -687,10 +1024,29 @@ export function applyDrawingHandleDrag(
     const startT = initial.startTime ?? curTimeMs;
     return { ...initial, endTime: Math.max(startT + 60_000, curTimeMs) };
   }
+  if (handleType === 'WIDTH_LEFT') {
+    const endT = initial.endTime ?? (initial.startTime ?? curTimeMs) + 60_000 * 18;
+    return { ...initial, startTime: Math.min(endT - 60_000, curTimeMs) };
+  }
 
   if (
     (initial.type === 'long_position' || initial.type === 'short_position') &&
-    (handleType === 'ENTRY' || handleType === 'SL' || handleType === 'TP')
+    handleType === 'ENTRY'
+  ) {
+    // Dragging the middle Entry divider moves the whole position box freely (both time & price) without a snap jump
+    return {
+      ...initial,
+      startTime: (initial.startTime ?? 0) + dTime,
+      endTime: initial.endTime != null ? initial.endTime + dTime : undefined,
+      startPrice: stepPrice((initial.startPrice ?? 0) + dPrice),
+      slPrice: stepPrice((initial.slPrice ?? 0) + dPrice),
+      tpPrice: stepPrice((initial.tpPrice ?? 0) + dPrice),
+    };
+  }
+
+  if (
+    (initial.type === 'long_position' || initial.type === 'short_position') &&
+    (handleType === 'SL' || handleType === 'TP')
   ) {
     const side = initial.type === 'long_position' ? 'LONG' : 'SHORT';
     const eP = initial.startPrice ?? 0;

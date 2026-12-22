@@ -27,6 +27,7 @@ const MarketData = React.lazy(() => import('./pages/MarketData'));
 const PropFirmSimulator = React.lazy(() => import('./pages/PropFirmSimulator'));
 const MonteCarlo = React.lazy(() => import('./pages/MonteCarlo'));
 const Backtest = React.lazy(() => import('./pages/Backtest'));
+const LiveTerminal = React.lazy(() => import('./pages/LiveTerminal'));
 
 const PageLoader = () => (
   <div className="flex items-center justify-center min-h-[400px] w-full">
@@ -55,7 +56,8 @@ function AnimatedRoutes({ isAuthenticated }: AnimatedRoutesProps) {
   const location = useLocation();
   const isLanding = location.pathname === '/landing' || (location.pathname === '/' && !isAuthenticated);
   const isBacktest = location.pathname === '/backtest';
-  const isFullBleed = isBacktest || isLanding;
+  const isLiveTerminal = location.pathname === '/live-terminal';
+  const isFullBleed = isBacktest || isLiveTerminal || isLanding;
 
   return (
     <AnimatePresence mode="wait">
@@ -66,7 +68,7 @@ function AnimatedRoutes({ isAuthenticated }: AnimatedRoutesProps) {
         exit={isFullBleed ? undefined : { opacity: 0, y: -15 }}
         transition={{ duration: 0.25, ease: 'easeOut' }}
         className={
-          isBacktest
+          isBacktest || isLiveTerminal
             ? "w-full h-full max-w-none p-0 flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
             : isLanding
             ? "w-full max-w-none p-0 flex-1 flex flex-col min-w-0 min-h-0 overflow-x-hidden"
@@ -101,6 +103,7 @@ function AnimatedRoutes({ isAuthenticated }: AnimatedRoutesProps) {
               <Route path="/webhook-monitor"              element={<ProtectedRoute><WebhookMonitor /></ProtectedRoute>} />
               <Route path="/settings"                     element={<ProtectedRoute><Settings /></ProtectedRoute>} />
               <Route path="/live-journal"                 element={<ProtectedRoute><LiveJournal /></ProtectedRoute>} />
+              <Route path="/live-terminal"                element={<ProtectedRoute><LiveTerminal /></ProtectedRoute>} />
               <Route path="/accounts"                     element={<ProtectedRoute><Accounts /></ProtectedRoute>} />
               <Route path="/mt5-connections"              element={<ProtectedRoute><MT5Connections /></ProtectedRoute>} />
               <Route path="/market-data"                  element={<ProtectedRoute><MarketData /></ProtectedRoute>} />
@@ -239,13 +242,14 @@ function AppContent() {
     }
   }
 
-  const isBacktestPath = (pathname: string) => pathname === '/backtest';
+  const isFullTerminalPath = (pathname: string) =>
+    pathname === '/backtest' || pathname === '/live-terminal';
 
   return (
     <AppShell
       mobileNavOpen={mobileNavOpen}
       setMobileNavOpen={setMobileNavOpen}
-      isBacktestPath={isBacktestPath}
+      isBacktestPath={isFullTerminalPath}
       connectionStatus={connectionStatus}
       error={error}
       timeStr={timeStr}
@@ -285,12 +289,20 @@ function AppShell({ mobileNavOpen, setMobileNavOpen, isBacktestPath, connectionS
   const hideChrome = isBacktest || isLanding;
 
   return (
-    <div className={`app-shell ${hideChrome ? '!block min-h-screen bg-white' : ''}`}>
+    <div
+      className={`app-shell ${
+        isBacktest
+          ? '!block !fixed !inset-0 !w-full !h-[100dvh] !max-h-[100dvh] !min-h-0 !overflow-hidden !overscroll-none bg-white'
+          : isLanding
+            ? '!block min-h-[100dvh] bg-white'
+            : ''
+      }`}
+    >
       {!hideChrome && (
         <Sidebar mobileOpen={mobileNavOpen} setMobileOpen={setMobileNavOpen} connectionStatus={connectionStatus} />
       )}
 
-      <main className={`main-shell relative z-10 ${isLanding ? '!overflow-y-auto !h-auto !min-h-screen bg-white' : isBacktest ? '!overflow-hidden !h-screen !min-h-screen !p-0 !m-0 bg-white' : ''}`}>
+      <main className={`main-shell relative z-10 ${isLanding ? '!overflow-y-auto !h-auto !min-h-[100dvh] bg-white' : isBacktest ? '!overflow-hidden !overscroll-none !h-[100dvh] !max-h-[100dvh] !min-h-0 !p-0 !m-0 bg-white' : ''}`}>
         {!hideChrome && (
           <div className="topbar" aria-label="Application toolbar">
             <div className="flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-bold" style={{ fontFamily: 'Outfit, sans-serif' }}>

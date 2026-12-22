@@ -69,6 +69,10 @@ interface LiveJournalStore {
   listenToSSE: () => void;
 }
 
+let _sseActive = false;
+let _sseAbortController: AbortController | null = null;
+let _sseTimerId: ReturnType<typeof setTimeout> | null = null;
+
 export const useLiveJournalStore = create<LiveJournalStore>((set, get) => ({
   accounts: [],
   activeAccountId: null,
@@ -80,73 +84,98 @@ export const useLiveJournalStore = create<LiveJournalStore>((set, get) => ({
   sseStatus: 'offline',
 
   listenToSSE: () => {
-    // --- Singleton guard: one SSE connection at a time ---
-    let _retryCount = 0;
-    const MAX_RETRIES = 20;          // stop after 20 failures (≈ ~25 min with backoff)
-    const BASE_DELAY_MS = 5_000;     // start at 5s
-    const MAX_DELAY_MS = 120_000;    // cap at 2 minutes
-    let _timerId: ReturnType<typeof setTimeout> | null = null;
+    if (_sseActive) return;
+    _sseActive = true;
 
-    function connect() {
+    let retryCount = 0;
+    const MAX_RETRIES = 20;
+    const BASE_DELAY_MS = 5_000;
+    const MAX_DELAY_MS = 120_000;
+
+    async function connect() {
+      if (!_sseActive) return;
+      _sseAbortController?.abort();
+      const controller = new AbortController();
+      _sseAbortController = controller;
       set({ sseStatus: 'connecting' });
-      const eventSource = new EventSource(apiUrl('/events/stream'));
 
-      eventSource.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data.type === 'CONNECTED') {
-            // Successful connection — reset backoff counter
-            _retryCount = 0;
-            set({ sseStatus: 'live' });
-          } else if (data.type === 'ACCOUNT_SNAPSHOT') {
-            if ((import.meta as any).env.DEV) console.log('[DEV] account_snapshot received', data);
-            const { accountId, currentBalance, currentEquity, freeMargin, lastSnapshotAt } = data;
-            
-            set((state) => ({
-              accounts: state.accounts.map(acc => 
-                acc.id === accountId ? { ...acc, currentBalance, currentEquity, freeMargin: freeMargin ?? acc.freeMargin, lastSnapshotAt } : acc
-              )
-            }));
-            
-            get().fetchAccounts();
-            if (get().activeAccountId === accountId) {
-              get().fetchSummary();
+      try {
+        // Use authenticated fetch + ReadableStream instead of EventSource so Bearer JWT is sent
+        const res = await apiFetch(apiUrl('/events/stream'), {
+          headers: defaultHeaders({ Accept: 'text/event-stream' }),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (_sseActive) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let sepIdx = buffer.indexOf('\n\n');
+          while (sepIdx !== -1) {
+            const rawBlock = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            sepIdx = buffer.indexOf('\n\n');
+
+            let dataStr = '';
+            for (const line of rawBlock.split('\n')) {
+              if (line.startsWith('data:')) dataStr += line.slice(5).trim();
             }
-          } else if (data.type === 'TRADE_EVENT') {
-            if ((import.meta as any).env.DEV) console.log('[DEV] trade_event received', data);
-            get().fetchAccounts();
-            get().fetchTrades();
-            get().fetchSummary();
+            if (!dataStr) continue;
+
+            try {
+              const data = JSON.parse(dataStr);
+              if (data.type === 'CONNECTED') {
+                retryCount = 0;
+                set({ sseStatus: 'live' });
+              } else if (data.type === 'ACCOUNT_SNAPSHOT') {
+                const { accountId, currentBalance, currentEquity, freeMargin, lastSnapshotAt } = data;
+                set((state) => ({
+                  accounts: state.accounts.map((acc) =>
+                    acc.id === accountId
+                      ? { ...acc, currentBalance, currentEquity, freeMargin: freeMargin ?? acc.freeMargin, lastSnapshotAt }
+                      : acc,
+                  ),
+                }));
+                if (get().activeAccountId === accountId) {
+                  get().fetchSummary();
+                }
+              } else if (data.type === 'TRADE_EVENT') {
+                get().fetchAccounts();
+                get().fetchTrades();
+                get().fetchSummary();
+              }
+            } catch (err) {
+              console.error('SSE Error processing message', err);
+            }
           }
-        } catch (err) {
-          console.error('SSE Error processing message', err);
         }
-      };
+      } catch {
+        // Reconnect below with backoff
+      }
 
-      eventSource.onerror = () => {
-        eventSource.close();
-        _retryCount++;
-
-        if (_retryCount > MAX_RETRIES) {
-          // Give up — backend is persistently unavailable
-          console.warn(`[SSE] Max retries (${MAX_RETRIES}) reached — staying offline. Reload to retry.`);
-          set({ sseStatus: 'offline' });
-          return;
-        }
-
-        // Exponential backoff: 5s, 10s, 20s, 40s … capped at 2 min
-        const delay = Math.min(BASE_DELAY_MS * Math.pow(2, _retryCount - 1), MAX_DELAY_MS);
-        if ((import.meta as any).env.DEV) {
-          console.log(`[SSE] Disconnected — retry ${_retryCount}/${MAX_RETRIES} in ${delay / 1000}s`);
-        }
-
+      if (!_sseActive) return;
+      retryCount++;
+      if (retryCount > MAX_RETRIES) {
         set({ sseStatus: 'offline' });
-        if (_timerId) clearTimeout(_timerId);
-        _timerId = setTimeout(connect, delay);
-      };
+        _sseActive = false;
+        return;
+      }
+
+      const delay = Math.min(BASE_DELAY_MS * Math.pow(2, retryCount - 1), MAX_DELAY_MS);
+      set({ sseStatus: 'offline' });
+      if (_sseTimerId) clearTimeout(_sseTimerId);
+      _sseTimerId = setTimeout(() => void connect(), delay);
     }
 
-    connect();
+    void connect();
   },
 
   fetchAccounts: async () => {

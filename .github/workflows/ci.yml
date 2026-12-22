@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Generate Prisma client & type-check server
+        working-directory: server
+        env:
+          DATABASE_URL: "file:./ci_test.db"
+        run: |
+          npx prisma generate
+          npx tsc --noEmit
+
+      - name: Install client dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Type-check & build client
+        working-directory: client
+        run: |
+          npx tsc --noEmit
+          npm run build
+
+      - name: Smoke-test Chart MCP stdio server
+        run: |
+          node --check server/integrations/mcp/replayfx-chart-mcp.mjs
+          OUTPUT=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | node server/integrations/mcp/replayfx-chart-mcp.mjs)
+          echo "$OUTPUT" | grep -q "chart_get_state"
+          echo "$OUTPUT" | grep -q "chart_add_drawing"
+          echo "MCP stdio smoke test passed."
+
+      - name: Verify MT5 live quote feed EA stays 100% read-only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          ea = Path("server/integrations/mt5/ReplayFX_LiveQuoteFeed.mq5").read_text(encoding="utf-8")
+          code = "\n".join(line.split("//", 1)[0] for line in ea.splitlines())
+          forbidden = ["OrderSend", "CTrade", "PositionOpen", "PositionClose", "OrderDelete", "Trade.mqh"]
+          hits = [f for f in forbidden if f in code]
+          assert not hits, f"Forbidden trading symbols found in read-only EA: {hits}"
+          print("MT5 EA read-only check passed.")
+          PY

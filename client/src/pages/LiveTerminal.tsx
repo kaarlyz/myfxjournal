@@ -1,0 +1,4162 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Activity,
+  ChevronLeft,
+  Radio,
+  Settings2,
+  X,
+  Copy,
+  Check,
+  Play,
+  Square,
+  ShieldCheck,
+  BarChart3,
+  BookOpen,
+  PlayCircle,
+  PenTool,
+  Database,
+  Sparkles,
+  MousePointer2,
+  Crosshair,
+  Minus,
+  SplitSquareVertical,
+  TrendingUp,
+  Binary,
+  Ruler,
+  ArrowUpRight,
+  ArrowDownRight,
+  Lock,
+  Unlock,
+  Trash2,
+  Eraser,
+  History,
+  Pause,
+  RotateCcw,
+  ChevronRight,
+  Download,
+  Volume2,
+  VolumeX,
+  Save,
+} from 'lucide-react';
+import { apiFetch, apiUrl } from '../utils/api';
+import {
+  CandlestickChart,
+  ChartCandle,
+  ChartIndicators,
+  ChartOverlayLine,
+  DrawingItem,
+  PlannedOrderPreview,
+} from '../components/backtest/TradingViewChart';
+import { DrawingToolbar, DrawingTool } from '../components/backtest/DrawingToolbar';
+import { OrderPanel, type OrderPanelHandle } from '../components/backtest/OrderPanel';
+import { AiReplayCopilot, type AiCopilotSignal } from '../components/backtest/AiReplayCopilot';
+import { MartingaleSimPanel } from '../components/backtest/MartingaleSimPanel';
+import { QuickTradePill } from '../components/backtest/QuickTradePill';
+import { buildSyntheticCandlePath } from '../components/backtest/microTickHelper';
+import { TradeNotificationToast, type TradeToastItem } from '../components/backtest/TradeNotificationToast';
+import {
+  isTradeSoundEnabled,
+  setTradeSoundEnabled,
+  playTradeSound,
+  unlockTradeAudio,
+} from '../utils/tradeSounds';
+import { normalizeMcpDrawingType } from '../utils/aiChartAgent';
+import {
+  PendingOrderRecord,
+  OrderExecutionType,
+  OrderDirection,
+  deconstructOrderType,
+  getEffectiveOrderType,
+  validateOrderPrices,
+} from '../components/backtest/OrderTypes';
+import {
+  BacktestTradeRecord,
+  TradeSide,
+  calculateAdaptiveOffsets,
+  calculatePositionSize,
+  calculateRR,
+  calculateTPFromRR,
+  getSymbolContractSize,
+} from '../shared/backtestEngine';
+import { BrokerSymbolPicker } from '../components/live/BrokerSymbolPicker';
+import {
+  LiveBacktestModal,
+  LiveReplayBar,
+  LiveReplayMode,
+  LiveReplayTick,
+  StartLiveBacktestPayload,
+} from '../components/live/LiveBacktestModal';
+import {
+  DownloadProgressCard,
+  HistoryProgressSnapshot,
+  fmtBarsRate,
+} from '../components/live/DownloadProgressCard';
+import {
+  DEFAULT_MARTINGALE_CONFIG,
+  MartingaleConfig,
+  MartingaleCycleRecord,
+  MartingalePosition,
+  MartingaleSide,
+  MartingaleState,
+  accountToIdr,
+  accountToUsd,
+  applySlippage,
+  calcPositionMargin,
+  calcPositionPnl,
+  closeAllPositions,
+  closeSideBasket,
+  closeSinglePosition,
+  computeMetrics,
+  createInitialMartingaleState,
+  formatAccountNumber,
+  getAccountSpec,
+  openManualSeed,
+  stepMartingaleTick,
+} from '../components/backtest/martingaleEngine';
+
+type LiveTimeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
+const TIMEFRAMES: LiveTimeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
+
+interface LiveQuote {
+  symbol: string;
+  bid: number;
+  ask: number;
+  spreadPoints: number;
+  pointSize: number;
+  digits: number;
+  contractSize: number;
+  tickSize?: number;
+  tickValueProfit?: number;
+  tickValueLoss?: number;
+  marginPerLot?: number;
+  swapLong?: number;
+  swapShort?: number;
+  minLot?: number;
+  lotStep?: number;
+  maxBrokerLot?: number;
+  accountCurrency?: string;
+  leverage?: number;
+  stopOutLevelPct?: number;
+  currencyProfit: string;
+  pingMs?: number | null;
+  eaPushMs?: number | null;
+  volume: number;
+  timeMs: number;
+  receivedAt: number;
+  source: 'mt5' | 'simulator';
+}
+
+interface LiveBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+interface SymbolEntry {
+  symbol: string;
+  quote: LiveQuote;
+  connected: boolean;
+  ticksPerSec: number;
+}
+
+interface TerminalMeta {
+  broker: string | null;
+  server: string | null;
+  accountCurrency: string | null;
+  leverage: number | null;
+  pingMs?: number | null;
+  eaPushMs?: number | null;
+  lastHeartbeatAt: number;
+  source: 'mt5' | 'simulator';
+}
+
+type PendingExecInput =
+  | { kind: 'OPEN'; side: MartingaleSide }
+  | { kind: 'CLOSE_ALL' }
+  | { kind: 'CLOSE_SIDE'; side: MartingaleSide }
+  | { kind: 'CLOSE_ONE'; posId: string };
+
+type PendingExecAction = PendingExecInput & {
+  id: string;
+  readyAtMs: number;
+  requestedAtMs: number;
+};
+
+const LIVE_CONFIG_STORAGE_KEY = 'replayfx_live_terminal_cfg_v1';
+const LIVE_LAST_SYMBOL_STORAGE_KEY = 'replayfx_live_terminal_last_symbol_v1';
+
+function loadSavedLiveConfig(): MartingaleConfig {
+  try {
+    const raw = localStorage.getItem(LIVE_CONFIG_STORAGE_KEY);
+    if (!raw) return DEFAULT_MARTINGALE_CONFIG;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_MARTINGALE_CONFIG;
+    return { ...DEFAULT_MARTINGALE_CONFIG, ...parsed, brokerSpec: null };
+  } catch {
+    return DEFAULT_MARTINGALE_CONFIG;
+  }
+}
+
+function loadLastSymbol(): string {
+  try {
+    return (localStorage.getItem(LIVE_LAST_SYMBOL_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function saveLastSymbol(sym: string) {
+  try {
+    if (sym.trim()) localStorage.setItem(LIVE_LAST_SYMBOL_STORAGE_KEY, sym.trim());
+  } catch {
+    // ignore storage quota
+  }
+}
+
+function areBrokerSpecsEqual(a: MartingaleConfig['brokerSpec'], b: MartingaleConfig['brokerSpec']): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.tickSize === b.tickSize &&
+    a.tickValueProfit === b.tickValueProfit &&
+    a.tickValueLoss === b.tickValueLoss &&
+    a.marginPerLot === b.marginPerLot &&
+    a.swapLong === b.swapLong &&
+    a.swapShort === b.swapShort &&
+    a.minLot === b.minLot &&
+    a.lotStep === b.lotStep &&
+    a.maxBrokerLot === b.maxBrokerLot &&
+    a.stopOutLevelPct === b.stopOutLevelPct &&
+    a.accountCurrency === b.accountCurrency &&
+    a.contractSize === b.contractSize
+  );
+}
+
+function hasConfigDiff(prev: MartingaleConfig, next: MartingaleConfig): boolean {
+  return (
+    prev.accountMode !== next.accountMode ||
+    prev.spreadPoints !== next.spreadPoints ||
+    prev.pointSize !== next.pointSize ||
+    prev.leverage !== next.leverage ||
+    prev.usdIdrBid !== next.usdIdrBid ||
+    prev.usdIdrAsk !== next.usdIdrAsk ||
+    !areBrokerSpecsEqual(prev.brokerSpec, next.brokerSpec)
+  );
+}
+
+function buildBrokerSpecPatch(q: LiveQuote, prev: MartingaleConfig): Partial<MartingaleConfig> | null {
+  if (q.source !== 'mt5') return null;
+  const tvp = Number(q.tickValueProfit || 0);
+  const tvl = Number(q.tickValueLoss || 0);
+  const ts = Number(q.tickSize || q.pointSize || 0);
+  const patch: Partial<MartingaleConfig> = {};
+  if (q.accountCurrency === 'IDC') patch.accountMode = 'EXNESS_IDC';
+  else if (q.accountCurrency === 'USC') patch.accountMode = 'EXNESS_USC';
+  else if (q.accountCurrency === 'USD') patch.accountMode = 'STANDARD_USD';
+
+  if (q.leverage && q.leverage > 0 && q.leverage !== prev.leverage) {
+    patch.leverage = q.leverage;
+  }
+
+  if (tvp > 0 && tvl > 0 && ts > 0) {
+    const cs = q.contractSize > 0 ? q.contractSize : 0.01;
+    if ((q.accountCurrency === 'IDC' || prev.accountMode === 'EXNESS_IDC') && q.currencyProfit === 'USD') {
+      const denom = ts * cs * Math.max(1, prev.idcPerIdr);
+      if (denom > 0) {
+        patch.usdIdrBid = Math.round(tvp / denom);
+        patch.usdIdrAsk = Math.round(tvl / denom);
+      }
+    }
+    patch.brokerSpec = {
+      tickSize: ts,
+      tickValueProfit: tvp,
+      tickValueLoss: tvl,
+      marginPerLot: Number(q.marginPerLot || 0),
+      swapLong: Number(q.swapLong || 0),
+      swapShort: Number(q.swapShort || 0),
+      minLot: Number(q.minLot || 0.01),
+      lotStep: Number(q.lotStep || 0.01),
+      maxBrokerLot: Number(q.maxBrokerLot || 200),
+      stopOutLevelPct: Number(q.stopOutLevelPct || 0),
+      accountCurrency: q.accountCurrency || 'IDC',
+      contractSize: cs,
+    };
+  }
+  return patch;
+}
+
+function toChartCandle(b: LiveBar): ChartCandle {
+  return {
+    time: b.time,
+    open: b.open,
+    high: b.high,
+    low: b.low,
+    close: b.close,
+    tickVolume: b.volume,
+  };
+}
+
+export default function LiveTerminal() {
+  const navigate = useNavigate();
+
+  // Feed & symbol catalog state
+  const [symbols, setSymbols] = useState<SymbolEntry[]>([]);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('');
+  const [catalogCount, setCatalogCount] = useState<number>(0);
+  const [catalogUpdatedAt, setCatalogUpdatedAt] = useState<number | null>(null);
+  const [catalogSyncSignal, setCatalogSyncSignal] = useState<number>(0);
+  const [awaitingBars, setAwaitingBars] = useState<boolean>(false);
+  const [timeframe, setTimeframe] = useState<LiveTimeframe>('M1');
+  const [terminalMeta, setTerminalMeta] = useState<TerminalMeta | null>(null);
+  const [liveQuote, setLiveQuote] = useState<LiveQuote | null>(null);
+  const [candles, setCandles] = useState<ChartCandle[]>([]);
+  const [streamStatus, setStreamStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const [streamTransport, setStreamTransport] = useState<'SSE' | 'HTTP/2'>('SSE');
+  const [simulatorRunning, setSimulatorRunning] = useState<boolean>(false);
+  const [useBrokerSpread, setUseBrokerSpread] = useState<boolean>(true);
+  const [tickAgeMs, setTickAgeMs] = useState<number>(0);
+  const [followLive, setFollowLive] = useState<boolean>(true);
+
+  // Reused Chart Replay UI state (TradingViewChart + DrawingToolbar + OrderPanel + AiReplayCopilot)
+  const [mobileTab, setMobileTab] = useState<'chart' | 'panel'>('chart');
+  const [showDrawingTools, setShowDrawingTools] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  );
+  const [isAiCopilotOpen, setIsAiCopilotOpen] = useState<boolean>(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(isTradeSoundEnabled);
+  const [mcpEnabled, setMcpEnabled] = useState<boolean>(true);
+  const [mcpStatus, setMcpStatus] = useState<{
+    chartConnected: boolean;
+    mcpActiveRecently: boolean;
+    pendingCount: number;
+    mcpScriptPath?: string;
+    recentCommands?: Array<{ id: string; type: string; status: string; source: string }>;
+  } | null>(null);
+  const [isSavingLiveBacktest, setIsSavingLiveBacktest] = useState<boolean>(false);
+  const [savedLiveBacktestSessionId, setSavedLiveBacktestSessionId] = useState<string | null>(null);
+  const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
+  const [drawings, setDrawings] = useState<DrawingItem[]>([]);
+  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [lockRR, setLockRR] = useState<boolean>(false);
+  const [indicators, setIndicators] = useState<ChartIndicators>({
+    sma20: false,
+    sma50: false,
+    sma200: false,
+  });
+  const [riskPercent, setRiskPercent] = useState<number>(1.0);
+  const [tradeSide, setTradeSide] = useState<TradeSide>('LONG');
+  const [plannedTrade, setPlannedTrade] = useState<PlannedOrderPreview | null>(null);
+  const [isVisualOrderActive, setIsVisualOrderActive] = useState<boolean>(false);
+  const isVisualOrderActiveRef = useRef<boolean>(false);
+  const [controlledEntryPrice, setControlledEntryPrice] = useState<number | null>(null);
+  const [controlledSlPrice, setControlledSlPrice] = useState<number | null>(null);
+  const [controlledTpPrice, setControlledTpPrice] = useState<number | null>(null);
+  const [orderTypeOverride, setOrderTypeOverride] = useState<OrderExecutionType | undefined>(undefined);
+  const [pendingOrders, setPendingOrders] = useState<PendingOrderRecord[]>([]);
+  const [positionSlTp, setPositionSlTp] = useState<Record<string, { slPrice: number | null; tpPrice: number | null }>>({});
+  const [toast, setToast] = useState<TradeToastItem | null>(null);
+
+  // Modal & SQLite persistence state
+  const [showSetupModal, setShowSetupModal] = useState<boolean>(false);
+  const [showBacktestModal, setShowBacktestModal] = useState<boolean>(false);
+  const [isReplayActive, setIsReplayActive] = useState<boolean>(false);
+  const [replayPlaying, setReplayPlaying] = useState<boolean>(false);
+  const [replaySpeed, setReplaySpeed] = useState<1 | 2 | 5 | 10 | 25>(1);
+  const [replayMode, setReplayMode] = useState<LiveReplayMode>('bar');
+  const [replayPlaybackStyle, setReplayPlaybackStyle] = useState<'tick' | 'bar'>('tick');
+  const [replaySource, setReplaySource] = useState<'mt5' | 'simulator'>('mt5');
+  const [replaySymbol, setReplaySymbol] = useState<string>('');
+  const [replayTimeframe, setReplayTimeframe] = useState<LiveTimeframe>('M1');
+  const [replayCursor, setReplayCursor] = useState<number>(0);
+  const [replayTotal, setReplayTotal] = useState<number>(0);
+  const [replayCurrentTimeMs, setReplayCurrentTimeMs] = useState<number>(0);
+  const [replayEndTimeMs, setReplayEndTimeMs] = useState<number>(0);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [totalBrokerBars, setTotalBrokerBars] = useState<number>(0);
+  const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(false);
+  const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+  const [historyProgress, setHistoryProgress] = useState<HistoryProgressSnapshot | null>(null);
+  const [allHistoryProgress, setAllHistoryProgress] = useState<Record<string, HistoryProgressSnapshot>>({});
+  const [hideDownloadCard, setHideDownloadCard] = useState<boolean>(false);
+  const [pendingExecCount, setPendingExecCount] = useState<number>(0);
+  const [dbAccountId, setDbAccountId] = useState<string | null>(null);
+  const [dbAccountName, setDbAccountName] = useState<string | null>(null);
+  const [dbHydrated, setDbHydrated] = useState<boolean>(false);
+  const [isSyncingDashboard, setIsSyncingDashboard] = useState<boolean>(false);
+
+  const [config, setConfig] = useState<MartingaleConfig>(loadSavedLiveConfig);
+  const [simState, setSimState] = useState<MartingaleState>(() =>
+    createInitialMartingaleState(loadSavedLiveConfig()),
+  );
+
+  // Refs
+  const chartAreaRef = useRef<HTMLDivElement | null>(null);
+  const editingPendingOrderIdRef = useRef<string | null>(null);
+  const originalPendingOrderRef = useRef<PendingOrderRecord | null>(null);
+  const orderPanelRef = useRef<OrderPanelHandle | null>(null);
+  const configRef = useRef<MartingaleConfig>(config);
+  const useBrokerSpreadRef = useRef<boolean>(useBrokerSpread);
+  const liveQuoteRef = useRef<LiveQuote | null>(null);
+  const barsRef = useRef<LiveBar[]>([]);
+  const lastReceivedAtRef = useRef<number>(0);
+  const lastServerReceivedAtRef = useRef<number>(0);
+  const pendingOrdersRef = useRef<PendingOrderRecord[]>([]);
+  const positionSlTpRef = useRef<Record<string, { slPrice: number | null; tpPrice: number | null }>>({});
+  const pendingExecsRef = useRef<PendingExecAction[]>([]);
+  const pendingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pendingSeqRef = useRef<number>(1);
+  const posSeqRef = useRef<number>(1);
+  const drawingsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSyncedPosMapRef = useRef<Map<string, { pos: MartingalePosition; dbId: string; symbol: string }>>(new Map());
+  const hydratedSymbolRef = useRef<string>('');
+  const lastSyncedHistTopIdRef = useRef<string | null>(null);
+  const lastToastedHistIdRef = useRef<string | null | undefined>(undefined);
+  const drawingsRef = useRef<DrawingItem[]>([]);
+  drawingsRef.current = drawings;
+  const skipDbDiffRef = useRef<boolean>(false);
+  const lastSnapshotPushRef = useRef<number>(0);
+  const lastQuoteSourceRef = useRef<'mt5' | 'simulator' | null>(null);
+  const loadingOlderRef = useRef<boolean>(false);
+  const lastPullReqRef = useRef<number>(0);
+  const hasMoreOlderRef = useRef<boolean>(false);
+  hasMoreOlderRef.current = hasMoreOlder;
+  const isReplayActiveRef = useRef<boolean>(false);
+  const replayCursorRef = useRef<number>(0);
+  const replayModeRef = useRef<LiveReplayMode>('bar');
+  const replayPlaybackStyleRef = useRef<'tick' | 'bar'>('tick');
+  const replayMicroIdxRef = useRef<number>(0);
+  const replayMicroPathRef = useRef<number[]>([]);
+  const replayMicroBarIdxRef = useRef<number>(-1);
+  const replaySymbolRef = useRef<string>('');
+  const replayTimeframeRef = useRef<LiveTimeframe>('M1');
+  const replaySourceRef = useRef<'mt5' | 'simulator'>('mt5');
+  const replayBarsRef = useRef<LiveReplayBar[]>([]);
+  const replayTicksRef = useRef<LiveReplayTick[]>([]);
+  const replayMetaRef = useRef<{ digits: number; pointSize: number; contractSize: number; spreadPoints: number }>({
+    digits: 2,
+    pointSize: 0.01,
+    contractSize: 0.01,
+    spreadPoints: 640,
+  });
+  const liveSnapshotRef = useRef<{
+    selectedSymbol: string;
+    timeframe: LiveTimeframe;
+    simState: MartingaleState;
+    pendingOrders: PendingOrderRecord[];
+    positionSlTp: Record<string, { slPrice: number | null; tpPrice: number | null }>;
+    bars: LiveBar[];
+    candles: ChartCandle[];
+    liveQuote: LiveQuote | null;
+    followLive: boolean;
+    brokerSpec: MartingaleConfig['brokerSpec'];
+  } | null>(null);
+
+  isReplayActiveRef.current = isReplayActive;
+  replayCursorRef.current = replayCursor;
+  replayModeRef.current = replayMode;
+  replayPlaybackStyleRef.current = replayPlaybackStyle;
+  replaySymbolRef.current = replaySymbol;
+  replayTimeframeRef.current = replayTimeframe;
+  replaySourceRef.current = replaySource;
+
+  configRef.current = config;
+  useBrokerSpreadRef.current = useBrokerSpread;
+
+  const pushToast = useCallback((item: Omit<TradeToastItem, 'id'>) => {
+    setToast({ ...item, id: `tst_${Date.now()}_${Math.floor(Math.random() * 1000)}` });
+  }, []);
+
+  // Persist user settings (excluding transient live brokerSpec)
+  const persistableConfigJson = useMemo(() => {
+    const { brokerSpec: _ignored, ...rest } = config;
+    return JSON.stringify(rest);
+  }, [config]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LIVE_CONFIG_STORAGE_KEY, persistableConfigJson);
+    } catch {
+      // ignore storage quota
+    }
+  }, [persistableConfigJson]);
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    const timers = pendingTimersRef.current;
+    return () => {
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+      if (drawingsSaveTimerRef.current) clearTimeout(drawingsSaveTimerRef.current);
+    };
+  }, []);
+
+  // Single 1s interval for age telemetry
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (lastReceivedAtRef.current > 0) {
+        setTickAgeMs(Math.max(0, Date.now() - lastReceivedAtRef.current));
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Escape & drawing shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showSetupModal) {
+          setShowSetupModal(false);
+          return;
+        }
+        setActiveTool('cursor');
+        setSelectedDrawingId(null);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
+      if (showSetupModal) return;
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawingId) {
+        e.preventDefault();
+        handleDrawingsChange(drawings.filter((d) => d.id !== selectedDrawingId));
+        setSelectedDrawingId(null);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const map: Record<string, DrawingTool> = {
+          c: 'crosshair',
+          h: 'hline',
+          v: 'vline',
+          t: 'trendline',
+          r: 'rect',
+          f: 'fibonacci',
+          m: 'measure',
+          l: 'long_position',
+          s: 'short_position',
+        };
+        const mapped = map[e.key.toLowerCase()];
+        if (mapped) setActiveTool(mapped);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDrawingId, showSetupModal, drawings]);
+
+  // ── Persisted Drawings (SQLite per symbol, explicit save only) ──
+  useEffect(() => {
+    const sym = selectedSymbol.trim().toUpperCase();
+    if (!sym) {
+      setDrawings([]);
+      return;
+    }
+    let cancelled = false;
+    setSelectedDrawingId(null);
+    apiFetch(apiUrl(`/live-terminal/drawings/${encodeURIComponent(sym)}`))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (cancelled) return;
+        setDrawings(Array.isArray(json?.drawings) ? json.drawings : []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSymbol]);
+
+  const handleDrawingsChange = useCallback(
+    (next: DrawingItem[]) => {
+      setDrawings(next);
+      const sym = selectedSymbol.trim().toUpperCase();
+      if (!sym) return;
+      if (drawingsSaveTimerRef.current) clearTimeout(drawingsSaveTimerRef.current);
+      drawingsSaveTimerRef.current = setTimeout(() => {
+        void apiFetch(apiUrl(`/live-terminal/drawings/${encodeURIComponent(sym)}`), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ drawings: next }),
+        }).catch(() => {});
+      }, 300);
+    },
+    [selectedSymbol],
+  );
+
+  // ── SQLite Forward-Test Account Hydration & Diff-Sync ──
+  const hydrateAccountFromDb = useCallback(async (accMode: MartingaleConfig['accountMode'], symbolFilter?: string) => {
+    if (isReplayActiveRef.current) return;
+    const cleanSym = (symbolFilter || '').trim();
+    const cfg = configRef.current;
+    const spec = getAccountSpec({ ...cfg, accountMode: accMode });
+    try {
+      const ensureRes = await apiFetch(apiUrl('/live-terminal/account/ensure'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currency: spec.unit,
+          initialBalance: spec.initialBalance,
+          centMultiplier: accMode === 'EXNESS_IDC' ? cfg.idcPerIdr : accMode === 'EXNESS_USC' ? 100 : 1,
+          broker: 'Exness',
+          leverage: `1:${cfg.leverage}`,
+          name: `Live Forward Test (${spec.unit})`,
+        }),
+      });
+      if (!ensureRes.ok) return;
+      const ensured = await ensureRes.json();
+      const account = ensured?.account;
+      if (!account?.id) return;
+
+      setDbAccountId(account.id);
+      setDbAccountName(account.name || null);
+
+      const stRes = await apiFetch(apiUrl(`/live-terminal/state?accountId=${encodeURIComponent(account.id)}`));
+      if (!stRes.ok) return;
+      const stJson = await stRes.json();
+      const openRows: any[] = Array.isArray(stJson.openTrades) ? stJson.openTrades : [];
+      const closedRows: any[] = Array.isArray(stJson.closedTrades) ? stJson.closedTrades : [];
+
+      const relevantOpen = cleanSym
+        ? openRows.filter((r) => String(r.symbol).toLowerCase() === cleanSym.toLowerCase())
+        : [];
+
+      const slTpHydrated: Record<string, { slPrice: number | null; tpPrice: number | null }> = {};
+      const hydratedPositions: MartingalePosition[] = relevantOpen.map((r, idx) => {
+        let layer = idx + 1;
+        let marginAccount = 0;
+        let entryKind: MartingalePosition['entryKind'] = undefined;
+        try {
+          const parsed = r.notes ? JSON.parse(r.notes) : null;
+          if (parsed?.layer) layer = Number(parsed.layer);
+          if (parsed?.marginAccount) marginAccount = Number(parsed.marginAccount);
+          if (parsed?.entryKind === 'SEED' || parsed?.entryKind === 'GRID' || parsed?.entryKind === 'STOP') {
+            entryKind = parsed.entryKind;
+          }
+        } catch {
+          // plain text note
+        }
+        if (marginAccount <= 0) {
+          marginAccount = calcPositionMargin(Number(r.entryPrice), Number(r.lot), configRef.current);
+        }
+        const id = String(r.positionId || `lt_${r.id}`);
+        if (r.stopLoss || r.takeProfit) {
+          slTpHydrated[id] = {
+            slPrice: r.stopLoss ? Number(r.stopLoss) : null,
+            tpPrice: r.takeProfit ? Number(r.takeProfit) : null,
+          };
+        }
+        return {
+          id,
+          side: String(r.side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY',
+          layer,
+          lot: Number(r.lot),
+          openPrice: Number(r.entryPrice),
+          openTime: new Date(r.openTime).toISOString(),
+          marginAccount,
+          entryKind,
+        };
+      });
+
+      const hydratedHistory: MartingaleCycleRecord[] = closedRows.slice(0, 200).map((r) => {
+        const profit = Number(r.profit || 0);
+        return {
+          id: `db_${r.id}`,
+          side: String(r.side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY',
+          layers: 1,
+          totalLot: Number(r.lot || 0),
+          avgEntry: Number(r.entryPrice || 0),
+          exitPrice: Number(r.closePrice || r.entryPrice || 0),
+          openTime: new Date(r.openTime).toISOString(),
+          closeTime: new Date(r.closeTime || r.openTime).toISOString(),
+          pnlAccount: profit,
+          pnlIdr: accountToIdr(profit, configRef.current),
+          pnlUsd: accountToUsd(profit, configRef.current),
+          maxDrawdownAccount: Math.min(0, profit),
+          reason: String(r.notes || '').includes('SL')
+            ? 'SL'
+            : String(r.notes || '').includes('TP')
+              ? 'TP'
+              : String(r.notes || '').includes('STOP_OUT')
+                ? 'STOP_OUT'
+                : String(r.notes || '').includes('DD_STOP')
+                  ? 'DD_STOP'
+                  : 'MANUAL',
+        };
+      });
+
+      const nextMap = new Map<string, { pos: MartingalePosition; dbId: string; symbol: string }>();
+      for (const p of hydratedPositions) {
+        nextMap.set(p.id, { pos: p, dbId: p.id, symbol: cleanSym });
+      }
+      lastSyncedPosMapRef.current = nextMap;
+      hydratedSymbolRef.current = cleanSym;
+      lastSyncedHistTopIdRef.current = hydratedHistory[0]?.id ?? null;
+      lastToastedHistIdRef.current = hydratedHistory[0]?.id ?? null;
+      skipDbDiffRef.current = true;
+      positionSlTpRef.current = slTpHydrated;
+      setPositionSlTp(slTpHydrated);
+
+      setSimState((prev) => ({
+        ...prev,
+        balance: Number(account.currentBalance ?? spec.initialBalance),
+        initialBalance: Number(account.initialBalance ?? spec.initialBalance),
+        peakEquity: Math.max(Number(account.initialBalance ?? spec.initialBalance), Number(account.currentBalance ?? spec.initialBalance)),
+        positions: hydratedPositions,
+        history: hydratedHistory,
+        statusNote: hydratedPositions.length > 0
+          ? `DB Synced: ${hydratedPositions.length} posisi terbuka dipulihkan.`
+          : `DB Synced (${account.name}) — siap live forward test.`,
+      }));
+      setDbHydrated(true);
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void hydrateAccountFromDb(config.accountMode, selectedSymbol || undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config.accountMode, selectedSymbol]);
+
+  useEffect(() => {
+    if (isReplayActiveRef.current) return;
+    if (!dbAccountId || !dbHydrated || !hydratedSymbolRef.current) return;
+    if (skipDbDiffRef.current) {
+      skipDbDiffRef.current = false;
+      return;
+    }
+
+    const prevMap = lastSyncedPosMapRef.current;
+    const currentById = new Map<string, MartingalePosition>();
+    for (const p of simState.positions) currentById.set(p.id, p);
+
+    const activeSym = hydratedSymbolRef.current;
+    const newlyOpened: Array<{ pos: MartingalePosition; dbId: string; symbol: string }> = [];
+    const newlyClosed: Array<{ pos: MartingalePosition; dbId: string; symbol: string }> = [];
+
+    for (const pos of simState.positions) {
+      if (!prevMap.has(pos.id)) {
+        const dbId = pos.id.startsWith('lt_')
+          ? pos.id
+          : `lt_${Date.now()}_${pos.id}_${Math.floor(Math.random() * 10000)}`;
+        const entry = { pos, dbId, symbol: activeSym };
+        prevMap.set(pos.id, entry);
+        newlyOpened.push(entry);
+      }
+    }
+
+    for (const [id, entry] of Array.from(prevMap.entries())) {
+      if (!currentById.has(id)) {
+        newlyClosed.push(entry);
+        prevMap.delete(id);
+      }
+    }
+
+    for (const item of newlyOpened) {
+      const sltp = positionSlTpRef.current[item.pos.id];
+      void apiFetch(apiUrl('/live-terminal/trade/open'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: dbAccountId,
+          positionId: item.dbId,
+          symbol: item.symbol,
+          side: item.pos.side,
+          lot: item.pos.lot,
+          entryPrice: item.pos.openPrice,
+          stopLoss: sltp?.slPrice ?? null,
+          takeProfit: sltp?.tpPrice ?? null,
+          openTime: item.pos.openTime,
+          layer: item.pos.layer,
+          marginAccount: item.pos.marginAccount,
+          entryKind: item.pos.entryKind,
+        }),
+      }).catch(() => {});
+    }
+
+    if (newlyClosed.length > 0) {
+      const m = computeMetrics(simState, configRef.current);
+      const latestHist = simState.history[0];
+      const closeReason = latestHist?.id !== lastSyncedHistTopIdRef.current ? latestHist?.reason || 'MANUAL' : 'MANUAL';
+      lastSyncedHistTopIdRef.current = latestHist?.id ?? lastSyncedHistTopIdRef.current;
+
+      const tradesPayload = newlyClosed.map((entry) => {
+        const exitPrice = latestHist?.side === entry.pos.side && latestHist?.exitPrice > 0
+          ? latestHist.exitPrice
+          : (entry.pos.side === 'BUY' ? m.bid : m.ask) || entry.pos.openPrice;
+        const pnl = calcPositionPnl(entry.pos.side, entry.pos.openPrice, exitPrice, entry.pos.lot, configRef.current);
+        return {
+          positionId: entry.dbId,
+          symbol: entry.symbol,
+          side: entry.pos.side,
+          lot: entry.pos.lot,
+          entryPrice: entry.pos.openPrice,
+          openTime: entry.pos.openTime,
+          layer: entry.pos.layer,
+          closePrice: exitPrice,
+          closeTime: simState.lastCandleTime || new Date().toISOString(),
+          profit: pnl.pnlAccount,
+          reason: closeReason,
+        };
+      });
+
+      void apiFetch(apiUrl('/live-terminal/trade/close'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: dbAccountId,
+          trades: tradesPayload,
+          currentBalance: m.balance,
+          currentEquity: m.equity,
+          freeMargin: m.freeMargin,
+        }),
+      }).catch(() => {});
+      lastSnapshotPushRef.current = Date.now();
+    } else if (simState.positions.length > 0 && Date.now() - lastSnapshotPushRef.current >= 4000) {
+      const m = computeMetrics(simState, configRef.current);
+      lastSnapshotPushRef.current = Date.now();
+      void apiFetch(apiUrl('/live-terminal/account/snapshot'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: dbAccountId,
+          currentBalance: m.balance,
+          currentEquity: m.equity,
+          freeMargin: m.freeMargin,
+          broker: terminalMeta?.broker || undefined,
+          brokerServer: terminalMeta?.server || undefined,
+          leverage: `1:${configRef.current.leverage}`,
+        }),
+      }).catch(() => {});
+    }
+  }, [simState, dbAccountId, dbHydrated, selectedSymbol, terminalMeta]);
+
+  // ── Delayed Manual Execution Queue (Real Ping + Est. Matching Sim) ──
+  const applyPendingAction = useCallback(
+    (state: MartingaleState, action: PendingExecAction, cfg: MartingaleConfig): MartingaleState => {
+      const waitMs = Math.max(0, Date.now() - action.requestedAtMs);
+      if (action.kind === 'OPEN') {
+        const next = openManualSeed(state, action.side, cfg, state.lastCandleTime ?? undefined);
+        return { ...next, statusNote: `${next.statusNote} (delay ${waitMs}ms)` };
+      }
+      if (action.kind === 'CLOSE_ALL') {
+        const next = closeAllPositions(state, cfg, 'MANUAL');
+        return { ...next, statusNote: `${next.statusNote} (delay ${waitMs}ms)` };
+      }
+      if (action.kind === 'CLOSE_SIDE') {
+        const next = closeSideBasket(state, action.side, cfg, 'MANUAL');
+        return { ...next, statusNote: `${next.statusNote} (delay ${waitMs}ms)` };
+      }
+      const next = closeSinglePosition(state, action.posId, cfg);
+      return { ...next, statusNote: `${next.statusNote} (delay ${waitMs}ms)` };
+    },
+    [],
+  );
+
+  const takeDuePending = useCallback((nowMs: number): PendingExecAction[] => {
+    const queue = pendingExecsRef.current;
+    if (queue.length === 0) return [];
+    const ready: PendingExecAction[] = [];
+    const remaining: PendingExecAction[] = [];
+    for (const item of queue) {
+      if (nowMs >= item.readyAtMs) {
+        ready.push(item);
+        const t = pendingTimersRef.current.get(item.id);
+        if (t) {
+          clearTimeout(t);
+          pendingTimersRef.current.delete(item.id);
+        }
+      } else {
+        remaining.push(item);
+      }
+    }
+    if (ready.length === 0) return [];
+    pendingExecsRef.current = remaining;
+    setPendingExecCount(remaining.length);
+    return ready;
+  }, []);
+
+  const schedulePendingOrRunNow = useCallback(
+    (action: PendingExecInput) => {
+      const cfg = configRef.current;
+      const q = liveQuoteRef.current;
+      const realPing = q?.source === 'mt5' && typeof q.pingMs === 'number' && q.pingMs > 0 ? q.pingMs : 0;
+      const extraMs = Math.max(0, cfg.extraMatchingMs ?? 60);
+      const totalDelayMs = cfg.useRealisticDelay ? Math.round(realPing + extraMs) : 0;
+
+      if (!cfg.useRealisticDelay || totalDelayMs <= 0 || isReplayActiveRef.current) {
+        const now = Date.now();
+        const immediate: PendingExecAction = {
+          ...action,
+          id: `imm_${pendingSeqRef.current++}`,
+          readyAtMs: now,
+          requestedAtMs: now,
+        };
+        setSimState((prev) => applyPendingAction(prev, immediate, configRef.current));
+        return;
+      }
+
+      const now = Date.now();
+      const id = `pnd_${pendingSeqRef.current++}`;
+      const fullAction: PendingExecAction = {
+        ...action,
+        id,
+        readyAtMs: now + totalDelayMs,
+        requestedAtMs: now,
+      };
+      pendingExecsRef.current = [...pendingExecsRef.current, fullAction];
+      setPendingExecCount(pendingExecsRef.current.length);
+      setSimState((prev) => ({
+        ...prev,
+        statusNote: `Pending ${action.kind} (${totalDelayMs}ms = ping ${Math.round(realPing)} + sim ${Math.round(extraMs)})`,
+      }));
+
+      const fallbackTimer = setTimeout(() => {
+        pendingTimersRef.current.delete(id);
+        const due = takeDuePending(Date.now());
+        if (due.length === 0) return;
+        setSimState((prev) => {
+          let next = prev;
+          for (const act of due) next = applyPendingAction(next, act, configRef.current);
+          return next;
+        });
+      }, totalDelayMs + 50);
+      pendingTimersRef.current.set(id, fallbackTimer);
+    },
+    [applyPendingAction, takeDuePending],
+  );
+
+  // ── Poll Live Symbols & Catalog Count ──
+  const fetchSymbols = useCallback(async () => {
+    try {
+      const res = await apiFetch(apiUrl('/live-quotes/symbols'));
+      if (!res.ok) return;
+      const json = await res.json();
+      if (!json.ok) return;
+      const list: SymbolEntry[] = Array.isArray(json.symbols) ? json.symbols : [];
+      setSymbols(list);
+      setTerminalMeta(json.terminal || null);
+      setSimulatorRunning(Boolean(json.simulatorRunning));
+      if (typeof json.catalogCount === 'number') setCatalogCount(json.catalogCount);
+      if (typeof json.catalogUpdatedAt === 'number') setCatalogUpdatedAt(json.catalogUpdatedAt);
+      setSelectedSymbol((prev) => {
+        if (prev) return prev;
+        const saved = loadLastSymbol();
+        if (saved) {
+          const inList = list.find((s) => s.symbol.toLowerCase() === saved.toLowerCase());
+          if (inList) return inList.symbol;
+          if (list.length > 0 && Number(json.catalogCount || 0) > 0) {
+            void apiFetch(apiUrl('/live-quotes/subscribe'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ symbol: saved, seed: true }),
+            }).catch(() => {});
+            return saved;
+          }
+        }
+        if (list.length > 0) {
+          saveLastSymbol(list[0].symbol);
+          return list[0].symbol;
+        }
+        return prev;
+      });
+    } catch {
+      // ignore transient network error
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchSymbols();
+    const timer = setInterval(() => void fetchSymbols(), 2000);
+    return () => clearInterval(timer);
+  }, [fetchSymbols]);
+
+  // ── Live Tick Transport: SSE locally + Auto HTTP/2 Fast-Poll over Cloudflare Tunnel / buffered proxies ──
+  useEffect(() => {
+    if (!selectedSymbol || isReplayActive) {
+      setStreamStatus('disconnected');
+      return;
+    }
+
+    let cancelled = false;
+    let controller = new AbortController();
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const applyBar = (bar: LiveBar) => {
+      const list = barsRef.current;
+      const last = list.length > 0 ? list[list.length - 1] : null;
+      if (!last || bar.time > last.time) {
+        list.push({ ...bar });
+        if (list.length > 25000) list.shift();
+        return true;
+      }
+      if (bar.time === last.time) {
+        const same =
+          last.open === bar.open &&
+          last.high === bar.high &&
+          last.low === bar.low &&
+          last.close === bar.close &&
+          last.volume === bar.volume;
+        if (!same) {
+          list[list.length - 1] = { ...bar };
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const applySnapshot = (data: any, fullReplace: boolean) => {
+      const q: LiveQuote | null = data?.quote || null;
+      const bars: LiveBar[] = Array.isArray(data?.bars) ? data.bars : [];
+      if (typeof data?.totalBars === 'number') setTotalBrokerBars(data.totalBars);
+      if (typeof data?.hasMoreOlder === 'boolean') setHasMoreOlder(data.hasMoreOlder);
+      if (data?.downloadProgress) {
+        const dp: HistoryProgressSnapshot = data.downloadProgress;
+        setHistoryProgress(dp);
+        if (dp.timeframe) {
+          setAllHistoryProgress((prev) => ({ ...prev, [dp.timeframe]: dp }));
+        }
+      }
+      if (bars.length > 0 || q) setAwaitingBars(false);
+      if (q) {
+        lastQuoteSourceRef.current = q.source;
+        liveQuoteRef.current = q;
+        lastServerReceivedAtRef.current = q.receivedAt;
+        // Track arrival in local clock so remote phone/laptop clock skew never shows false WAIT MT5
+        lastReceivedAtRef.current = Date.now();
+        setLiveQuote(q);
+        setTickAgeMs(0);
+        setConfig((prev) => {
+          const spreadPatch = useBrokerSpreadRef.current
+            ? { spreadPoints: q.spreadPoints, pointSize: q.pointSize }
+            : {};
+          const brokerPatch = buildBrokerSpecPatch(q, prev) || {};
+          const merged: MartingaleConfig = { ...prev, ...spreadPatch, ...brokerPatch };
+          if (q.source !== 'mt5' && prev.brokerSpec) merged.brokerSpec = null;
+          return hasConfigDiff(prev, merged) ? merged : prev;
+        });
+        setSimState((prev) => ({
+          ...prev,
+          lastBid: q.bid,
+          lastAsk: q.ask,
+          lastCandleTime: new Date(q.timeMs).toISOString(),
+        }));
+      }
+      if (bars.length > 0) {
+        if (fullReplace || barsRef.current.length === 0) {
+          barsRef.current = [...bars];
+          setCandles(bars.map(toChartCandle));
+        } else {
+          let changed = false;
+          for (const b of bars) {
+            if (applyBar(b)) changed = true;
+          }
+          if (changed) setCandles(barsRef.current.map(toChartCandle));
+        }
+      }
+    };
+
+    const applyTick = (q: LiveQuote, bar: LiveBar | null, extraBars: LiveBar[] | null, sourceSwitchedFlag: boolean) => {
+      const switchedToMt5 = sourceSwitchedFlag || (lastQuoteSourceRef.current === 'simulator' && q.source === 'mt5');
+      const wasStale = lastReceivedAtRef.current === 0 || Date.now() - lastReceivedAtRef.current > 6000;
+      lastQuoteSourceRef.current = q.source;
+      liveQuoteRef.current = q;
+      lastServerReceivedAtRef.current = q.receivedAt;
+      lastReceivedAtRef.current = Date.now();
+      setAwaitingBars(false);
+      setLiveQuote(q);
+      if (wasStale || switchedToMt5) {
+        setTickAgeMs(0);
+      }
+
+      if (switchedToMt5) {
+        void apiFetch(apiUrl(`/live-quotes/snapshot?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${timeframe}&limit=1500`))
+          .then((r) => r.json())
+          .then((snap) => {
+            if (cancelled) return;
+            if (snap?.ok && Array.isArray(snap.bars) && snap.bars.length > 0) {
+              barsRef.current = [...snap.bars];
+              setCandles(snap.bars.map(toChartCandle));
+            }
+          })
+          .catch(() => {});
+      }
+
+      const brokerPatch = buildBrokerSpecPatch(q, configRef.current) || {};
+      const effectiveCfg: MartingaleConfig = {
+        ...configRef.current,
+        ...(useBrokerSpreadRef.current ? { spreadPoints: q.spreadPoints, pointSize: q.pointSize } : {}),
+        ...brokerPatch,
+        ...(q.source !== 'mt5' ? { brokerSpec: null } : {}),
+      };
+      if (hasConfigDiff(configRef.current, effectiveCfg)) {
+        setConfig(effectiveCfg);
+      }
+
+      const effectiveAsk = useBrokerSpreadRef.current
+        ? q.ask
+        : q.bid + effectiveCfg.spreadPoints * effectiveCfg.pointSize;
+
+      const symMatches =
+        hydratedSymbolRef.current !== '' &&
+        hydratedSymbolRef.current.toLowerCase() === q.symbol.toLowerCase();
+      if (!symMatches) {
+        setSimState((prev) => ({
+          ...prev,
+          lastBid: q.bid,
+          lastAsk: effectiveAsk,
+          lastCandleTime: new Date(q.timeMs).toISOString(),
+        }));
+      } else {
+        // Evaluate pending Limit/Stop orders from OrderPanel (outside setSimState for StrictMode safety)
+        const dueActions = takeDuePending(Date.now());
+        const triggeredPending: PendingOrderRecord[] = [];
+        if (pendingOrdersRef.current.length > 0) {
+          const remaining: PendingOrderRecord[] = [];
+          for (const po of pendingOrdersRef.current) {
+            const hit =
+              (po.orderType === 'BUY_LIMIT' && effectiveAsk <= po.entryPrice) ||
+              (po.orderType === 'BUY_STOP' && effectiveAsk >= po.entryPrice) ||
+              (po.orderType === 'SELL_LIMIT' && q.bid >= po.entryPrice) ||
+              (po.orderType === 'SELL_STOP' && q.bid <= po.entryPrice);
+            if (hit) triggeredPending.push(po);
+            else remaining.push(po);
+          }
+          if (triggeredPending.length > 0) {
+            pendingOrdersRef.current = remaining;
+            setPendingOrders(remaining);
+          }
+        }
+
+        // Pre-assign IDs and SL/TP outside setSimState so refs/state are never wiped by batched/deferred updaters
+        const pendingFills = triggeredPending.map((po) => ({
+          po,
+          posId: `pos_${Date.now()}_${posSeqRef.current++}`,
+        }));
+        const pendingSlTpPatch: Record<string, { slPrice: number | null; tpPrice: number | null }> = {};
+        for (const { po, posId } of pendingFills) {
+          if (po.slPrice > 0 || po.tpPrice > 0) {
+            pendingSlTpPatch[posId] = {
+              slPrice: po.slPrice > 0 ? po.slPrice : null,
+              tpPrice: po.tpPrice > 0 ? po.tpPrice : null,
+            };
+          }
+        }
+        if (Object.keys(pendingSlTpPatch).length > 0) {
+          positionSlTpRef.current = { ...positionSlTpRef.current, ...pendingSlTpPatch };
+          setPositionSlTp((prev) => ({ ...prev, ...pendingSlTpPatch }));
+        }
+
+        setSimState((prev) => {
+          let next = stepMartingaleTick(prev, q.bid, effectiveAsk, q.timeMs, effectiveCfg);
+          for (const act of dueActions) next = applyPendingAction(next, act, effectiveCfg);
+
+          for (const { po, posId } of pendingFills) {
+            const side: MartingaleSide = po.side === 'LONG' ? 'BUY' : 'SELL';
+            const fill = po.orderType === 'BUY_LIMIT' || po.orderType === 'SELL_LIMIT'
+              ? po.entryPrice
+              : applySlippage(side, true, side === 'BUY' ? effectiveAsk : q.bid, effectiveCfg.slippagePoints, effectiveCfg.pointSize);
+            const newPos: MartingalePosition = {
+              id: posId,
+              side,
+              layer: 1,
+              lot: po.volume,
+              openPrice: fill,
+              openTime: new Date(q.timeMs).toISOString(),
+              marginAccount: calcPositionMargin(fill, po.volume, effectiveCfg),
+            };
+            next = {
+              ...next,
+              positions: [...next.positions, newPos],
+              seq: next.seq + 1,
+              statusNote: `Pending ${po.orderType.replace('_', ' ')} filled ${po.volume}L @ ${fill.toFixed(q.digits)}`,
+            };
+          }
+
+          // Evaluate per-position SL / TP from OrderPanel / AI Copilot
+          const slTpDict = positionSlTpRef.current;
+          for (const p of [...next.positions]) {
+            const st = slTpDict[p.id];
+            if (!st) continue;
+            const hitSl = st.slPrice !== null && st.slPrice > 0 && (p.side === 'BUY' ? q.bid <= st.slPrice : effectiveAsk >= st.slPrice);
+            const hitTp = st.tpPrice !== null && st.tpPrice > 0 && (p.side === 'BUY' ? q.bid >= st.tpPrice : effectiveAsk <= st.tpPrice);
+            if (hitSl || hitTp) {
+              const rawExit = hitSl ? st.slPrice! : st.tpPrice!;
+              const exitPrice = hitSl
+                ? applySlippage(p.side, false, rawExit, effectiveCfg.slippagePoints, effectiveCfg.pointSize)
+                : rawExit;
+              const pnl = calcPositionPnl(p.side, p.openPrice, exitPrice, p.lot, effectiveCfg);
+              const rec: MartingaleCycleRecord = {
+                id: `cyc_${next.seq}`,
+                side: p.side,
+                layers: 1,
+                totalLot: p.lot,
+                avgEntry: p.openPrice,
+                exitPrice,
+                openTime: p.openTime,
+                closeTime: new Date(q.timeMs).toISOString(),
+                pnlAccount: pnl.pnlAccount,
+                pnlIdr: pnl.pnlIdr,
+                pnlUsd: pnl.pnlUsd,
+                maxDrawdownAccount: Math.min(0, pnl.pnlAccount),
+                reason: hitSl ? 'SL' : 'TP',
+              };
+              next = {
+                ...next,
+                balance: next.balance + pnl.pnlAccount,
+                positions: next.positions.filter((x) => x.id !== p.id),
+                history: [rec, ...next.history].slice(0, 200),
+                seq: next.seq + 1,
+                statusNote: `${p.side} hit ${hitSl ? 'SL' : 'TP'} @ ${exitPrice.toFixed(q.digits)}`,
+              };
+            }
+          }
+          return next;
+        });
+
+        if (triggeredPending.length > 0) {
+          const first = triggeredPending[0];
+          pushToast({
+            kind: 'ENTRY',
+            symbol: selectedSymbol,
+            title: `${first.orderType.replace('_', ' ')} Filled`,
+            side: first.side,
+            price: first.entryPrice,
+            lotSize: first.volume,
+          });
+        }
+      }
+
+      if (extraBars && extraBars.length > 0) {
+        let changed = false;
+        for (const b of extraBars) {
+          if (applyBar(b)) changed = true;
+        }
+        if (changed) setCandles(barsRef.current.map(toChartCandle));
+      } else if (bar) {
+        if (applyBar(bar)) setCandles(barsRef.current.map(toChartCandle));
+      }
+    };
+
+    const startPolling = async () => {
+      setStreamTransport('HTTP/2');
+      setStreamStatus('connecting');
+      let needFullHistory = true;
+
+      while (!cancelled) {
+        controller = new AbortController();
+        try {
+          const limit = needFullHistory || barsRef.current.length < 20 ? 1500 : 10;
+          const res = await apiFetch(
+            apiUrl(`/live-quotes/snapshot?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${timeframe}&limit=${limit}`),
+            { signal: controller.signal },
+          );
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const snap = await res.json();
+          if (cancelled) break;
+          setStreamStatus('connected');
+
+          const q: LiveQuote | null = snap?.quote || null;
+          const bars: LiveBar[] = Array.isArray(snap?.bars) ? snap.bars : [];
+
+          if (needFullHistory) {
+            applySnapshot(snap, true);
+            if (bars.length > 0) needFullHistory = false;
+          } else {
+            if (bars.length > 0 && barsRef.current.length < 20) {
+              needFullHistory = true;
+            }
+            if (typeof snap?.totalBars === 'number') setTotalBrokerBars(snap.totalBars);
+            if (typeof snap?.hasMoreOlder === 'boolean') setHasMoreOlder(snap.hasMoreOlder);
+            if (snap?.downloadProgress) {
+              const dp: HistoryProgressSnapshot = snap.downloadProgress;
+              setHistoryProgress(dp);
+              if (dp.timeframe) {
+                setAllHistoryProgress((prev) => ({ ...prev, [dp.timeframe]: dp }));
+              }
+            }
+            const isFreshQuote = q && (q.receivedAt !== lastServerReceivedAtRef.current || q.timeMs !== liveQuoteRef.current?.timeMs);
+            if (q && isFreshQuote && snap.connected !== false) {
+              applyTick(q, null, bars, false);
+            } else if (bars.length > 0) {
+              let changed = false;
+              for (const b of bars) {
+                if (applyBar(b)) changed = true;
+              }
+              if (changed) setCandles(barsRef.current.map(toChartCandle));
+              if (q && snap.connected !== false) {
+                // Keep local age honest when backend reports connected even if price is momentarily unchanged
+                lastReceivedAtRef.current = lastReceivedAtRef.current || Date.now();
+              }
+            }
+          }
+        } catch {
+          if (cancelled) break;
+          setStreamStatus('disconnected');
+        }
+
+        if (cancelled) break;
+        await new Promise<void>((resolve) => {
+          retryTimer = setTimeout(resolve, needFullHistory ? 500 : 280);
+        });
+      }
+    };
+
+    const connectSse = async () => {
+      if (cancelled) return;
+      controller = new AbortController();
+      setStreamTransport('SSE');
+      setStreamStatus('connecting');
+      let gotFirstEvent = false;
+      let fellBackToPolling = false;
+
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (!cancelled && !gotFirstEvent) {
+          fellBackToPolling = true;
+          controller.abort();
+        }
+      }, 2500);
+
+      try {
+        const url = apiUrl(`/live-quotes/stream?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${timeframe}`);
+        const res = await apiFetch(url, {
+          headers: { Accept: 'text/event-stream' },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        setStreamStatus('connected');
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!gotFirstEvent) {
+            gotFirstEvent = true;
+            if (stallTimer) {
+              clearTimeout(stallTimer);
+              stallTimer = null;
+            }
+          }
+          buffer += decoder.decode(value, { stream: true });
+
+          let sepIdx = buffer.indexOf('\n\n');
+          while (sepIdx !== -1) {
+            const rawBlock = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            sepIdx = buffer.indexOf('\n\n');
+
+            let eventName = 'message';
+            let dataStr = '';
+            for (const line of rawBlock.split('\n')) {
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (!dataStr) continue;
+
+            let data: any;
+            try {
+              data = JSON.parse(dataStr);
+            } catch {
+              continue;
+            }
+
+            if (eventName === 'catalog') {
+              if (typeof data.count === 'number') setCatalogCount(data.count);
+              if (typeof data.updatedAt === 'number') setCatalogUpdatedAt(data.updatedAt);
+              setCatalogSyncSignal((n) => n + 1);
+            } else if (eventName === 'snapshot') {
+              applySnapshot(data, true);
+            } else if (eventName === 'progress') {
+              const prog: HistoryProgressSnapshot = data;
+              if (prog.timeframe) {
+                setAllHistoryProgress((prev) => ({ ...prev, [prog.timeframe]: prog }));
+              }
+              if (!prog.timeframe || prog.timeframe === timeframe || prog.state === 'downloading') {
+                setHistoryProgress(prog);
+              }
+              if (prog.state === 'queued' || prog.state === 'downloading') {
+                setHideDownloadCard(false);
+              }
+              if (prog.timeframe === timeframe && typeof prog.loadedBars === 'number') {
+                setTotalBrokerBars(prog.loadedBars);
+              }
+            } else if (eventName === 'tick' && data?.quote) {
+              applyTick(data.quote, data.bar || null, null, Boolean(data.sourceSwitched));
+            }
+          }
+        }
+      } catch {
+        // handled below
+      } finally {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+      }
+
+      if (cancelled) return;
+      if (fellBackToPolling) {
+        void startPolling();
+      } else {
+        setStreamStatus('disconnected');
+        retryTimer = setTimeout(() => void connectSse(), 2000);
+      }
+    };
+
+    const isCloudflareTunnel =
+      typeof window !== 'undefined' && window.location.hostname.includes('trycloudflare.com');
+    if (isCloudflareTunnel) {
+      void startPolling();
+    } else {
+      void connectSse();
+    }
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (retryTimer) clearTimeout(retryTimer);
+      if (stallTimer) clearTimeout(stallTimer);
+    };
+  }, [selectedSymbol, timeframe, isReplayActive, takeDuePending, applyPendingAction, pushToast]);
+
+  const metrics = useMemo(() => computeMetrics(simState, config), [simState, config]);
+
+  // Exact broker contractSize override passed directly into Chart Replay's OrderPanel
+  const activeContractSize = useMemo(() => {
+    if (config.brokerSpec?.contractSize && config.brokerSpec.contractSize > 0) {
+      return config.brokerSpec.contractSize;
+    }
+    return getSymbolContractSize(selectedSymbol || 'BTCUSDc');
+  }, [config.brokerSpec?.contractSize, selectedSymbol]);
+
+  // Map open positions into TradingViewChart / OrderPanel BacktestTradeRecord format
+  const activeOrderTrade: BacktestTradeRecord | null = useMemo(() => {
+    const p = simState.positions[0];
+    if (!p) return null;
+    const sltp = positionSlTp[p.id];
+    const refClose = p.side === 'BUY' ? metrics.bid : metrics.ask;
+    const pnl = calcPositionPnl(p.side, p.openPrice, refClose, p.lot, config);
+    return {
+      id: p.id,
+      tradeNumber: p.layer,
+      side: p.side === 'BUY' ? 'LONG' : 'SHORT',
+      entryPrice: p.openPrice,
+      entryTime: new Date(p.openTime),
+      slPrice: sltp?.slPrice ?? 0,
+      tpPrice: sltp?.tpPrice ?? 0,
+      volume: p.lot,
+      riskAmount: 0,
+      pnl: pnl.pnlUsd,
+      exitPrice: null,
+      exitTime: null,
+      exitReason: null,
+      rr: null,
+      status: 'OPEN',
+    };
+  }, [simState.positions, positionSlTp, metrics.bid, metrics.ask, config]);
+
+  const activeChartTrades = useMemo(
+    () =>
+      simState.positions.map((p) => {
+        const sltp = positionSlTp[p.id];
+        return {
+          id: p.id,
+          side: (p.side === 'BUY' ? 'LONG' : 'SHORT') as TradeSide,
+          entryPrice: p.openPrice,
+          slPrice: sltp?.slPrice ?? 0,
+          tpPrice: sltp?.tpPrice ?? 0,
+          volume: p.lot,
+        };
+      }),
+    [simState.positions, positionSlTp],
+  );
+
+  // Live Bid/Ask + Martingale Grid/BE/TP/SL lines rendered via reused Map in TradingViewChart
+  const overlayLines: ChartOverlayLine[] = useMemo(() => {
+    const lines: ChartOverlayLine[] = [];
+    if (metrics.bid <= 0) return lines;
+    const fmtCompact = (val: number) => {
+      const sign = val >= 0 ? '+' : '-';
+      const abs = Math.abs(val);
+      if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+      if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
+      return `${sign}${abs.toFixed(0)}`;
+    };
+
+    if (config.showBidAskLines) {
+      lines.push({
+        id: 'BID',
+        price: metrics.bid,
+        color: '#DC2626',
+        lineWidth: 1,
+        lineStyle: 'dotted',
+        axisLabelVisible: true,
+        title: 'BID',
+      });
+      lines.push({
+        id: 'ASK',
+        price: metrics.ask,
+        color: '#2563EB',
+        lineWidth: 1,
+        lineStyle: 'dotted',
+        axisLabelVisible: true,
+        title: 'ASK',
+      });
+    }
+
+    if (config.showGridLines) {
+      for (const basket of [metrics.buyBasket, metrics.sellBasket]) {
+        if (!basket) continue;
+        lines.push({
+          id: `${basket.side}_BE`,
+          price: basket.avgEntry,
+          color: '#D97706',
+          lineWidth: 1,
+          lineStyle: 'dashed',
+          axisLabelVisible: true,
+          title: `BE ${basket.totalLot.toFixed(2)}L`,
+        });
+        if (basket.tpPrice !== null) {
+          lines.push({
+            id: `${basket.side}_TP`,
+            price: basket.tpPrice,
+            color: '#059669',
+            lineWidth: 1,
+            lineStyle: 'solid',
+            axisLabelVisible: true,
+            title: `TP ${fmtCompact(basket.tpEstimatedPnlAccount ?? 0)}`,
+          });
+        }
+        if (basket.slPrice !== null) {
+          lines.push({
+            id: `${basket.side}_SL`,
+            price: basket.slPrice,
+            color: '#EA580C',
+            lineWidth: 1,
+            lineStyle: 'solid',
+            axisLabelVisible: true,
+            title: `SL ${fmtCompact(basket.slEstimatedPnlAccount ?? 0)}`,
+          });
+        }
+        if (basket.nextGridPrice !== null && basket.nextGridLot !== null) {
+          lines.push({
+            id: `${basket.side}_GRID`,
+            price: basket.nextGridPrice,
+            color: '#7C3AED',
+            lineWidth: 1,
+            lineStyle: 'dotted',
+            axisLabelVisible: true,
+            title: `G#${basket.gridLayers + 1} ${basket.nextGridLot.toFixed(2)}L`,
+          });
+        }
+        if (basket.nextStopPrice !== null && basket.nextStopLot !== null) {
+          lines.push({
+            id: `${basket.side}_STOP`,
+            price: basket.nextStopPrice,
+            color: '#0284C7',
+            lineWidth: 1,
+            lineStyle: 'dashed',
+            axisLabelVisible: true,
+            title: `${basket.side === 'BUY' ? 'B-STOP' : 'S-STOP'} ${basket.nextStopLot.toFixed(2)}L`,
+          });
+        }
+      }
+    }
+    return lines;
+  }, [metrics, config.showBidAskLines, config.showGridLines]);
+
+  // ── Handlers for Chart Replay's OrderPanel + AI Copilot + Martingale ──
+  const handleOrderPanelOpenTrade = useCallback(
+    (trade: { side: TradeSide; entryPrice: number; slPrice: number; tpPrice: number; volume: number; riskAmount: number }) => {
+      const cfg = configRef.current;
+      const q = liveQuoteRef.current;
+      if (!q || q.bid <= 0) return;
+      const side: MartingaleSide = trade.side === 'LONG' ? 'BUY' : 'SELL';
+      const effectiveAsk = useBrokerSpreadRef.current ? q.ask : q.bid + cfg.spreadPoints * cfg.pointSize;
+      const rawFill = side === 'BUY' ? effectiveAsk : q.bid;
+      const fill = applySlippage(side, true, rawFill, cfg.slippagePoints, cfg.pointSize);
+      const minLot = cfg.brokerSpec?.minLot && cfg.brokerSpec.minLot > 0 ? cfg.brokerSpec.minLot : 0.01;
+      const lot = Math.max(minLot, trade.volume || minLot);
+      const margin = calcPositionMargin(fill, lot, cfg);
+
+      const posId = `pos_${Date.now()}_${posSeqRef.current++}`;
+      if (trade.slPrice > 0 || trade.tpPrice > 0) {
+        const sltp = {
+          slPrice: trade.slPrice > 0 ? trade.slPrice : null,
+          tpPrice: trade.tpPrice > 0 ? trade.tpPrice : null,
+        };
+        positionSlTpRef.current = { ...positionSlTpRef.current, [posId]: sltp };
+        setPositionSlTp((prev) => ({ ...prev, [posId]: sltp }));
+      }
+
+      setSimState((prev) => ({
+        ...prev,
+        positions: [
+          ...prev.positions,
+          {
+            id: posId,
+            side,
+            layer: 1,
+            lot,
+            openPrice: fill,
+            openTime: new Date(q.timeMs).toISOString(),
+            marginAccount: margin,
+          },
+        ],
+        seq: prev.seq + 1,
+        statusNote: `Order ${side} ${lot}L @ ${fill.toFixed(q.digits)}`,
+      }));
+      setPlannedTrade(null);
+      setControlledEntryPrice(null);
+      setControlledSlPrice(null);
+      setControlledTpPrice(null);
+      pushToast({
+        kind: 'ENTRY',
+        symbol: selectedSymbol,
+        title: `${side} Executed`,
+        side: trade.side,
+        price: fill,
+        lotSize: lot,
+      });
+    },
+    [selectedSymbol, pushToast],
+  );
+
+  const handleOrderPanelPlacePending = useCallback(
+    (order: { orderType: OrderExecutionType; side: TradeSide; entryPrice: number; slPrice: number; tpPrice: number; volume: number; riskAmount: number }) => {
+      if (order.orderType === 'MARKET_BUY' || order.orderType === 'MARKET_SELL') {
+        handleOrderPanelOpenTrade(order);
+        return;
+      }
+      const id = `po_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      const slDist = order.slPrice > 0 ? Math.abs(order.entryPrice - order.slPrice) : 0;
+      const tpDist = order.tpPrice > 0 ? Math.abs(order.tpPrice - order.entryPrice) : 0;
+      const rrRatio = slDist > 0 && tpDist > 0 ? tpDist / slDist : 0;
+      const record: PendingOrderRecord = {
+        id,
+        orderType: order.orderType,
+        side: order.side,
+        entryPrice: order.entryPrice,
+        slPrice: order.slPrice,
+        tpPrice: order.tpPrice,
+        volume: order.volume,
+        riskAmount: order.riskAmount,
+        targetProfit: rrRatio > 0 ? order.riskAmount * rrRatio : 0,
+        rrRatio,
+        placedTime: new Date(),
+      };
+      pendingOrdersRef.current = [...pendingOrdersRef.current, record];
+      setPendingOrders(pendingOrdersRef.current);
+      setPlannedTrade(null);
+      setControlledEntryPrice(null);
+      setControlledSlPrice(null);
+      setControlledTpPrice(null);
+      pushToast({
+        kind: 'INFO',
+        symbol: selectedSymbol,
+        title: `${order.orderType.replace('_', ' ')} Placed`,
+        side: order.side,
+        price: order.entryPrice,
+        lotSize: order.volume,
+      });
+    },
+    [selectedSymbol, pushToast, handleOrderPanelOpenTrade],
+  );
+
+  const handleOrderPanelPlannedTradeChange = useCallback((next: PlannedOrderPreview | null) => {
+    if (isVisualOrderActiveRef.current) return;
+    setPlannedTrade(next);
+  }, []);
+
+  const handlePlannedOrderChange = useCallback(
+    (newPlanned: { entryPrice: number; slPrice: number; tpPrice: number; lotSize?: number }) => {
+      setControlledEntryPrice(newPlanned.entryPrice);
+      setControlledSlPrice(newPlanned.slPrice);
+      setControlledTpPrice(newPlanned.tpPrice);
+
+      setPlannedTrade((prev) => {
+        if (!prev) return prev;
+        const cfg = configRef.current;
+        const currentUsdBal = accountToUsd(simState.balance, cfg);
+        const hasSL = newPlanned.slPrice > 0;
+        const hasTP = newPlanned.tpPrice > 0;
+        const slDist = hasSL ? Math.abs(newPlanned.entryPrice - newPlanned.slPrice) : 0;
+        const tpDist = hasTP ? Math.abs(newPlanned.tpPrice - newPlanned.entryPrice) : 0;
+        const side: TradeSide = prev.side === 'BUY' ? 'LONG' : 'SHORT';
+
+        const rr = hasSL && hasTP
+          ? calculateRR(side, newPlanned.entryPrice, newPlanned.slPrice, newPlanned.tpPrice)
+          : { isValid: true, rr: 0 };
+
+        let lotSize: number;
+        let riskAmount: number;
+        if (newPlanned.lotSize != null && newPlanned.lotSize > 0) {
+          lotSize = newPlanned.lotSize;
+          riskAmount = hasSL && slDist > 0 ? lotSize * slDist * activeContractSize : (currentUsdBal * riskPercent) / 100;
+        } else {
+          riskAmount = (currentUsdBal * riskPercent) / 100;
+          lotSize = hasSL && slDist > 0
+            ? calculatePositionSize(currentUsdBal, riskPercent, newPlanned.entryPrice, newPlanned.slPrice, activeContractSize)
+            : 0.01;
+        }
+
+        const targetProfit = hasTP && lotSize > 0
+          ? lotSize * tpDist * activeContractSize
+          : rr.isValid && hasSL && hasTP ? riskAmount * rr.rr : 0;
+
+        const q = liveQuoteRef.current;
+        const effAsk = q ? (useBrokerSpreadRef.current ? q.ask : q.bid + cfg.spreadPoints * cfg.pointSize) : 0;
+        const currentP = (side === 'LONG' ? (effAsk || q?.bid) : q?.bid) || candles[candles.length - 1]?.close || 0;
+        const direction: OrderDirection = prev.side === 'BUY' ? 'BUY' : 'SELL';
+        const effClassification = getEffectiveOrderType({
+          direction,
+          entryPrice: newPlanned.entryPrice,
+          marketPrice: currentP,
+          symbol: selectedSymbol || 'BTCUSDc',
+        });
+        const orderType = effClassification.orderType;
+        const validation = validateOrderPrices(
+          orderType,
+          currentP,
+          newPlanned.entryPrice,
+          newPlanned.slPrice,
+          newPlanned.tpPrice,
+          selectedSymbol || 'BTCUSDc',
+        );
+
+        return {
+          ...prev,
+          orderType,
+          entryPrice: newPlanned.entryPrice,
+          slPrice: newPlanned.slPrice,
+          tpPrice: newPlanned.tpPrice,
+          lotSize: lotSize > 0 ? lotSize : 0.01,
+          riskAmount,
+          targetProfit,
+          rrRatio: rr.isValid && hasSL && hasTP ? rr.rr : 0,
+          hasSL,
+          hasTP,
+          isValid: validation.isValid,
+          validationError: validation.error,
+        };
+      });
+    },
+    [activeContractSize, candles, riskPercent, selectedSymbol, simState.balance],
+  );
+
+  const handleSubmitVisualOrder = useCallback(
+    (tradeParams: {
+      orderType?: OrderExecutionType;
+      side: TradeSide;
+      entryPrice: number;
+      slPrice: number;
+      tpPrice: number;
+      volume: number;
+      riskAmount: number;
+    }) => {
+      const hasSL = tradeParams.slPrice > 0;
+      const hasTP = tradeParams.tpPrice > 0;
+      const rrCalc = hasSL && hasTP
+        ? calculateRR(tradeParams.side, tradeParams.entryPrice, tradeParams.slPrice, tradeParams.tpPrice)
+        : { isValid: true, rr: 0 };
+
+      const direction: OrderDirection = tradeParams.side === 'LONG' ? 'BUY' : 'SELL';
+      const q = liveQuoteRef.current;
+      const cfg = configRef.current;
+      const effAsk = q ? (useBrokerSpreadRef.current ? q.ask : q.bid + cfg.spreadPoints * cfg.pointSize) : 0;
+      const currentP = (tradeParams.side === 'LONG' ? (effAsk || q?.bid) : q?.bid) || candles[candles.length - 1]?.close || 0;
+      const effectiveClassification = getEffectiveOrderType({
+        direction,
+        entryPrice: tradeParams.entryPrice,
+        marketPrice: currentP,
+        symbol: selectedSymbol || 'BTCUSDc',
+      });
+      const resolvedType = effectiveClassification.orderType;
+      const validation = validateOrderPrices(
+        resolvedType,
+        currentP,
+        tradeParams.entryPrice,
+        tradeParams.slPrice,
+        tradeParams.tpPrice,
+        selectedSymbol || 'BTCUSDc',
+      );
+
+      setTradeSide(tradeParams.side);
+      setPlannedTrade({
+        orderType: resolvedType,
+        side: direction,
+        entryPrice: tradeParams.entryPrice,
+        slPrice: tradeParams.slPrice,
+        tpPrice: tradeParams.tpPrice,
+        lotSize: tradeParams.volume,
+        riskAmount: tradeParams.riskAmount,
+        targetProfit: rrCalc.isValid && hasSL && hasTP ? tradeParams.riskAmount * rrCalc.rr : 0,
+        rrRatio: rrCalc.isValid && hasSL && hasTP ? rrCalc.rr : 0,
+        hasSL,
+        hasTP,
+        isValid: validation.isValid,
+        validationError: validation.error,
+      });
+      setControlledEntryPrice(tradeParams.entryPrice);
+      setControlledSlPrice(tradeParams.slPrice);
+      setControlledTpPrice(tradeParams.tpPrice);
+      isVisualOrderActiveRef.current = true;
+      setIsVisualOrderActive(true);
+      setMobileTab('chart');
+    },
+    [candles, selectedSymbol],
+  );
+
+  const handleConfirmVisualOrder = useCallback(() => {
+    if (!plannedTrade) return;
+    editingPendingOrderIdRef.current = null;
+    originalPendingOrderRef.current = null;
+    const payload = {
+      orderType: plannedTrade.orderType,
+      side: (plannedTrade.side === 'BUY' ? 'LONG' : 'SHORT') as TradeSide,
+      entryPrice: plannedTrade.entryPrice,
+      slPrice: plannedTrade.slPrice || 0,
+      tpPrice: plannedTrade.tpPrice || 0,
+      volume: plannedTrade.lotSize || 0.01,
+      riskAmount: plannedTrade.riskAmount || 0,
+    };
+    if (payload.orderType && payload.orderType !== 'MARKET_BUY' && payload.orderType !== 'MARKET_SELL') {
+      handleOrderPanelPlacePending({ ...payload, orderType: payload.orderType });
+    } else {
+      handleOrderPanelOpenTrade(payload);
+    }
+    isVisualOrderActiveRef.current = false;
+    setIsVisualOrderActive(false);
+    setPlannedTrade(null);
+    setControlledEntryPrice(null);
+    setControlledSlPrice(null);
+    setControlledTpPrice(null);
+  }, [plannedTrade, handleOrderPanelOpenTrade, handleOrderPanelPlacePending]);
+
+  const handleCancelVisualOrder = useCallback(() => {
+    if (editingPendingOrderIdRef.current && originalPendingOrderRef.current) {
+      const orig = originalPendingOrderRef.current;
+      const restored = [...pendingOrdersRef.current.filter((p) => p.id !== orig.id), orig];
+      pendingOrdersRef.current = restored;
+      setPendingOrders(restored);
+      editingPendingOrderIdRef.current = null;
+      originalPendingOrderRef.current = null;
+    }
+    isVisualOrderActiveRef.current = false;
+    setIsVisualOrderActive(false);
+    setPlannedTrade(null);
+    setControlledEntryPrice(null);
+    setControlledSlPrice(null);
+    setControlledTpPrice(null);
+  }, []);
+
+  const handlePickChartEntry = useCallback(
+    (orderType: OrderExecutionType) => {
+      const { direction } = deconstructOrderType(orderType);
+      const side: TradeSide = direction === 'BUY' ? 'LONG' : 'SHORT';
+      const currentP = liveQuoteRef.current?.bid || candles[candles.length - 1]?.close || 0;
+      const entry = controlledEntryPrice && controlledEntryPrice > 0 ? controlledEntryPrice : currentP;
+      if (entry <= 0) return;
+
+      const d = liveQuoteRef.current?.digits ?? 2;
+      const factor = Math.pow(10, d);
+      const { slDistance } = calculateAdaptiveOffsets(candles, entry, selectedSymbol || 'BTCUSDc');
+      const sl = controlledSlPrice && controlledSlPrice > 0
+        ? controlledSlPrice
+        : direction === 'BUY' ? entry - slDistance : entry + slDistance;
+      const tp = controlledTpPrice && controlledTpPrice > 0
+        ? controlledTpPrice
+        : calculateTPFromRR(side, entry, sl, 2.0);
+      const roundedSL = Math.round(sl * factor) / factor;
+      const roundedTP = Math.round(tp * factor) / factor;
+      const currentUsdBal = accountToUsd(simState.balance, configRef.current);
+      const calcLots = calculatePositionSize(currentUsdBal, riskPercent, entry, roundedSL, activeContractSize);
+
+      handleSubmitVisualOrder({
+        orderType,
+        side,
+        entryPrice: entry,
+        slPrice: roundedSL,
+        tpPrice: roundedTP,
+        volume: calcLots > 0 ? calcLots : 0.01,
+        riskAmount: (currentUsdBal * riskPercent) / 100,
+      });
+    },
+    [candles, controlledEntryPrice, controlledSlPrice, controlledTpPrice, selectedSymbol, simState.balance, riskPercent, activeContractSize, handleSubmitVisualOrder],
+  );
+
+  const handleModifyActiveTrade = useCallback(
+    (tradeId: string, updates: { slPrice?: number; tpPrice?: number }) => {
+      const prev = positionSlTpRef.current[tradeId] || { slPrice: null, tpPrice: null };
+      const next = {
+        slPrice: updates.slPrice !== undefined ? (updates.slPrice > 0 ? updates.slPrice : null) : prev.slPrice,
+        tpPrice: updates.tpPrice !== undefined ? (updates.tpPrice > 0 ? updates.tpPrice : null) : prev.tpPrice,
+      };
+      positionSlTpRef.current = { ...positionSlTpRef.current, [tradeId]: next };
+      setPositionSlTp({ ...positionSlTpRef.current });
+      const dbPosId = lastSyncedPosMapRef.current.get(tradeId)?.dbId || tradeId;
+      if (!isReplayActiveRef.current) {
+        void apiFetch(apiUrl('/live-terminal/trade/modify'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            positionId: dbPosId,
+            stopLoss: next.slPrice,
+            takeProfit: next.tpPrice,
+          }),
+        }).catch(() => {});
+      }
+      pushToast({ kind: 'INFO', symbol: isReplayActiveRef.current ? replaySymbolRef.current : selectedSymbol, title: 'SL/TP Updated', message: `SL: ${next.slPrice ?? '—'} | TP: ${next.tpPrice ?? '—'}` });
+    },
+    [selectedSymbol, pushToast],
+  );
+
+  const handleCancelPendingOrder = useCallback((id: string) => {
+    const next = pendingOrdersRef.current.filter((p) => p.id !== id);
+    pendingOrdersRef.current = next;
+    setPendingOrders(next);
+    if (editingPendingOrderIdRef.current === id) {
+      editingPendingOrderIdRef.current = null;
+      originalPendingOrderRef.current = null;
+      isVisualOrderActiveRef.current = false;
+      setIsVisualOrderActive(false);
+      setPlannedTrade(null);
+      setControlledEntryPrice(null);
+      setControlledSlPrice(null);
+      setControlledTpPrice(null);
+    }
+  }, []);
+
+  const handleEditPendingOrder = useCallback((orderOrId: PendingOrderRecord | string) => {
+    const order = typeof orderOrId === 'string'
+      ? pendingOrdersRef.current.find((p) => p.id === orderOrId)
+      : orderOrId;
+    if (!order) return;
+    editingPendingOrderIdRef.current = order.id;
+    originalPendingOrderRef.current = order;
+    const remaining = pendingOrdersRef.current.filter((p) => p.id !== order.id);
+    pendingOrdersRef.current = remaining;
+    setPendingOrders(remaining);
+    setOrderTypeOverride(order.orderType);
+    handleSubmitVisualOrder({
+      orderType: order.orderType,
+      side: order.side,
+      entryPrice: order.entryPrice,
+      slPrice: order.slPrice,
+      tpPrice: order.tpPrice,
+      volume: order.volume,
+      riskAmount: order.riskAmount,
+    });
+    pushToast({
+      kind: 'INFO',
+      symbol: selectedSymbol,
+      title: 'EDIT PENDING ORDER',
+      message: `Geser level ${order.orderType.replace('_', ' ')} pada chart lalu tekan Confirm Order.`,
+    });
+  }, [handleSubmitVisualOrder, pushToast, selectedSymbol]);
+
+  const handleApplyAiSignal = useCallback((signal: AiCopilotSignal) => {
+    if (signal.action === 'WAIT') return;
+    const side: TradeSide = signal.action === 'BUY' ? 'LONG' : 'SHORT';
+    setTradeSide(side);
+    const otMap: Record<string, OrderExecutionType> = {
+      MARKET: side === 'LONG' ? 'MARKET_BUY' : 'MARKET_SELL',
+      BUY_LIMIT: 'BUY_LIMIT',
+      SELL_LIMIT: 'SELL_LIMIT',
+      BUY_STOP: 'BUY_STOP',
+      SELL_STOP: 'SELL_STOP',
+    };
+    const ot = otMap[signal.orderType || 'MARKET'];
+    setOrderTypeOverride(ot);
+    if (signal.entryPrice && signal.entryPrice > 0) setControlledEntryPrice(signal.entryPrice);
+    if (signal.slPrice && signal.slPrice > 0) setControlledSlPrice(signal.slPrice);
+    if (signal.tpPrice && signal.tpPrice > 0) setControlledTpPrice(signal.tpPrice);
+    if (signal.riskPercent && signal.riskPercent > 0) setRiskPercent(signal.riskPercent);
+
+    const entry = signal.entryPrice || liveQuoteRef.current?.bid || 0;
+    if (entry > 0) {
+      const currentUsdBal = accountToUsd(simState.balance, configRef.current);
+      const rPct = signal.riskPercent && signal.riskPercent > 0 ? signal.riskPercent : riskPercent;
+      const sl = signal.slPrice || 0;
+      const tp = signal.tpPrice || 0;
+      const lot = sl > 0 ? calculatePositionSize(currentUsdBal, rPct, entry, sl, activeContractSize) : 0.01;
+      handleSubmitVisualOrder({
+        orderType: ot,
+        side,
+        entryPrice: entry,
+        slPrice: sl,
+        tpPrice: tp,
+        volume: lot > 0 ? lot : 0.01,
+        riskAmount: (currentUsdBal * rPct) / 100,
+      });
+    }
+    pushToast({ kind: 'INFO', symbol: selectedSymbol, title: `AI Signal: ${signal.setupName}`, side });
+  }, [selectedSymbol, pushToast, simState.balance, riskPercent, activeContractSize, handleSubmitVisualOrder]);
+
+  const handleSelectSymbol = useCallback(
+    async (sym: string, sourceHint: 'mt5' | 'simulator') => {
+      const target = sym.trim();
+      if (!target) return;
+      saveLastSymbol(target);
+
+      if (target.toLowerCase() !== selectedSymbol.toLowerCase()) {
+        for (const t of pendingTimersRef.current.values()) clearTimeout(t);
+        pendingTimersRef.current.clear();
+        pendingExecsRef.current = [];
+        setPendingExecCount(0);
+        setPendingOrders([]);
+        pendingOrdersRef.current = [];
+        setPositionSlTp({});
+        positionSlTpRef.current = {};
+        setPlannedTrade(null);
+        isVisualOrderActiveRef.current = false;
+        setIsVisualOrderActive(false);
+        editingPendingOrderIdRef.current = null;
+        originalPendingOrderRef.current = null;
+        setControlledEntryPrice(null);
+        setControlledSlPrice(null);
+        setControlledTpPrice(null);
+
+        liveQuoteRef.current = null;
+        lastReceivedAtRef.current = 0;
+        lastServerReceivedAtRef.current = 0;
+        barsRef.current = [];
+        setCandles([]);
+        setLiveQuote(null);
+        setTickAgeMs(0);
+        setAwaitingBars(true);
+
+        skipDbDiffRef.current = true;
+        hydratedSymbolRef.current = '';
+        lastSyncedPosMapRef.current.clear();
+        const cleanCfg: MartingaleConfig = { ...configRef.current, brokerSpec: null };
+        setConfig(cleanCfg);
+        setSimState((prev) => ({
+          ...createInitialMartingaleState(cleanCfg),
+          balance: prev.balance,
+          initialBalance: prev.initialBalance,
+          history: prev.history,
+          statusNote: `Beralih ke ${target} — menunggu data MT5...`,
+        }));
+        setSelectedSymbol(target);
+      }
+
+      if (sourceHint === 'mt5') {
+        try {
+          await apiFetch(apiUrl('/live-quotes/subscribe'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ symbol: target, seed: true }),
+          });
+        } catch {
+          // ignore transient error
+        }
+      }
+    },
+    [selectedSymbol, hydrateAccountFromDb],
+  );
+
+  const handleToggleSimulator = async () => {
+    try {
+      const res = await apiFetch(apiUrl('/live-quotes/simulator'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          simulatorRunning
+            ? { action: 'stop' }
+            : { action: 'start', symbol: 'BTCUSDc', basePrice: 46811.41, spreadPoints: 640, intervalMs: 250 },
+        ),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        setSimulatorRunning(Boolean(json.running));
+        if (json.running) {
+          saveLastSymbol(json.symbol || 'BTCUSDc');
+          setSelectedSymbol(json.symbol || 'BTCUSDc');
+        }
+        void fetchSymbols();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleConfigChange = useCallback((patch: Partial<MartingaleConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleToggleBot = useCallback(() => {
+    setSimState((prev) => {
+      const nextRunning = !prev.isRunning;
+      if (nextRunning && prev.positions.length === 0 && prev.lastBid > 0) {
+        let next: MartingaleState = { ...prev, isRunning: true };
+        const sides: MartingaleSide[] = configRef.current.direction === 'BOTH' ? ['BUY', 'SELL'] : [configRef.current.direction];
+        for (const s of sides) {
+          next = openManualSeed(next, s, configRef.current, prev.lastCandleTime ?? undefined);
+        }
+        return { ...next, statusNote: `Bot LIVE RUNNING (${configRef.current.direction})` };
+      }
+      return {
+        ...prev,
+        isRunning: nextRunning,
+        statusNote: nextRunning ? 'Bot LIVE RUNNING — menunggu tick...' : 'Bot PAUSED — posisi virtual tetap dijaga SL/TP.',
+      };
+    });
+  }, []);
+
+  const handleManualEntry = useCallback((side: MartingaleSide) => {
+    schedulePendingOrRunNow({ kind: 'OPEN', side });
+  }, [schedulePendingOrRunNow]);
+
+  const handleManualCloseAll = useCallback(() => {
+    schedulePendingOrRunNow({ kind: 'CLOSE_ALL' });
+  }, [schedulePendingOrRunNow]);
+
+  const handleManualCloseSide = useCallback((side: MartingaleSide) => {
+    schedulePendingOrRunNow({ kind: 'CLOSE_SIDE', side });
+  }, [schedulePendingOrRunNow]);
+
+  const handleClosePosition = useCallback((posId: string) => {
+    schedulePendingOrRunNow({ kind: 'CLOSE_ONE', posId });
+  }, [schedulePendingOrRunNow]);
+
+  const handleReset = useCallback(() => {
+    for (const t of pendingTimersRef.current.values()) clearTimeout(t);
+    pendingTimersRef.current.clear();
+    pendingExecsRef.current = [];
+    setPendingExecCount(0);
+    setPendingOrders([]);
+    pendingOrdersRef.current = [];
+    setPositionSlTp({});
+    positionSlTpRef.current = {};
+    isVisualOrderActiveRef.current = false;
+    setIsVisualOrderActive(false);
+    setPlannedTrade(null);
+    setControlledEntryPrice(null);
+    setControlledSlPrice(null);
+    setControlledTpPrice(null);
+    editingPendingOrderIdRef.current = null;
+    originalPendingOrderRef.current = null;
+    lastSyncedPosMapRef.current.clear();
+    skipDbDiffRef.current = true;
+    const freshSpec = getAccountSpec(configRef.current);
+    setSimState((prev) => createInitialMartingaleState(configRef.current, prev.lastBid, prev.lastCandleTime));
+    if (dbAccountId && !isReplayActiveRef.current) {
+      void apiFetch(apiUrl('/live-terminal/account/reset'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: dbAccountId, initialBalance: freshSpec.initialBalance, clearTrades: false }),
+      }).catch(() => {});
+    }
+  }, [dbAccountId]);
+
+  const handleSyncToDashboard = useCallback(async () => {
+    if (!dbAccountId || isReplayActiveRef.current) return;
+    setIsSyncingDashboard(true);
+    try {
+      const cfg = configRef.current;
+      const res = await apiFetch(apiUrl('/live-terminal/sync-to-dashboard'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: dbAccountId,
+          usdIdrRate: (cfg.usdIdrBid + cfg.usdIdrAsk) / 2,
+          idcPerIdr: cfg.idcPerIdr,
+          symbol: selectedSymbol || 'BTCUSDc',
+          timeframe,
+        }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.journalSessionId) {
+          navigate(`/dashboard?sessionId=${encodeURIComponent(json.journalSessionId)}`);
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      setIsSyncingDashboard(false);
+    }
+  }, [dbAccountId, selectedSymbol, timeframe, navigate]);
+
+  const copyText = (key: string, val: string) => {
+    navigator.clipboard?.writeText(val).catch(() => {});
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  // ── Isolated Live Data Backtest / Replay Engine (Zero SQLite Side Effects) ──
+  const applyReplaySimTick = useCallback(
+    (bid: number, ask: number, spreadPoints: number, timeMs: number) => {
+      const meta = replayMetaRef.current;
+      const effectiveCfg: MartingaleConfig = {
+        ...configRef.current,
+        ...(useBrokerSpreadRef.current ? { spreadPoints, pointSize: meta.pointSize } : {}),
+      };
+      const effectiveAsk = useBrokerSpreadRef.current
+        ? ask
+        : bid + effectiveCfg.spreadPoints * effectiveCfg.pointSize;
+
+      const sym = replaySymbolRef.current || selectedSymbol || 'BTCUSDc';
+      const q: LiveQuote = {
+        symbol: sym,
+        bid,
+        ask: effectiveAsk,
+        spreadPoints: effectiveCfg.spreadPoints,
+        pointSize: meta.pointSize,
+        digits: meta.digits,
+        contractSize: meta.contractSize,
+        currencyProfit: 'USD',
+        volume: 1,
+        timeMs,
+        receivedAt: Date.now(),
+        source: replaySourceRef.current,
+      };
+      liveQuoteRef.current = q;
+      lastReceivedAtRef.current = Date.now();
+      setLiveQuote(q);
+      setTickAgeMs(0);
+
+      // Evaluate pending Limit/Stop orders from OrderPanel
+      const triggeredPending: PendingOrderRecord[] = [];
+      if (pendingOrdersRef.current.length > 0) {
+        const remaining: PendingOrderRecord[] = [];
+        for (const po of pendingOrdersRef.current) {
+          const hit =
+            (po.orderType === 'BUY_LIMIT' && effectiveAsk <= po.entryPrice) ||
+            (po.orderType === 'BUY_STOP' && effectiveAsk >= po.entryPrice) ||
+            (po.orderType === 'SELL_LIMIT' && bid >= po.entryPrice) ||
+            (po.orderType === 'SELL_STOP' && bid <= po.entryPrice);
+          if (hit) triggeredPending.push(po);
+          else remaining.push(po);
+        }
+        if (triggeredPending.length > 0) {
+          pendingOrdersRef.current = remaining;
+          setPendingOrders(remaining);
+        }
+      }
+
+      const pendingFills = triggeredPending.map((po) => ({
+        po,
+        id: `rp_${posSeqRef.current++}`,
+      }));
+      if (pendingFills.length > 0) {
+        const slTpPatch: Record<string, { slPrice: number | null; tpPrice: number | null }> = {};
+        for (const fill of pendingFills) {
+          slTpPatch[fill.id] = {
+            slPrice: fill.po.slPrice > 0 ? fill.po.slPrice : null,
+            tpPrice: fill.po.tpPrice > 0 ? fill.po.tpPrice : null,
+          };
+        }
+        positionSlTpRef.current = { ...positionSlTpRef.current, ...slTpPatch };
+        setPositionSlTp({ ...positionSlTpRef.current });
+      }
+
+      const isoTime = new Date(timeMs).toISOString();
+      setSimState((prev) => {
+        let next = stepMartingaleTick(prev, bid, effectiveAsk, timeMs, effectiveCfg);
+        for (const fill of pendingFills) {
+          const side: MartingaleSide = fill.po.side === 'LONG' ? 'BUY' : 'SELL';
+          const fillPrice =
+            fill.po.orderType === 'BUY_LIMIT' || fill.po.orderType === 'SELL_LIMIT'
+              ? fill.po.entryPrice
+              : applySlippage(side, true, side === 'BUY' ? effectiveAsk : bid, effectiveCfg.slippagePoints, effectiveCfg.pointSize);
+          const pos: MartingalePosition = {
+            id: fill.id,
+            side,
+            lot: fill.po.volume,
+            openPrice: fillPrice,
+            openTime: isoTime,
+            layer: 1,
+            marginAccount: calcPositionMargin(fillPrice, fill.po.volume, effectiveCfg),
+            entryKind: 'SEED',
+          };
+          next = {
+            ...next,
+            positions: [...next.positions, pos],
+            seq: next.seq + 1,
+            statusNote: `Replay Fill ${fill.po.orderType.replace('_', ' ')} ${fill.po.volume.toFixed(2)}L @ ${fillPrice.toFixed(meta.digits)}`,
+          };
+        }
+        for (const p of [...next.positions]) {
+          const sltp = positionSlTpRef.current[p.id];
+          if (!sltp) continue;
+          const hitSl = Boolean(
+            sltp.slPrice && sltp.slPrice > 0 && ((p.side === 'BUY' && bid <= sltp.slPrice) || (p.side === 'SELL' && effectiveAsk >= sltp.slPrice)),
+          );
+          const hitTp = Boolean(
+            sltp.tpPrice && sltp.tpPrice > 0 && ((p.side === 'BUY' && bid >= sltp.tpPrice) || (p.side === 'SELL' && effectiveAsk <= sltp.tpPrice)),
+          );
+          if (hitSl || hitTp) {
+            const rawExit = hitSl ? sltp.slPrice! : sltp.tpPrice!;
+            const exitPrice = hitSl
+              ? applySlippage(p.side, false, rawExit, effectiveCfg.slippagePoints, effectiveCfg.pointSize)
+              : rawExit;
+            const pnl = calcPositionPnl(p.side, p.openPrice, exitPrice, p.lot, effectiveCfg);
+            const rec: MartingaleCycleRecord = {
+              id: `rh_${next.seq}_${p.id}`,
+              side: p.side,
+              layers: 1,
+              totalLot: p.lot,
+              avgEntry: p.openPrice,
+              exitPrice,
+              openTime: p.openTime,
+              closeTime: isoTime,
+              pnlAccount: pnl.pnlAccount,
+              pnlIdr: pnl.pnlIdr,
+              pnlUsd: pnl.pnlUsd,
+              maxDrawdownAccount: Math.min(0, pnl.pnlAccount),
+              reason: hitSl ? 'SL' : 'TP',
+            };
+            next = {
+              ...next,
+              balance: next.balance + pnl.pnlAccount,
+              positions: next.positions.filter((x) => x.id !== p.id),
+              history: [rec, ...next.history].slice(0, 200),
+              seq: next.seq + 1,
+              statusNote: `${p.side} hit ${hitSl ? 'SL' : 'TP'} @ ${exitPrice.toFixed(meta.digits)}`,
+            };
+          }
+        }
+        return next;
+      });
+    },
+    [selectedSymbol],
+  );
+
+  const buildBarsForTickCursor = useCallback((tickIdx: number): LiveBar[] => {
+    const tf = replayTimeframeRef.current;
+    const tfSecMap: Record<LiveTimeframe, number> = {
+      M1: 60,
+      M5: 300,
+      M15: 900,
+      M30: 1800,
+      H1: 3600,
+      H4: 14400,
+      D1: 86400,
+    };
+    const tfSec = tfSecMap[tf] || 60;
+    const ticks = replayTicksRef.current;
+    const targetTick = ticks[tickIdx];
+    if (!targetTick) return replayBarsRef.current.map((b) => ({ ...b }));
+    const targetSec = Math.floor(targetTick.timeMs / 1000);
+    const out: LiveBar[] = [];
+    for (const b of replayBarsRef.current) {
+      if (b.time + tfSec <= targetSec) {
+        out.push({ ...b });
+      }
+    }
+    const startBucket = Math.floor(targetSec / tfSec) * tfSec;
+    const firstTickStartMs = ticks[0]?.timeMs ?? 0;
+    // Replay forming ticks in the current bucket (and any ticks after last bar)
+    const buckets = new Map<number, LiveBar>();
+    const scanStart = Math.max(0, tickIdx - 600);
+    for (let i = scanStart; i <= tickIdx; i++) {
+      const tk = ticks[i];
+      if (!tk || tk.timeMs < firstTickStartMs) continue;
+      const bSec = Math.floor(Math.floor(tk.timeMs / 1000) / tfSec) * tfSec;
+      if (bSec < startBucket && out.some((x) => x.time === bSec)) continue;
+      const ex = buckets.get(bSec);
+      if (!ex) {
+        buckets.set(bSec, { time: bSec, open: tk.bid, high: tk.bid, low: tk.bid, close: tk.bid, volume: 1 });
+      } else {
+        if (tk.bid > ex.high) ex.high = tk.bid;
+        if (tk.bid < ex.low) ex.low = tk.bid;
+        ex.close = tk.bid;
+        ex.volume += 1;
+      }
+    }
+    for (const kb of Array.from(buckets.values()).sort((a, b) => a.time - b.time)) {
+      const last = out[out.length - 1];
+      if (!last || kb.time > last.time) out.push(kb);
+      else if (kb.time === last.time) out[out.length - 1] = kb;
+    }
+    return out.slice(-250000);
+  }, []);
+
+  const stepReplayTo = useCallback(
+    (nextIdxRaw: number, allowSimExecution: boolean) => {
+      replayMicroIdxRef.current = 0;
+      replayMicroPathRef.current = [];
+      replayMicroBarIdxRef.current = -1;
+      const mode = replayModeRef.current;
+      const listLen = mode === 'tick' ? replayTicksRef.current.length : replayBarsRef.current.length;
+      if (listLen === 0) return;
+      const prevIdx = replayCursorRef.current;
+      const targetIdx = Math.max(0, Math.min(listLen - 1, nextIdxRaw));
+      const meta = replayMetaRef.current;
+
+      if (mode === 'tick') {
+        const ticks = replayTicksRef.current;
+        if (allowSimExecution && targetIdx > prevIdx && targetIdx - prevIdx <= 40) {
+          for (let i = prevIdx + 1; i <= targetIdx; i++) {
+            const tk = ticks[i];
+            applyReplaySimTick(tk.bid, tk.ask, tk.spreadPoints || meta.spreadPoints, tk.timeMs);
+          }
+        } else {
+          const tk = ticks[targetIdx];
+          if (tk) {
+            applyReplaySimTick(tk.bid, tk.ask, tk.spreadPoints || meta.spreadPoints, tk.timeMs);
+          }
+        }
+        const visBars = buildBarsForTickCursor(targetIdx);
+        barsRef.current = visBars;
+        setCandles(visBars.map(toChartCandle));
+        setReplayCursor(targetIdx);
+        replayCursorRef.current = targetIdx;
+        setReplayCurrentTimeMs(ticks[targetIdx]?.timeMs ?? 0);
+      } else {
+        const bars = replayBarsRef.current;
+        const bar = bars[targetIdx];
+        if (!bar) return;
+        const spreadPrice = meta.spreadPoints * meta.pointSize;
+        if (allowSimExecution && targetIdx === prevIdx + 1) {
+          // Synthesize 4 realistic intrabar ticks (O -> L/H -> H/L -> C) for accurate LIMIT/STOP/Grid fills
+          const isBull = bar.close >= bar.open;
+          const seq = isBull
+            ? [bar.open, bar.low, bar.high, bar.close]
+            : [bar.open, bar.high, bar.low, bar.close];
+          const baseMs = bar.time * 1000;
+          seq.forEach((px, idx) => {
+            applyReplaySimTick(px, px + spreadPrice, meta.spreadPoints, baseMs + idx * 14_000);
+          });
+        } else {
+          applyReplaySimTick(bar.close, bar.close + spreadPrice, meta.spreadPoints, bar.time * 1000);
+        }
+        const slice = bars.slice(Math.max(0, targetIdx - 249999), targetIdx + 1);
+        barsRef.current = slice;
+        setCandles(slice.map(toChartCandle));
+        setReplayCursor(targetIdx);
+        replayCursorRef.current = targetIdx;
+        setReplayCurrentTimeMs(bar.time * 1000);
+      }
+    },
+    [applyReplaySimTick, buildBarsForTickCursor],
+  );
+
+  // Smooth tick-by-tick step inside synthetic candle playback (used when replayMode === 'bar' && replayPlaybackStyle === 'tick')
+  const stepReplaySmoothTick = useCallback((): boolean => {
+    const bars = replayBarsRef.current;
+    const meta = replayMetaRef.current;
+    if (bars.length === 0) return false;
+    const curIdx = replayCursorRef.current;
+    const nextBarIdx = curIdx + 1;
+    if (replayMicroBarIdxRef.current !== nextBarIdx) {
+      if (nextBarIdx >= bars.length) return false;
+      const nextBar = bars[nextBarIdx];
+      replayMicroBarIdxRef.current = nextBarIdx;
+      replayMicroPathRef.current = buildSyntheticCandlePath(nextBar, 16, meta.digits);
+      replayMicroIdxRef.current = 0;
+    }
+    const bar = bars[replayMicroBarIdxRef.current];
+    const path = replayMicroPathRef.current;
+    const step = replayMicroIdxRef.current;
+    const price = path[step];
+    if (!bar || price === undefined) return false;
+
+    const spreadPrice = meta.spreadPoints * meta.pointSize;
+    const progressRatio = (step + 1) / path.length;
+    const tfSecMap: Record<LiveTimeframe, number> = {
+      M1: 60,
+      M5: 300,
+      M15: 900,
+      M30: 1800,
+      H1: 3600,
+      H4: 14400,
+      D1: 86400,
+    };
+    const tfSec = tfSecMap[replayTimeframeRef.current] || 60;
+    const tickTimeMs = bar.time * 1000 + Math.round(progressRatio * (tfSec * 1000 - 1000));
+    applyReplaySimTick(price, price + spreadPrice, meta.spreadPoints, tickTimeMs);
+
+    // Build forming candle OHLC up to this micro-tick
+    let hi = bar.open;
+    let lo = bar.open;
+    for (let i = 0; i <= step; i++) {
+      const p = path[i];
+      if (p > hi) hi = p;
+      if (p < lo) lo = p;
+    }
+    const formingBar: LiveBar = {
+      time: bar.time,
+      open: bar.open,
+      high: hi,
+      low: lo,
+      close: price,
+      volume: Math.max(1, Math.round((bar.volume || 16) * progressRatio)),
+    };
+
+    const existing = barsRef.current;
+    const last = existing[existing.length - 1];
+    let updated: LiveBar[];
+    if (last && last.time === formingBar.time) {
+      updated = existing.slice();
+      updated[updated.length - 1] = formingBar;
+    } else {
+      updated = [...existing, formingBar];
+      if (updated.length > 250000) updated.shift();
+    }
+    barsRef.current = updated;
+    setCandles(updated.map(toChartCandle));
+    setReplayCurrentTimeMs(tickTimeMs);
+
+    if (step + 1 >= path.length) {
+      replayMicroBarIdxRef.current = -1;
+      replayMicroPathRef.current = [];
+      replayMicroIdxRef.current = 0;
+      replayCursorRef.current = nextBarIdx;
+      setReplayCursor(nextBarIdx);
+    } else {
+      replayMicroIdxRef.current = step + 1;
+    }
+    return true;
+  }, [applyReplaySimTick]);
+
+  const handleStartLiveBacktest = useCallback(
+    (payload: StartLiveBacktestPayload) => {
+      // Snapshot current live state once so Exit restores identically with zero DB loss
+      if (!isReplayActiveRef.current) {
+        liveSnapshotRef.current = {
+          selectedSymbol,
+          timeframe,
+          simState,
+          pendingOrders: pendingOrdersRef.current,
+          positionSlTp: positionSlTpRef.current,
+          bars: [...barsRef.current],
+          candles: [...candles],
+          liveQuote: liveQuoteRef.current,
+          followLive,
+          brokerSpec: configRef.current.brokerSpec,
+        };
+      }
+      for (const t of pendingTimersRef.current.values()) clearTimeout(t);
+      pendingTimersRef.current.clear();
+      pendingExecsRef.current = [];
+      setPendingExecCount(0);
+
+      replayBarsRef.current = payload.bars;
+      replayTicksRef.current = payload.ticks;
+      replayMetaRef.current = {
+        digits: payload.digits,
+        pointSize: payload.pointSize,
+        contractSize: payload.contractSize,
+        spreadPoints: payload.spreadPoints,
+      };
+      replayModeRef.current = payload.mode;
+      replayMicroIdxRef.current = 0;
+      replayMicroPathRef.current = [];
+      replayMicroBarIdxRef.current = -1;
+      replaySymbolRef.current = payload.symbol;
+      replayTimeframeRef.current = payload.timeframe;
+      replaySourceRef.current = payload.source;
+      const total = payload.mode === 'tick' ? payload.ticks.length : payload.bars.length;
+      const startIdx = Math.max(0, Math.min(Math.max(0, total - 1), payload.startIndex));
+      replayCursorRef.current = startIdx;
+
+      skipDbDiffRef.current = true;
+      isReplayActiveRef.current = true;
+      setIsReplayActive(true);
+      setReplayPlaying(false);
+      setReplayMode(payload.mode);
+      setReplaySource(payload.source);
+      setReplaySymbol(payload.symbol);
+      setReplayTimeframe(payload.timeframe);
+      setReplayTotal(total);
+      setReplayCursor(startIdx);
+      setShowBacktestModal(false);
+      setFollowLive(true);
+      setPendingOrders([]);
+      pendingOrdersRef.current = [];
+      setPositionSlTp({});
+      positionSlTpRef.current = {};
+      isVisualOrderActiveRef.current = false;
+      setIsVisualOrderActive(false);
+      setPlannedTrade(null);
+
+      const endMs =
+        payload.mode === 'tick'
+          ? payload.ticks[payload.ticks.length - 1]?.timeMs ?? 0
+          : (payload.bars[payload.bars.length - 1]?.time ?? 0) * 1000;
+      setReplayEndTimeMs(endMs);
+
+      const initPrice =
+        payload.mode === 'tick'
+          ? payload.ticks[startIdx]?.bid ?? 0
+          : payload.bars[startIdx]?.close ?? 0;
+      const initTimeMs =
+        payload.mode === 'tick'
+          ? payload.ticks[startIdx]?.timeMs ?? Date.now()
+          : (payload.bars[startIdx]?.time ?? Math.floor(Date.now() / 1000)) * 1000;
+
+      setConfig((prev) => ({
+        ...prev,
+        spreadPoints: payload.spreadPoints || prev.spreadPoints,
+        pointSize: payload.pointSize || prev.pointSize,
+      }));
+      setSimState(createInitialMartingaleState(configRef.current, initPrice, new Date(initTimeMs).toISOString()));
+      lastToastedHistIdRef.current = null;
+      setSavedLiveBacktestSessionId(null);
+      setReplayCurrentTimeMs(initTimeMs);
+
+      if (payload.mode === 'tick') {
+        const tk = payload.ticks[startIdx];
+        if (tk) {
+          const vis = buildBarsForTickCursor(startIdx);
+          barsRef.current = vis;
+          setCandles(vis.map(toChartCandle));
+          applyReplaySimTick(tk.bid, tk.ask, tk.spreadPoints || payload.spreadPoints, tk.timeMs);
+        }
+      } else {
+        const slice = payload.bars.slice(Math.max(0, startIdx - 249999), startIdx + 1);
+        barsRef.current = slice;
+        setCandles(slice.map(toChartCandle));
+        const b = payload.bars[startIdx];
+        if (b) {
+          const sp = payload.spreadPoints * payload.pointSize;
+          applyReplaySimTick(b.close, b.close + sp, payload.spreadPoints, b.time * 1000);
+        }
+      }
+
+      pushToast({
+        kind: 'INFO',
+        symbol: payload.symbol,
+        title: `Backtest ${payload.mode === 'tick' ? 'Tick Real' : 'Candle'} Aktif`,
+        message: 'Mode terisolasi — tidak mengubah saldo / trade Live SQLite.',
+      });
+    },
+    [selectedSymbol, timeframe, simState, candles, followLive, buildBarsForTickCursor, applyReplaySimTick, pushToast],
+  );
+
+  const handleExitLiveBacktest = useCallback(() => {
+    setReplayPlaying(false);
+    isReplayActiveRef.current = false;
+    setIsReplayActive(false);
+    const snap = liveSnapshotRef.current;
+    liveSnapshotRef.current = null;
+    if (snap) {
+      skipDbDiffRef.current = true;
+      setSelectedSymbol(snap.selectedSymbol);
+      setTimeframe(snap.timeframe);
+      setSimState(snap.simState);
+      lastToastedHistIdRef.current = snap.simState.history[0]?.id ?? null;
+      setSavedLiveBacktestSessionId(null);
+      pendingOrdersRef.current = snap.pendingOrders;
+      setPendingOrders(snap.pendingOrders);
+      positionSlTpRef.current = snap.positionSlTp;
+      setPositionSlTp(snap.positionSlTp);
+      barsRef.current = snap.bars;
+      setCandles(snap.candles);
+      liveQuoteRef.current = snap.liveQuote;
+      setLiveQuote(snap.liveQuote);
+      setFollowLive(snap.followLive);
+      setConfig((prev) => ({ ...prev, brokerSpec: snap.brokerSpec }));
+    }
+    isVisualOrderActiveRef.current = false;
+    setIsVisualOrderActive(false);
+    setPlannedTrade(null);
+    pushToast({ kind: 'INFO', symbol: snap?.selectedSymbol || selectedSymbol, title: 'Kembali ke Mode LIVE', message: 'State & saldo akun Live dipulihkan utuh.' });
+  }, [selectedSymbol, pushToast]);
+
+  // Double-tap / double-click candle on chart -> start (or jump inside) isolated live backtest directly at that candle
+  const handleDoubleTapReplayStart = useCallback(
+    async (time: Date) => {
+      const targetSec = Math.floor(time.getTime() / 1000);
+      if (isReplayActiveRef.current) {
+        if (replayModeRef.current === 'bar') {
+          const bars = replayBarsRef.current;
+          let idx = bars.length - 1;
+          for (let i = 0; i < bars.length; i++) {
+            if (bars[i].time <= targetSec) idx = i;
+            else break;
+          }
+          setReplayPlaying(false);
+          stepReplayTo(Math.max(0, idx), false);
+          pushToast({
+            kind: 'INFO',
+            symbol: replaySymbolRef.current,
+            title: 'Lompat ke Titik Replay',
+            message: `Posisi replay dipindahkan ke ${new Date(bars[idx].time * 1000).toLocaleString('id-ID')}.`,
+          });
+        } else {
+          const ticks = replayTicksRef.current;
+          const targetMs = targetSec * 1000;
+          let idx = ticks.length - 1;
+          for (let i = 0; i < ticks.length; i++) {
+            if (ticks[i].timeMs <= targetMs) idx = i;
+            else break;
+          }
+          setReplayPlaying(false);
+          stepReplayTo(Math.max(0, idx), false);
+        }
+        return;
+      }
+
+      const sym = selectedSymbol || 'BTCUSDc';
+      let bars: LiveBar[] = [];
+      let ticks: LiveReplayTick[] = [];
+      let digits = liveQuoteRef.current?.digits ?? 2;
+      let pointSize = liveQuoteRef.current?.pointSize ?? 0.01;
+      let contractSize = liveQuoteRef.current?.contractSize ?? 0.01;
+      let spreadPoints = liveQuoteRef.current?.spreadPoints ?? configRef.current.spreadPoints;
+      let source: 'mt5' | 'simulator' = liveQuoteRef.current?.source === 'simulator' ? 'simulator' : 'mt5';
+
+      try {
+        const res = await apiFetch(apiUrl(`/live-quotes/history/replay?symbol=${encodeURIComponent(sym)}&timeframe=${timeframe}`));
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.found && Array.isArray(json.bars) && json.bars.length > 0) {
+            bars = json.bars;
+            ticks = Array.isArray(json.ticks) ? json.ticks : [];
+            if (json.summary) {
+              digits = Number(json.summary.digits ?? digits);
+              pointSize = Number(json.summary.pointSize ?? pointSize);
+              contractSize = Number(json.summary.contractSize ?? contractSize);
+              spreadPoints = Number(json.summary.spreadPoints ?? spreadPoints);
+              source = json.summary.source === 'simulator' ? 'simulator' : 'mt5';
+            }
+          }
+        }
+      } catch {
+        // fallback to currently loaded bars in memory
+      }
+
+      if (bars.length === 0) {
+        bars = [...barsRef.current];
+      }
+      if (bars.length < 2) {
+        pushToast({
+          kind: 'INFO',
+          symbol: sym,
+          title: 'Data Belum Cukup',
+          message: 'Tunggu candle historis termuat terlebih dahulu sebelum memulai replay.',
+        });
+        return;
+      }
+
+      let startIdx = 0;
+      for (let i = 0; i < bars.length; i++) {
+        if (bars[i].time <= targetSec) startIdx = i;
+        else break;
+      }
+      setReplayPlaybackStyle('tick');
+      handleStartLiveBacktest({
+        symbol: sym,
+        timeframe,
+        source,
+        mode: 'bar',
+        startIndex: Math.max(0, startIdx),
+        digits,
+        pointSize,
+        contractSize,
+        spreadPoints,
+        bars,
+        ticks,
+      });
+    },
+    [selectedSymbol, timeframe, handleStartLiveBacktest, stepReplayTo, pushToast],
+  );
+
+  // Playback loop for isolated live backtest (smooth tick-by-tick or fast bar-by-bar)
+  useEffect(() => {
+    if (!isReplayActive || !replayPlaying) return;
+    const isSmoothSynthetic = replayMode === 'bar' && replayPlaybackStyle === 'tick';
+    const msTable: Record<1 | 2 | 5 | 10 | 25, number> =
+      replayMode === 'tick'
+        ? { 1: 420, 2: 200, 5: 85, 10: 40, 25: 18 }
+        : isSmoothSynthetic
+          ? { 1: 180, 2: 90, 5: 42, 10: 22, 25: 12 }
+          : { 1: 850, 2: 420, 5: 170, 10: 75, 25: 32 };
+    const timer = setInterval(() => {
+      const cur = replayCursorRef.current;
+      const maxLen = replayModeRef.current === 'tick' ? replayTicksRef.current.length : replayBarsRef.current.length;
+      if (isSmoothSynthetic) {
+        const progressed = stepReplaySmoothTick();
+        if (!progressed) {
+          setReplayPlaying(false);
+          pushToast({
+            kind: 'INFO',
+            symbol: replaySymbolRef.current,
+            title: 'Backtest Selesai',
+            message: 'Mencapai ujung candle terbaru yang tercatat.',
+          });
+        }
+        return;
+      }
+      if (cur >= maxLen - 1) {
+        setReplayPlaying(false);
+        pushToast({
+          kind: 'INFO',
+          symbol: replaySymbolRef.current,
+          title: 'Backtest Selesai',
+          message: 'Mencapai ujung tick / candle terbaru yang tercatat.',
+        });
+        return;
+      }
+      stepReplayTo(cur + 1, true);
+    }, msTable[replaySpeed]);
+    return () => clearInterval(timer);
+  }, [isReplayActive, replayPlaying, replaySpeed, replayMode, replayPlaybackStyle, stepReplayTo, stepReplaySmoothTick, pushToast]);
+
+  const handleSaveLiveBacktestToDashboard = useCallback(async () => {
+    if (!isReplayActiveRef.current || isSavingLiveBacktest) return;
+    setIsSavingLiveBacktest(true);
+    try {
+      const cfg = configRef.current;
+      const spec = getAccountSpec(cfg);
+      const initBal =
+        cfg.accountMode === 'EXNESS_IDC'
+          ? cfg.initialBalanceIdr * cfg.idcPerIdr
+          : cfg.accountMode === 'EXNESS_USC'
+            ? cfg.initialBalanceUsd * 100
+            : cfg.initialBalanceUsd;
+      const res = await apiFetch(apiUrl('/live-terminal/backtest-session/save'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: savedLiveBacktestSessionId,
+          symbol: replaySymbolRef.current || selectedSymbol || 'BTCUSDc',
+          timeframe: replayTimeframeRef.current || timeframe,
+          replayMode: replayModeRef.current === 'tick' || replayPlaybackStyleRef.current === 'tick' ? 'tick' : 'bar',
+          currency: spec.unit,
+          initialBalance: initBal,
+          usdIdrRate: (cfg.usdIdrBid + cfg.usdIdrAsk) / 2,
+          idcPerIdr: cfg.idcPerIdr,
+          broker: terminalMeta?.broker || 'Exness',
+          trades: simState.history,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json?.ok && json.sessionId) {
+        setSavedLiveBacktestSessionId(json.sessionId);
+        pushToast({
+          kind: 'INFO',
+          symbol: replaySymbolRef.current || selectedSymbol,
+          title: 'Backtest Tersimpan ke Dashboard',
+          message: `${json.savedTradesCount} trade disimpan terpisah (${json.sessionName}).`,
+        });
+        navigate(`/dashboard?sessionId=${encodeURIComponent(json.sessionId)}`);
+      } else {
+        pushToast({ kind: 'ERROR', title: 'Gagal Simpan', message: json?.error || 'Tidak bisa menyimpan sesi backtest.' });
+      }
+    } catch (e: any) {
+      pushToast({ kind: 'ERROR', title: 'Gagal Simpan', message: e?.message || 'Koneksi error.' });
+    } finally {
+      setIsSavingLiveBacktest(false);
+    }
+  }, [isSavingLiveBacktest, savedLiveBacktestSessionId, selectedSymbol, timeframe, terminalMeta?.broker, simState.history, pushToast, navigate]);
+
+  // Real-time SL/TP/Close Toast + Sound trigger for BOTH live forward test & isolated backtest
+  useEffect(() => {
+    const top = simState.history[0];
+    if (lastToastedHistIdRef.current === undefined) {
+      lastToastedHistIdRef.current = top?.id ?? null;
+      return;
+    }
+    if (!top || top.id === lastToastedHistIdRef.current) return;
+    lastToastedHistIdRef.current = top.id;
+    const isSl = top.reason === 'SL' || top.reason === 'STOP_OUT' || top.reason === 'DD_STOP';
+    const isTp = top.reason === 'TP' || (top.pnlAccount > 0 && top.reason !== 'MANUAL');
+    const kind = isSl ? 'SL' : isTp ? 'TP' : 'CLOSE';
+    const unit = getAccountSpec(configRef.current).unit;
+    const sign = top.pnlAccount >= 0 ? '+' : '';
+    pushToast({
+      kind,
+      symbol: isReplayActiveRef.current ? replaySymbolRef.current : selectedSymbol,
+      side: top.side,
+      amount: Number.isFinite(top.pnlUsd) ? top.pnlUsd : 0,
+      message: `${top.side} ${top.layers}L (${top.reason}) • ${sign}${formatAccountNumber(top.pnlAccount, 0)} ${unit}`,
+    });
+  }, [simState.history, selectedSymbol, pushToast]);
+
+  // MCP Chart Bridge: publish live chart state & execute incoming MCP commands directly on chart
+  useEffect(() => {
+    if (!mcpEnabled) return;
+    const pushState = () => {
+      const sym = isReplayActiveRef.current ? replaySymbolRef.current : selectedSymbol;
+      if (!sym) return;
+      const q = liveQuoteRef.current;
+      const m = computeMetrics(simState, configRef.current);
+      void apiFetch(apiUrl('/chart-bridge/state'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          route: 'live-terminal',
+          symbol: sym,
+          timeframe: isReplayActiveRef.current ? replayTimeframeRef.current : timeframe,
+          mode: isReplayActiveRef.current ? 'live-backtest' : 'live',
+          bid: q?.bid || m.bid || 0,
+          ask: q?.ask || m.ask || 0,
+          spreadPoints: configRef.current.spreadPoints,
+          balance: m.balance,
+          equity: m.equity,
+          floatingPnl: m.floatingPnlAccount,
+          currency: m.unit,
+          isPlaying: replayPlaying,
+          openPositions: simState.positions.map((p) => {
+            const sltp = positionSlTpRef.current[p.id];
+            return {
+              id: p.id,
+              side: p.side,
+              lot: p.lot,
+              entryPrice: p.openPrice,
+              slPrice: sltp?.slPrice ?? null,
+              tpPrice: sltp?.tpPrice ?? null,
+            };
+          }),
+          pendingOrders: pendingOrdersRef.current.map((po) => ({
+            id: po.id,
+            orderType: po.orderType,
+            side: po.side,
+            entryPrice: po.entryPrice,
+            slPrice: po.slPrice,
+            tpPrice: po.tpPrice,
+            volume: po.volume,
+          })),
+          drawings: drawingsRef.current.slice(-100),
+          candles: barsRef.current.slice(-60),
+        }),
+      }).catch(() => {});
+    };
+
+    pushState();
+    const stateTimer = setInterval(pushState, 1600);
+    return () => clearInterval(stateTimer);
+  }, [mcpEnabled, selectedSymbol, timeframe, simState, replayPlaying]);
+
+  useEffect(() => {
+    if (!mcpEnabled) return;
+    let busy = false;
+    const pollCmds = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const res = await apiFetch(apiUrl('/chart-bridge/commands/pending'));
+        if (!res.ok) return;
+        const json = await res.json();
+        const cmds: Array<{ id: string; type: string; payload: any }> = Array.isArray(json?.commands) ? json.commands : [];
+        for (const cmd of cmds) {
+          let ok = true;
+          let result: any = null;
+          let errMsg: string | undefined;
+          try {
+            const p = cmd.payload || {};
+            if (cmd.type === 'ADD_DRAWING') {
+              const normType = normalizeMcpDrawingType(p.type);
+              const list = barsRef.current;
+              const lastMs = list.length > 0 ? list[list.length - 1].time * 1000 : Date.now();
+              const prevMs = list.length > 1 ? list[list.length - 2].time * 1000 : lastMs - 60_000;
+              const stepMs = Math.max(60_000, lastMs - prevMs);
+              const refPx = liveQuoteRef.current?.bid || (list[list.length - 1]?.close ?? 0);
+              const newItem: DrawingItem = {
+                id: `mcp_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                type: normType,
+                startTime: p.startTime ?? (lastMs - stepMs * 10),
+                endTime: p.endTime ?? (lastMs + stepMs * 12),
+                startPrice: p.startPrice ?? p.price ?? refPx,
+                endPrice: p.endPrice ?? p.tpPrice ?? p.price ?? refPx,
+                price: p.price ?? p.startPrice ?? refPx,
+                slPrice: p.slPrice,
+                tpPrice: p.tpPrice,
+                color: p.color || (normType === 'short_position' ? '#DC2626' : '#059669'),
+                lockRR: Boolean(p.slPrice && p.tpPrice),
+              };
+              handleDrawingsChange([...drawingsRef.current, newItem]);
+              playTradeSound('AI');
+              result = { id: newItem.id, type: normType };
+            } else if (cmd.type === 'DELETE_DRAWING') {
+              handleDrawingsChange(drawingsRef.current.filter((d) => d.id !== p.id));
+              result = { deleted: p.id };
+            } else if (cmd.type === 'CLEAR_DRAWINGS') {
+              handleDrawingsChange([]);
+              result = { cleared: true };
+            } else if (cmd.type === 'APPLY_PLAN') {
+              handleApplyAiSignal({
+                action: p.side === 'SHORT' ? 'SELL' : 'BUY',
+                orderType: p.orderType || 'MARKET',
+                confidence: 80,
+                setupName: 'MCP Plan',
+                reasoning: p.reasoning || 'Applied via MCP',
+                entryPrice: Number(p.entryPrice || 0) || null,
+                slPrice: Number(p.slPrice || 0) || null,
+                tpPrice: Number(p.tpPrice || 0) || null,
+                plannedRR: null,
+                riskPercent: null,
+                slDistancePips: null,
+              });
+              result = { applied: true };
+            } else if (cmd.type === 'EXECUTE_ORDER') {
+              const side: TradeSide = p.side === 'SHORT' ? 'SHORT' : 'LONG';
+              const ot = String(p.orderType || 'MARKET').toUpperCase();
+              const px = Number(p.entryPrice || 0) || (side === 'LONG' ? liveQuoteRef.current?.ask || 0 : liveQuoteRef.current?.bid || 0);
+              const vol = Math.max(0.01, Number(p.volume || 0.01));
+              if (ot === 'MARKET') {
+                handleOrderPanelOpenTrade({
+                  side,
+                  entryPrice: px,
+                  slPrice: Number(p.slPrice || 0),
+                  tpPrice: Number(p.tpPrice || 0),
+                  volume: vol,
+                  riskAmount: 0,
+                });
+              } else {
+                handleOrderPanelPlacePending({
+                  orderType: ot as OrderExecutionType,
+                  side,
+                  entryPrice: px,
+                  slPrice: Number(p.slPrice || 0),
+                  tpPrice: Number(p.tpPrice || 0),
+                  volume: vol,
+                  riskAmount: 0,
+                });
+              }
+              result = { executed: ot, side, price: px, volume: vol };
+            } else if (cmd.type === 'SET_SYMBOL_TF') {
+              if (p.symbol && !isReplayActiveRef.current) setSelectedSymbol(String(p.symbol));
+              if (p.timeframe && TIMEFRAMES.includes(String(p.timeframe).toUpperCase() as LiveTimeframe)) {
+                setTimeframe(String(p.timeframe).toUpperCase() as LiveTimeframe);
+              }
+              result = { symbol: p.symbol, timeframe: p.timeframe };
+            } else if (cmd.type === 'CONTROL_REPLAY') {
+              const act = String(p.action || '');
+              if (act === 'play') setReplayPlaying(true);
+              else if (act === 'pause') setReplayPlaying(false);
+              else if (act === 'mode_tick') setReplayPlaybackStyle('tick');
+              else if (act === 'mode_bar') setReplayPlaybackStyle('bar');
+              else if (act === 'step' && isReplayActiveRef.current) {
+                if (replayModeRef.current === 'bar' && replayPlaybackStyleRef.current === 'tick') {
+                  stepReplaySmoothTick();
+                } else {
+                  stepReplayTo(replayCursorRef.current + 1, true);
+                }
+              }
+              result = { action: act };
+            } else if (cmd.type === 'NOTIFY') {
+              pushToast({
+                kind: (p.kind as any) || 'INFO',
+                symbol: selectedSymbol,
+                title: String(p.title || 'MCP Agent'),
+                message: String(p.message || ''),
+              });
+              result = { notified: true };
+            }
+          } catch (e: any) {
+            ok = false;
+            errMsg = e?.message || String(e);
+          }
+          await apiFetch(apiUrl(`/chart-bridge/commands/${encodeURIComponent(cmd.id)}/ack`), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ok, result, error: errMsg }),
+          }).catch(() => {});
+        }
+      } catch {
+        // ignore transient poll error
+      } finally {
+        busy = false;
+      }
+    };
+    const timer = setInterval(() => void pollCmds(), 750);
+    return () => clearInterval(timer);
+  }, [
+    mcpEnabled,
+    selectedSymbol,
+    handleDrawingsChange,
+    handleApplyAiSignal,
+    handleOrderPanelOpenTrade,
+    handleOrderPanelPlacePending,
+    stepReplaySmoothTick,
+    stepReplayTo,
+    pushToast,
+  ]);
+
+  useEffect(() => {
+    if (!isAiCopilotOpen) return;
+    const loadStatus = () => {
+      void apiFetch(apiUrl('/chart-bridge/status'))
+        .then((r) => r.json())
+        .then((json) => {
+          if (json?.ok) setMcpStatus(json);
+        })
+        .catch(() => {});
+    };
+    loadStatus();
+    const t = setInterval(loadStatus, 3000);
+    return () => clearInterval(t);
+  }, [isAiCopilotOpen]);
+
+  // Replay keyboard shortcuts (Space play/pause, arrows step)
+  useEffect(() => {
+    if (!isReplayActive) return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setReplayPlaying((p) => !p);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setReplayPlaying(false);
+        if (replayModeRef.current === 'bar' && replayPlaybackStyleRef.current === 'tick') {
+          stepReplaySmoothTick();
+        } else {
+          stepReplayTo(replayCursorRef.current + 1, true);
+        }
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setReplayPlaying(false);
+        stepReplayTo(replayCursorRef.current - 1, false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isReplayActive, stepReplayTo, stepReplaySmoothTick]);
+
+  const handlePullFullHistory = useCallback(async (allTimeframes = false) => {
+    const sym = isReplayActiveRef.current ? replaySymbolRef.current : selectedSymbol;
+    if (!sym) return;
+    lastPullReqRef.current = Date.now();
+    setHideDownloadCard(false);
+    setHistoryProgress((prev) => ({
+      symbol: sym,
+      timeframe,
+      state: 'queued',
+      loadedBars: prev?.loadedBars ?? barsRef.current.length,
+      targetBars: prev?.targetBars || 250000,
+      startedAt: Date.now(),
+      startBars: barsRef.current.length,
+      updatedAt: Date.now(),
+    }));
+    try {
+      const res = await apiFetch(apiUrl('/live-quotes/history/pull'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: sym, timeframe, allTimeframes }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const progList: HistoryProgressSnapshot[] = Array.isArray(json?.progress) ? json.progress : [];
+        if (progList.length > 0) {
+          setAllHistoryProgress((prev) => {
+            const next = { ...prev };
+            for (const p of progList) {
+              if (p.timeframe) next[p.timeframe] = p;
+            }
+            return next;
+          });
+        }
+        const first = progList.find((p) => p.timeframe === timeframe) || progList[0] || null;
+        if (first) setHistoryProgress(first);
+        pushToast({
+          kind: 'INFO',
+          symbol: sym,
+          title: 'Mengunduh Riwayat Broker',
+          message: `Menarik data historis ${sym} ${allTimeframes ? 'semua TF' : timeframe} dari MT5 EA...`,
+        });
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, [selectedSymbol, timeframe, pushToast]);
+
+  const handleLoadOlderCandles = useCallback(async () => {
+    if (isReplayActiveRef.current || !selectedSymbol || loadingOlderRef.current) return;
+    const current = barsRef.current;
+    if (current.length === 0) return;
+    const oldest = current[0].time;
+    if (!hasMoreOlderRef.current) {
+      // Server reached oldest bar in RAM/disk — ask MT5 EA once (20s cooldown) to pull deeper history
+      if (Date.now() - lastPullReqRef.current > 20000) {
+        void handlePullFullHistory(false);
+      }
+      return;
+    }
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const res = await apiFetch(
+        apiUrl(`/live-quotes/history/older?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${timeframe}&beforeTime=${oldest}&limit=1500`),
+      );
+      if (!res.ok) return;
+      const json = await res.json();
+      const older: LiveBar[] = Array.isArray(json?.bars) ? json.bars : [];
+      setHasMoreOlder(Boolean(json?.hasMore));
+      if (typeof json?.totalBars === 'number') setTotalBrokerBars(json.totalBars);
+      if (older.length > 0) {
+        const mergedMap = new Map<number, LiveBar>();
+        for (const b of older) mergedMap.set(b.time, b);
+        for (const b of barsRef.current) mergedMap.set(b.time, b);
+        const merged = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time).slice(-250000);
+        barsRef.current = merged;
+        setCandles(merged.map(toChartCandle));
+      }
+    } catch {
+      // ignore
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [selectedSymbol, timeframe, handlePullFullHistory]);
+
+  // Clear stale download state when changing symbol/tf
+  useEffect(() => {
+    setHasMoreOlder(false);
+    setHistoryProgress(null);
+    setAllHistoryProgress({});
+    setHideDownloadCard(false);
+    setTotalBrokerBars(0);
+  }, [selectedSymbol, timeframe]);
+
+  // Poll download status smoothly as fallback over buffered proxies / Cloudflare tunnel
+  useEffect(() => {
+    const sym = isReplayActive ? replaySymbol : selectedSymbol;
+    if (!sym || !historyProgress) return;
+    if (historyProgress.state !== 'queued' && historyProgress.state !== 'downloading') return;
+    const timer = setInterval(() => {
+      void apiFetch(apiUrl(`/live-quotes/history/status?symbol=${encodeURIComponent(sym)}&timeframe=${timeframe}&all=1`))
+        .then((r) => r.json())
+        .then((json) => {
+          const allList: HistoryProgressSnapshot[] = Array.isArray(json?.allProgress) ? json.allProgress : [];
+          if (allList.length > 0) {
+            const map: Record<string, HistoryProgressSnapshot> = {};
+            for (const p of allList) {
+              if (p.timeframe) map[p.timeframe] = p;
+            }
+            setAllHistoryProgress(map);
+          }
+          const activeProg: HistoryProgressSnapshot | undefined =
+            allList.find((x) => x.state === 'downloading') ||
+            json?.progress ||
+            allList.find((x) => x.state === 'queued');
+          if (activeProg) {
+            setHistoryProgress(activeProg);
+            if (activeProg.timeframe === timeframe && typeof activeProg.loadedBars === 'number') {
+              setTotalBrokerBars(activeProg.loadedBars);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [selectedSymbol, replaySymbol, isReplayActive, timeframe, historyProgress?.state]);
+
+  // Auto-hide completed download card only after ALL queued TFs finish (6s grace)
+  const hasActiveQueue = useMemo(
+    () =>
+      Object.values(allHistoryProgress).some(
+        (p) => p.state === 'queued' || p.state === 'downloading',
+      ),
+    [allHistoryProgress],
+  );
+  useEffect(() => {
+    if (historyProgress?.state !== 'complete' || hasActiveQueue) return;
+    const t = setTimeout(() => setHideDownloadCard(true), 6000);
+    return () => clearTimeout(t);
+  }, [historyProgress?.state, historyProgress?.updatedAt, hasActiveQueue]);
+
+  const activeEntry = symbols.find((s) => s.symbol === selectedSymbol);
+  const isLiveMt5 = !isReplayActive && liveQuote?.source === 'mt5' && tickAgeMs <= 6000;
+  const isSimLive = !isReplayActive && liveQuote?.source === 'simulator' && tickAgeMs <= 6000;
+  const displaySymbol = isReplayActive ? (replaySymbol || 'BTCUSDc') : (selectedSymbol || 'BTCUSDc');
+  const formatReplayTs = (ms: number) => {
+    if (!ms || !Number.isFinite(ms)) return '—';
+    const d = new Date(ms);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}${replayMode === 'tick' || replayPlaybackStyle === 'tick' ? `:${pad(d.getSeconds())}` : ''}`;
+  };
+  const usdBalance = accountToUsd(metrics.balance, config);
+  const usdEquity = accountToUsd(metrics.equity, config);
+  const usdFloat = accountToUsd(metrics.floatingPnlAccount, config);
+
+  return (
+    <div className="fixed inset-0 flex flex-col h-[100dvh] max-h-[100dvh] w-full bg-[#FAF9F5] text-[#121212] overflow-hidden overscroll-none">
+      {/* 2-Row Responsive Toolbar */}
+      <header className="shrink-0 bg-white border-b-2 border-[#121212] z-30">
+        <div className="px-1.5 sm:px-3 py-1 sm:py-1.5 flex items-center justify-between gap-1 sm:gap-2">
+          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard')}
+              className="h-7 w-7 sm:h-8 sm:w-8 flex items-center justify-center bg-white border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] hover:bg-[#FFFDEB] cursor-pointer shrink-0"
+              title="Kembali ke Dashboard"
+              aria-label="Kembali ke Dashboard"
+            >
+              <ChevronLeft className="w-4 h-4 stroke-[2.5]" />
+            </button>
+            <div className="hidden sm:flex items-center gap-1.5 px-2 h-8 bg-[#121212] text-white font-mono text-[11px] font-black uppercase shrink-0">
+              <Activity className="w-3.5 h-3.5 text-[#089981]" />
+              <span>Live Terminal</span>
+            </div>
+            <BrokerSymbolPicker
+              selectedSymbol={selectedSymbol}
+              fallbackSymbols={symbols.map((s) => ({
+                symbol: s.symbol,
+                source: s.quote.source,
+                connected: s.connected,
+                spreadPoints: s.quote.spreadPoints,
+                digits: s.quote.digits,
+                bid: s.quote.bid,
+                ask: s.quote.ask,
+              }))}
+              catalogCount={catalogCount}
+              catalogUpdatedAt={catalogUpdatedAt}
+              brokerServer={terminalMeta?.server ?? null}
+              syncSignal={catalogSyncSignal}
+              onSelectSymbol={(sym, hint) => void handleSelectSymbol(sym, hint)}
+            />
+            <span
+              className={`inline-flex items-center gap-1 px-1.5 sm:px-2 h-7 sm:h-8 text-[9px] sm:text-[10px] font-mono font-black uppercase border-2 border-[#121212] shrink-0 whitespace-nowrap ${
+                isLiveMt5 ? 'bg-[#E7F9F0] text-[#059669]' : isSimLive ? 'bg-[#FEF3C7] text-[#B45309]' : 'bg-[#F3F4F6] text-[#525252]'
+              }`}
+            >
+              <Radio className={`w-3 h-3 shrink-0 ${isLiveMt5 || isSimLive ? 'animate-pulse' : ''}`} />
+              <span className="hidden md:inline">
+                {isLiveMt5 ? `MT5 LIVE • ${activeEntry?.ticksPerSec ?? 0} t/s` : isSimLive ? `SIM • ${activeEntry?.ticksPerSec ?? 0} t/s` : 'WAIT MT5'}
+              </span>
+              <span className="md:hidden">{isLiveMt5 ? 'LIVE' : isSimLive ? 'SIM' : 'WAIT'}</span>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            {terminalMeta?.broker && (
+              <span className="hidden xl:inline text-[10px] font-mono px-2 py-1 bg-[#FAF9F5] border border-[#121212] truncate max-w-[190px]">
+                {terminalMeta.broker}{terminalMeta.server ? ` (${terminalMeta.server})` : ''}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleToggleSimulator}
+              aria-label={simulatorRunning ? 'Stop Sim' : 'Test Feed'}
+              className={`flex items-center justify-center gap-1 px-1.5 sm:px-2.5 h-7 sm:h-8 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] text-[10px] sm:text-xs font-black uppercase cursor-pointer whitespace-nowrap ${
+                simulatorRunning ? 'bg-[#DC2626] text-white' : 'bg-[#FFD000] text-[#121212]'
+              }`}
+            >
+              {simulatorRunning ? <Square className="w-3 h-3 shrink-0" /> : <Play className="w-3 h-3 shrink-0" />}
+              <span className="hidden sm:inline">{simulatorRunning ? 'Stop Sim' : 'Test Feed'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSetupModal(true)}
+              aria-label="Setup MT5"
+              className="flex items-center justify-center gap-1 px-1.5 sm:px-2.5 h-7 sm:h-8 bg-white hover:bg-[#EBF2FF] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] text-[10px] sm:text-xs font-black uppercase cursor-pointer whitespace-nowrap"
+            >
+              <Settings2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Setup MT5</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: TF, Spread, Tools, AI Copilot, Journal, Dashboard, Replay */}
+        <div className="px-1.5 sm:px-3 py-1 bg-[#FAF9F5] border-t border-[#121212]/15 flex items-center justify-between gap-1.5 sm:gap-2 overflow-x-auto scrollbar-none">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <div className="flex items-center gap-0.5 bg-[#F0F0F0] p-0.5 border border-[#121212]">
+              {TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => setTimeframe(tf)}
+                  className={`px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[11px] font-mono font-bold cursor-pointer ${
+                    timeframe === tf ? 'bg-[#121212] text-white' : 'text-[#121212] hover:bg-white'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setUseBrokerSpread((v) => !v)}
+              className={`px-1.5 sm:px-2 h-6 text-[9px] sm:text-[10px] font-mono font-black uppercase border border-[#121212] cursor-pointer whitespace-nowrap ${
+                useBrokerSpread ? 'bg-[#EBF2FF] text-[#1040C0]' : 'bg-white text-[#525252]'
+              }`}
+            >
+              <span className="hidden sm:inline">{useBrokerSpread ? 'Spread: LIVE' : 'Spread: MANUAL'}</span>
+              <span className="sm:hidden">{useBrokerSpread ? 'SPR:LIVE' : 'SPR:MAN'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowDrawingTools((v) => !v)}
+              className={`inline-flex items-center gap-1 px-1.5 sm:px-2 h-6 text-[9px] sm:text-[10px] font-mono font-black uppercase border border-[#121212] cursor-pointer whitespace-nowrap ${
+                showDrawingTools || activeTool !== 'cursor' ? 'bg-[#121212] text-white' : 'bg-white text-[#121212]'
+              }`}
+            >
+              <PenTool className="w-3 h-3" />
+              <span>Tools</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBacktestModal(true)}
+              className={`inline-flex items-center gap-1 px-1.5 sm:px-2 h-6 text-[9px] sm:text-[10px] font-mono font-black uppercase border border-[#121212] cursor-pointer whitespace-nowrap ${
+                isReplayActive ? 'bg-[#059669] text-white' : 'bg-[#FEF3C7] text-[#92400E] hover:bg-[#FDE68A]'
+              }`}
+            >
+              <History className="w-3 h-3" />
+              <span>{isReplayActive ? 'Backtest ON' : 'Backtest'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                unlockTradeAudio();
+                setIsAiCopilotOpen((v) => !v);
+              }}
+              className={`inline-flex items-center gap-1 px-1.5 sm:px-2 h-6 text-[9px] sm:text-[10px] font-mono font-black uppercase border border-[#121212] cursor-pointer whitespace-nowrap ${
+                isAiCopilotOpen ? 'bg-[#FFD000] text-[#121212]' : 'bg-white text-[#1040C0] hover:bg-[#FFFDEB]'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              <span className="hidden sm:inline">AI Copilot</span>
+              <span className="sm:hidden">AI</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                unlockTradeAudio();
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                setTradeSoundEnabled(next);
+                if (next) playTradeSound('TP', true);
+              }}
+              title={soundEnabled ? 'Suara SL/TP aktif (klik untuk mute)' : 'Suara SL/TP mute (klik untuk aktifkan)'}
+              aria-label={soundEnabled ? 'Mute suara' : 'Aktifkan suara'}
+              className={`inline-flex items-center justify-center w-6 h-6 border border-[#121212] cursor-pointer shrink-0 ${
+                soundEnabled ? 'bg-[#E7F9F0] text-[#059669]' : 'bg-[#FDECEC] text-[#DC2626]'
+              }`}
+            >
+              {soundEnabled ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigate('/live-journal')}
+              className="inline-flex items-center gap-1 px-1.5 sm:px-2 h-6 text-[9px] sm:text-[10px] font-mono font-black uppercase border border-[#121212] bg-white hover:bg-[#E7F9F0] cursor-pointer whitespace-nowrap"
+            >
+              <BookOpen className="w-3 h-3 text-[#059669]" />
+              <span>Journal</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSyncToDashboard()}
+              disabled={isSyncingDashboard || !dbAccountId || isReplayActive}
+              title={isReplayActive ? 'Keluar dari mode Backtest untuk sync akun Live' : 'Sync akun Live ke Analytics Dashboard'}
+              className="inline-flex items-center gap-1 px-1.5 sm:px-2 h-6 text-[9px] sm:text-[10px] font-mono font-black uppercase border border-[#121212] bg-[#EBF2FF] hover:bg-[#DBEAFE] text-[#1040C0] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <BarChart3 className="w-3 h-3" />
+              <span className="hidden sm:inline">{isSyncingDashboard ? 'Sync...' : 'Dashboard'}</span>
+              <span className="sm:hidden">{isSyncingDashboard ? 'Sync...' : 'Dash'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/backtest')}
+              className="hidden sm:inline-flex items-center gap-1 px-2 h-6 text-[9px] sm:text-[10px] font-mono font-black uppercase border border-[#121212] bg-white hover:bg-[#FFFDEB] cursor-pointer whitespace-nowrap"
+            >
+              <PlayCircle className="w-3 h-3 text-[#D97706]" />
+              <span>Replay</span>
+            </button>
+            <span className="inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-mono font-bold px-1.5 sm:px-2 py-0.5 bg-[#E7F9F0] text-[#059669] border border-[#059669] whitespace-nowrap">
+              {dbAccountId ? <Database className="w-3 h-3 shrink-0" /> : <ShieldCheck className="w-3 h-3 shrink-0" />}
+              <span className="hidden lg:inline">{config.brokerSpec ? 'Exact 1:1 • DB' : dbAccountId ? 'DB Synced' : 'Read-Only'}</span>
+              <span className="lg:hidden">{config.brokerSpec ? '1:1' : 'RO'}</span>
+            </span>
+          </div>
+        </div>
+      </header>
+
+      {/* Isolated Live Backtest Control Bar */}
+      {isReplayActive && (
+        <div className="shrink-0 bg-[#121212] text-white border-b-2 border-[#FFD000] px-2 sm:px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[10px] font-mono">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="px-1.5 py-0.5 bg-[#FFD000] text-[#121212] font-black uppercase text-[9px]">
+              BACKTEST ({replaySource === 'mt5' ? 'MT5' : 'SIM'} {replayMode === 'tick' ? 'TICK' : 'BAR'})
+            </span>
+            <strong className="text-[11px]">{replaySymbol}</strong>
+            <span className="text-[#93C5FD]">{replayTimeframe}</span>
+            <span className="text-[#34D399] font-bold">
+              {formatReplayTs(replayCurrentTimeMs)}
+            </span>
+            <span className="text-white/70">
+              ({replayCursor + 1}/{replayTotal} → {formatReplayTs(replayEndTimeMs)})
+            </span>
+          </div>
+
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0, replayTotal - 1)}
+            value={replayCursor}
+            onChange={(e) => {
+              setReplayPlaying(false);
+              stepReplayTo(Number(e.target.value), false);
+            }}
+            aria-label="Scrubber posisi backtest"
+            className="flex-1 min-w-[110px] accent-[#FFD000] cursor-pointer"
+          />
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setReplayPlaying(false);
+                stepReplayTo(replayCursorRef.current - 1, false);
+              }}
+              disabled={replayCursor <= 0}
+              title="Mundur 1 langkah"
+              className="h-6 w-6 flex items-center justify-center bg-white/10 hover:bg-white/20 disabled:opacity-40 border border-white/20 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setReplayPlaying((p) => !p)}
+              title={replayPlaying ? 'Pause' : 'Play'}
+              className={`h-6 px-2 flex items-center gap-1 font-black uppercase border cursor-pointer ${
+                replayPlaying ? 'bg-[#F59E0B] text-[#121212] border-[#F59E0B]' : 'bg-[#059669] text-white border-[#059669]'
+              }`}
+            >
+              {replayPlaying ? <Pause className="w-3 h-3 fill-current" /> : <Play className="w-3 h-3 fill-current" />}
+              <span>{replayPlaying ? 'Pause' : 'Play'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setReplayPlaying(false);
+                if (replayModeRef.current === 'bar' && replayPlaybackStyleRef.current === 'tick') {
+                  stepReplaySmoothTick();
+                } else {
+                  stepReplayTo(replayCursorRef.current + 1, true);
+                }
+              }}
+              disabled={replayCursor >= replayTotal - 1}
+              title={replayMode === 'tick' || replayPlaybackStyle === 'tick' ? 'Maju 1 tick halus' : 'Maju 1 bar'}
+              className="h-6 w-6 flex items-center justify-center bg-white/10 hover:bg-white/20 disabled:opacity-40 border border-white/20 cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+            {replayMode === 'bar' && (
+              <div className="flex items-center border border-white/25 overflow-hidden" title="Pilih gerakan candle: TICK (halus seperti live) atau BAR (lompat per candle)">
+                {(['tick', 'bar'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setReplayPlaybackStyle(st)}
+                    className={`h-6 px-1.5 font-black uppercase text-[9px] cursor-pointer ${
+                      replayPlaybackStyle === st
+                        ? st === 'tick'
+                          ? 'bg-[#059669] text-white'
+                          : 'bg-[#2563EB] text-white'
+                        : 'bg-white/10 text-white/75 hover:bg-white/20'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const speeds: Array<1 | 2 | 5 | 10 | 25> = [1, 2, 5, 10, 25];
+                setReplaySpeed((s) => speeds[(speeds.indexOf(s) + 1) % speeds.length]);
+              }}
+              className="h-6 px-1.5 bg-white/10 hover:bg-white/20 border border-white/20 font-black cursor-pointer"
+              title="Ubah kecepatan replay (1x - 25x)"
+            >
+              {replaySpeed}x
+            </button>
+            <button
+              type="button"
+              onClick={handleReset}
+              title="Reset saldo virtual backtest"
+              className="h-6 w-6 flex items-center justify-center bg-white/10 hover:bg-white/20 border border-white/20 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBacktestModal(true)}
+              className="h-6 px-1.5 bg-white/10 hover:bg-white/20 border border-white/20 font-bold uppercase text-[9px] cursor-pointer"
+            >
+              Cakupan
+            </button>
+            <button
+              type="button"
+              disabled={isSavingLiveBacktest}
+              onClick={() => void handleSaveLiveBacktestToDashboard()}
+              title="Simpan hasil backtest terisolasi ke Dashboard (terpisah dari akun Live)"
+              className="h-6 px-2 bg-[#1040C0] hover:bg-[#0D3399] disabled:opacity-50 text-white font-black uppercase text-[9px] border border-white/30 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Save className="w-3 h-3" />
+              <span>{isSavingLiveBacktest ? 'Simpan...' : 'Simpan→Dash'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExitLiveBacktest}
+              className="h-6 px-2 bg-[#DC2626] hover:bg-[#B91C1C] text-white font-black uppercase text-[9px] border border-white/30 cursor-pointer"
+            >
+              Keluar Live
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Telemetry Bar (single slim scrollable line on mobile) */}
+      {(selectedSymbol || isReplayActive) && (
+        <div className="shrink-0 bg-white border-b-2 border-[#121212] px-2 sm:px-3 py-0.5 sm:py-1 flex flex-nowrap overflow-x-auto scrollbar-none whitespace-nowrap items-center gap-x-2.5 text-[9.5px] sm:text-[10px] font-mono tabular-nums">
+          <strong className="text-[10px] sm:text-[11px] shrink-0">{displaySymbol}</strong>
+          <span className="text-[#DC2626] font-bold shrink-0">Bid {metrics.bid > 0 ? metrics.bid.toFixed(liveQuote?.digits ?? 2) : '--'}</span>
+          <span className="text-[#2563EB] font-bold shrink-0">Ask {metrics.ask > 0 ? metrics.ask.toFixed(liveQuote?.digits ?? 2) : '--'}</span>
+          {isReplayActive ? (
+            <span className="text-[#059669] font-bold shrink-0">ISOLATED REPLAY • Spread {config.spreadPoints}pt</span>
+          ) : (
+            <>
+              <span className="font-bold shrink-0">{liveQuote?.source === 'mt5' && typeof liveQuote.pingMs === 'number' ? `Ping ${liveQuote.pingMs.toFixed(0)}ms` : 'Ping --'}</span>
+              {liveQuote?.source === 'mt5' && typeof liveQuote.eaPushMs === 'number' && <span className="text-[#525252] shrink-0">EA {liveQuote.eaPushMs.toFixed(0)}ms</span>}
+              <span className={`shrink-0 ${streamStatus === 'connected' ? 'text-[#059669]' : 'text-[#B45309]'}`}>{streamTransport}: {streamStatus}</span>
+              {liveQuote && <span className="text-[#525252] shrink-0">age {tickAgeMs}ms</span>}
+              <span className="text-[#525252] shrink-0">
+                {(totalBrokerBars || candles.length).toLocaleString()} bar
+              </span>
+              <button
+                type="button"
+                onClick={() => void handlePullFullHistory(false)}
+                disabled={historyProgress?.state === 'queued' || historyProgress?.state === 'downloading'}
+                className="px-1.5 py-0.5 bg-[#EBF2FF] hover:bg-[#DBEAFE] disabled:opacity-50 text-[#1040C0] border border-[#1040C0] font-black uppercase text-[8.5px] inline-flex items-center gap-0.5 cursor-pointer shrink-0"
+                title="Unduh semua riwayat candle dari broker MT5"
+              >
+                <Download className="w-2.5 h-2.5" />
+                <span>
+                  {historyProgress?.state === 'downloading'
+                    ? `${Math.min(99, Math.round((historyProgress.loadedBars / Math.max(1, historyProgress.brokerTotalBars && historyProgress.brokerTotalBars < historyProgress.targetBars ? historyProgress.brokerTotalBars : historyProgress.targetBars)) * 100))}%${historyProgress.barsPerSec ? ` • ${fmtBarsRate(historyProgress.barsPerSec)}` : ''}`
+                    : historyProgress?.state === 'queued' || hasActiveQueue
+                      ? `Unduh ${Object.values(allHistoryProgress).filter((p) => p.state === 'complete').length}/${Math.max(1, Object.values(allHistoryProgress).filter((p) => p.state !== 'idle').length)} TF...`
+                      : historyProgress?.state === 'complete' && !hideDownloadCard
+                        ? 'Selesai ✓'
+                        : 'Unduh Semua'}
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Mobile Tab Switcher */}
+      <div className="md:hidden shrink-0 grid grid-cols-2 border-b-2 border-[#121212] bg-white">
+        <button
+          type="button"
+          onClick={() => setMobileTab('chart')}
+          className={`py-1.5 text-[10.5px] font-mono font-black uppercase border-r border-[#121212] cursor-pointer ${
+            mobileTab === 'chart' ? 'bg-[#121212] text-white' : 'bg-[#FAF9F5] text-[#121212]'
+          }`}
+        >
+          Chart ({selectedSymbol || '—'})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileTab('panel')}
+          className={`py-1.5 text-[10.5px] font-mono font-black uppercase cursor-pointer ${
+            mobileTab === 'panel' ? 'bg-[#121212] text-white' : 'bg-[#FAF9F5] text-[#121212]'
+          }`}
+        >
+          Order / Bot ({simState.positions.length})
+        </button>
+      </div>
+
+      {/* Main Split Workspace — Directly Reusing Chart Replay's Components */}
+      <div className="flex-1 flex flex-col md:flex-row min-h-0 min-w-0 overflow-hidden">
+        {/* Chart Area: EXACT DrawingToolbar + TradingViewChart + AiReplayCopilot */}
+        <div className={`relative flex-1 min-w-0 min-h-0 bg-white ${mobileTab === 'chart' ? 'flex flex-col' : 'hidden md:flex md:flex-col'}`}>
+          <div className="relative flex-1 min-h-0 w-full flex overflow-hidden">
+            {showDrawingTools && (
+              <div className="hidden md:block shrink-0 p-1 bg-[#FAF9F5] border-r-2 border-[#121212] overflow-y-auto z-20">
+                <DrawingToolbar
+                  activeTool={activeTool}
+                  onToolChange={setActiveTool}
+                  onDeleteSelected={() => {
+                    if (!selectedDrawingId) return;
+                    handleDrawingsChange(drawings.filter((d) => d.id !== selectedDrawingId));
+                    setSelectedDrawingId(null);
+                  }}
+                  onDeleteAll={() => {
+                    handleDrawingsChange([]);
+                    setSelectedDrawingId(null);
+                  }}
+                  hasSelectedDrawing={Boolean(selectedDrawingId)}
+                  hasDrawings={drawings.length > 0}
+                  lockRR={lockRR}
+                  onToggleLockRR={() => setLockRR((v) => !v)}
+                  isAiCopilotOpen={isAiCopilotOpen}
+                  onToggleAiCopilot={() => setIsAiCopilotOpen((v) => !v)}
+                />
+              </div>
+            )}
+
+            <div ref={chartAreaRef} className="relative flex-1 min-w-0 h-full overflow-hidden touch-none overscroll-none">
+              <CandlestickChart
+                candles={candles}
+                timeframe={timeframe}
+                symbol={displaySymbol}
+                isLoading={awaitingBars && candles.length === 0}
+                appMode="replay"
+                activeTrade={activeOrderTrade}
+                activeTrades={activeChartTrades}
+                indicators={indicators}
+                onIndicatorsChange={setIndicators}
+                activeTool={activeTool}
+                onToolChange={setActiveTool}
+                drawings={drawings}
+                onDrawingsChange={handleDrawingsChange}
+                selectedDrawingId={selectedDrawingId}
+                onSelectDrawing={setSelectedDrawingId}
+                followReplay={followLive}
+                onDisableFollowReplay={() => setFollowLive(false)}
+                onReplaySelectionClick={handleDoubleTapReplayStart}
+                onLoadOlderCandles={handleLoadOlderCandles}
+                lockRR={lockRR}
+                pendingOrders={pendingOrders}
+                onCancelPendingOrder={handleCancelPendingOrder}
+                onEditPendingOrder={handleEditPendingOrder}
+                onCloseActiveTrade={(id) => handleClosePosition(id || activeOrderTrade?.id || '')}
+                onModifyActiveTrade={handleModifyActiveTrade}
+                plannedOrder={plannedTrade}
+                onPlannedOrderChange={handlePlannedOrderChange}
+                onExecutePlannedTrade={() => void handleConfirmVisualOrder()}
+                isVisualOrderActive={isVisualOrderActive}
+                onConfirmVisualOrder={handleConfirmVisualOrder}
+                onCancelVisualOrder={handleCancelVisualOrder}
+                balance={usdBalance}
+                equity={usdEquity}
+                floatingPnL={usdFloat}
+                hasOpenPositions={simState.positions.length > 0}
+                overlayLines={overlayLines}
+              />
+
+              {/* Non-blocking Loading / Detailed Deep History Download Progress Card */}
+              {(loadingOlder || (historyProgress && !hideDownloadCard && (historyProgress.state === 'queued' || historyProgress.state === 'downloading' || historyProgress.state === 'complete'))) && (
+                <div className="absolute bottom-14 md:bottom-9 left-1/2 -translate-x-1/2 z-30 pointer-events-auto max-w-[calc(100%-16px)]">
+                  {historyProgress && !hideDownloadCard && (historyProgress.state === 'queued' || historyProgress.state === 'downloading' || historyProgress.state === 'complete') ? (
+                    <DownloadProgressCard
+                      symbol={displaySymbol}
+                      active={historyProgress}
+                      allTimeframes={Object.values(allHistoryProgress)}
+                      variant="floating"
+                      onRetry={() => void handlePullFullHistory(Object.keys(allHistoryProgress).length > 1)}
+                      onDismiss={() => setHideDownloadCard(true)}
+                    />
+                  ) : (
+                    <div className="flex items-center gap-2 bg-[#121212]/95 text-white border-2 border-[#FFD000] px-3 py-1.5 shadow-[2px_2px_0px_0px_#121212] font-mono text-[10px] font-bold">
+                      <div className="w-3 h-3 border-2 border-[#FFD000] border-t-transparent animate-spin rounded-full shrink-0" />
+                      <span className="truncate">Memuat candle lama dari server...</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Floating Active Drawing Tool Pill (Mobile) */}
+              {selectedSymbol && activeTool !== 'cursor' && (
+                <div className="md:hidden absolute top-2 left-2 z-[35] flex items-center gap-1.5 bg-[#121212] text-white px-2.5 py-1 border border-white/20 shadow-[2px_2px_0px_0px_#FFD000] text-[10px] font-mono font-bold">
+                  <span className="uppercase">{activeTool.replace('_', ' ')}</span>
+                  <span className="text-white/70">• tarik di chart</span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTool('cursor')}
+                    className="ml-1 px-1.5 py-0.5 bg-[#DC2626] text-white font-black uppercase text-[9px] cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                </div>
+              )}
+
+              {/* Floating Draggable MurplyFX AI Copilot (exact Chart Replay behavior) */}
+              <AnimatePresence>
+                {isAiCopilotOpen && (
+                  <motion.div
+                    drag
+                    dragMomentum={false}
+                    dragConstraints={chartAreaRef}
+                    dragElastic={0.04}
+                    initial={{ opacity: 0, scale: 0.95, y: -10 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.95, y: -10 }}
+                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                    className="absolute top-2 right-2 sm:top-3 sm:right-3 z-30 w-[min(320px,calc(100%-16px))] sm:w-[360px] max-w-[calc(100%-16px)] max-h-[calc(100%-16px)] sm:max-h-[calc(100%-24px)] overflow-y-auto overflow-x-hidden pointer-events-auto"
+                  >
+                    <AiReplayCopilot
+                      className="!w-full"
+                      symbol={displaySymbol}
+                      timeframe={timeframe}
+                      currentPrice={metrics.bid}
+                      candles={candles}
+                      balance={usdBalance}
+                      recentTrades={simState.history}
+                      onApplySignal={handleApplyAiSignal}
+                      onExecuteMarket={(p) =>
+                        handleOrderPanelOpenTrade({
+                          side: p.side,
+                          entryPrice: p.entryPrice,
+                          slPrice: p.slPrice || 0,
+                          tpPrice: p.tpPrice || 0,
+                          volume: 0.01,
+                          riskAmount: 0,
+                        })
+                      }
+                      onPlacePending={(p) =>
+                        handleOrderPanelPlacePending({
+                          orderType: p.orderType as OrderExecutionType,
+                          side: p.side,
+                          entryPrice: p.price,
+                          slPrice: p.slPrice || 0,
+                          tpPrice: p.tpPrice || 0,
+                          volume: 0.01,
+                          riskAmount: 0,
+                        })
+                      }
+                      onAddDrawings={(items) => handleDrawingsChange([...drawingsRef.current, ...items])}
+                      onClearDrawings={() => {
+                        handleDrawingsChange([]);
+                        setSelectedDrawingId(null);
+                      }}
+                      isLiveRealMode={!isReplayActive}
+                      mcpEnabled={mcpEnabled}
+                      onToggleMcp={setMcpEnabled}
+                      mcpStatus={mcpStatus}
+                      onClose={() => setIsAiCopilotOpen(false)}
+                    />
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Empty state when no MT5/simulator feed yet */}
+              {!selectedSymbol && !isReplayActive && (
+                <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#FAF9F5]/95 p-4">
+                  <div className="max-w-md w-full bg-white border-2 border-[#121212] shadow-[5px_5px_0px_0px_#121212] p-5 space-y-3">
+                    <div className="flex items-center gap-2 text-sm font-black uppercase">
+                      <Radio className="w-5 h-5 text-[#089981]" />
+                      <span>Menunggu Live Feed Dari MT5 Exness</span>
+                    </div>
+                    <p className="text-xs text-[#404040] leading-relaxed">
+                      Terminal ini memakai ulang <strong>UI &amp; Engine Chart Replay</strong> (TradingViewChart, OrderPanel, DrawingToolbar, AI Copilot, Martingale) langsung dengan feed real-time MT5 &amp; SQLite Journal.
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowSetupModal(true)}
+                        className="py-2 bg-[#121212] text-white text-xs font-black uppercase border-2 border-[#121212] cursor-pointer"
+                      >
+                        Detail Setup MT5
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleSimulator}
+                        className="py-2 bg-[#FFD000] text-[#121212] text-xs font-black uppercase border-2 border-[#121212] cursor-pointer"
+                      >
+                        Coba Test Feed
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowBacktestModal(true)}
+                      className="w-full py-2 bg-[#E7F9F0] hover:bg-[#D1FAE5] text-[#065F46] text-xs font-black uppercase border-2 border-[#059669] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <History className="w-4 h-4" />
+                      <span>Lihat Cakupan Tick &amp; Backtest</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Unified Mobile Floating Draggable BUY / SELL Pill (matches Chart Replay exactly) */}
+          <QuickTradePill
+            className="md:hidden"
+            visible={Boolean((selectedSymbol || isReplayActive) && mobileTab === 'chart')}
+            onBuy={() => handleManualEntry('BUY')}
+            onSell={() => handleManualEntry('SELL')}
+            buySubLabel={metrics.ask > 0 ? metrics.ask.toFixed(liveQuote?.digits ?? 2) : undefined}
+            sellSubLabel={metrics.bid > 0 ? metrics.bid.toFixed(liveQuote?.digits ?? 2) : undefined}
+            buyDisabled={metrics.ask <= 0}
+            sellDisabled={metrics.bid <= 0}
+            openCount={simState.positions.length}
+            bottomBoundarySelector=""
+            bottomReservedPx={26}
+            resetKey={`${selectedSymbol}-${timeframe}-${isReplayActive}`}
+          />
+        </div>
+
+        {/* Unified Right Sidebar: Account strip + Compact Collapsible Bot Grid + OrderPanel (ZERO duplicate modes!) */}
+        <aside className={`w-full md:w-72 lg:w-80 shrink-0 md:border-l-2 border-[#121212] bg-[#F4F4F0] flex-1 md:flex-none min-h-0 h-full overflow-hidden flex flex-col ${mobileTab === 'panel' ? 'flex' : 'hidden md:flex'}`}>
+          <div className="shrink-0 px-2.5 py-1.5 bg-[#E7F9F0] border-b-2 border-[#121212] font-mono text-[10px] flex items-center justify-between gap-2">
+            <span className="truncate">
+              <strong>{formatAccountNumber(metrics.balance, 0)} {metrics.unit}</strong>{' '}
+              <span className="text-[#525252]">(~${usdBalance.toFixed(2)})</span>
+            </span>
+            <span className={`font-black shrink-0 ${isReplayActive ? 'text-[#B45309]' : 'text-[#059669]'}`}>
+              {isReplayActive ? 'Isolated' : 'DB Synced'}
+            </span>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+            <MartingaleSimPanel
+              compactBot
+              symbol={displaySymbol}
+              config={config}
+              state={simState}
+              metrics={metrics}
+              mode="live"
+              digits={liveQuote?.digits ?? 2}
+              liveTelemetry={{
+                pingMs: liveQuote?.source === 'mt5' && typeof liveQuote.pingMs === 'number' ? liveQuote.pingMs : null,
+                eaPushMs: liveQuote?.source === 'mt5' && typeof liveQuote.eaPushMs === 'number' ? liveQuote.eaPushMs : null,
+                pendingExecCount,
+                useBrokerSpread,
+                source: liveQuote?.source ?? null,
+                dbSynced: !isReplayActive && Boolean(dbAccountId),
+                accountName: isReplayActive ? 'Backtest Terisolasi' : dbAccountName,
+              }}
+              isReplayMode={true}
+              isChartPlaying={isReplayActive ? replayPlaying : true}
+              onConfigChange={handleConfigChange}
+              onToggleBot={handleToggleBot}
+              onToggleChartPlay={() => {
+                if (isReplayActiveRef.current) setReplayPlaying((p) => !p);
+              }}
+              onStepForward={() => {
+                if (isReplayActiveRef.current) {
+                  setReplayPlaying(false);
+                  if (replayModeRef.current === 'bar' && replayPlaybackStyleRef.current === 'tick') {
+                    stepReplaySmoothTick();
+                  } else {
+                    stepReplayTo(replayCursorRef.current + 1, true);
+                  }
+                }
+              }}
+              onActivateReplay={() => setShowBacktestModal(true)}
+              onManualEntry={handleManualEntry}
+              onManualCloseAll={handleManualCloseAll}
+              onManualCloseSide={handleManualCloseSide}
+              onClosePosition={handleClosePosition}
+              onReset={handleReset}
+            />
+            <OrderPanel
+              ref={orderPanelRef}
+              symbol={displaySymbol}
+              candles={candles}
+              currentPrice={tradeSide === 'LONG' ? (metrics.ask || metrics.bid) : metrics.bid}
+              balance={usdBalance}
+              riskPercent={riskPercent}
+              onRiskPercentChange={setRiskPercent}
+              activeTrade={activeOrderTrade}
+              pendingOrders={pendingOrders}
+              onCancelPendingOrder={handleCancelPendingOrder}
+              onEditPendingOrder={handleEditPendingOrder}
+              onOpenTrade={handleOrderPanelOpenTrade}
+              onPlaceOrder={handleOrderPanelPlacePending}
+              onVisualOrderSubmit={handleSubmitVisualOrder}
+              onCloseTrade={(id) => handleClosePosition(id)}
+              onModifyTrade={handleModifyActiveTrade}
+              selectedSideOverride={tradeSide}
+              onSideChange={setTradeSide}
+              selectedOrderTypeOverride={orderTypeOverride}
+              appMode="replay"
+              onPlannedTradeChange={handleOrderPanelPlannedTradeChange}
+              suppressPlannedSync={isVisualOrderActive}
+              onPickChartEntry={handlePickChartEntry}
+              controlledEntryPrice={controlledEntryPrice}
+              controlledSlPrice={controlledSlPrice}
+              controlledTpPrice={controlledTpPrice}
+              lockRR={lockRR}
+              onToggleLockRR={() => setLockRR((v) => !v)}
+              priceSourceLabel="Harga Live MT5"
+              contractSizeOverride={activeContractSize}
+              digitsOverride={liveQuote?.digits ?? 2}
+            />
+          </div>
+        </aside>
+      </div>
+
+      {/* Reused Chart Replay Toast — Fixed floating overlay so SL/TP notifications never push layout */}
+      <div className="fixed top-14 right-3 z-[70] pointer-events-none w-[min(340px,calc(100vw-24px))] flex justify-end">
+        <TradeNotificationToast toast={toast} onDismiss={() => setToast(null)} />
+      </div>
+
+      {/* Mobile Drawing Tools Bottom Sheet (full chart width stays free for finger drawing) */}
+      <AnimatePresence>
+        {showDrawingTools && (
+          <motion.div
+            key="lt-tools-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15 }}
+            className="md:hidden fixed inset-0 z-50 bg-black/50"
+            onClick={() => setShowDrawingTools(false)}
+            aria-hidden="true"
+          />
+        )}
+        {showDrawingTools && (
+          <motion.div
+            key="lt-tools-sheet"
+            initial={{ y: '100%' }}
+            animate={{ y: 0 }}
+            exit={{ y: '100%' }}
+            transition={{ duration: 0.18, ease: [0.32, 0.72, 0, 1] }}
+            className="md:hidden mobile-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Drawing Tools"
+          >
+              <div className="mobile-sheet-handle" />
+              <div className="flex items-center justify-between pb-2 mb-2.5 border-b-2 border-[#121212]">
+                <span className="text-xs font-black uppercase tracking-wider font-mono">Drawing Tools</span>
+                <button
+                  type="button"
+                  onClick={() => setShowDrawingTools(false)}
+                  aria-label="Tutup drawing tools"
+                  className="h-7 w-7 flex items-center justify-center border-2 border-[#121212] bg-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 pb-2">
+                {([
+                  { id: 'cursor' as DrawingTool, label: 'Cursor / Pan', icon: MousePointer2, cls: 'text-[#121212]' },
+                  { id: 'crosshair' as DrawingTool, label: 'Crosshair', icon: Crosshair, cls: 'text-[#121212]' },
+                  { id: 'trendline' as DrawingTool, label: 'Trendline', icon: TrendingUp, cls: 'text-[#121212]' },
+                  { id: 'hline' as DrawingTool, label: 'Horizontal', icon: Minus, cls: 'text-[#121212]' },
+                  { id: 'vline' as DrawingTool, label: 'Vertical', icon: SplitSquareVertical, cls: 'text-[#121212]' },
+                  { id: 'rect' as DrawingTool, label: 'Rect Zone', icon: Square, cls: 'text-[#121212]' },
+                  { id: 'fibonacci' as DrawingTool, label: 'Fibonacci', icon: Binary, cls: 'text-[#121212]' },
+                  { id: 'measure' as DrawingTool, label: 'Ruler', icon: Ruler, cls: 'text-[#121212]' },
+                  { id: 'long_position' as DrawingTool, label: 'Long Pos', icon: ArrowUpRight, cls: 'text-[#059669]' },
+                  { id: 'short_position' as DrawingTool, label: 'Short Pos', icon: ArrowDownRight, cls: 'text-[#DC2626]' },
+                ]).map(({ id, label, icon: Icon, cls }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTool(id);
+                      setShowDrawingTools(false);
+                    }}
+                    className={`flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-lg border-2 border-[#121212] text-[9.5px] font-black uppercase cursor-pointer min-h-[52px] ${
+                      activeTool === id ? 'bg-[#EBF2FF] text-[#1040C0]' : 'bg-white text-[#121212]'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 ${cls}`} />
+                    <span className="leading-tight text-center">{label}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setLockRR((v) => !v)}
+                  className={`flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-lg border-2 border-[#121212] text-[9.5px] font-black uppercase cursor-pointer min-h-[52px] ${
+                    lockRR ? 'bg-[#FEF3C7] text-[#B45309]' : 'bg-white text-[#121212]'
+                  }`}
+                >
+                  {lockRR ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
+                  <span className="leading-tight text-center">{lockRR ? 'RR Lock ON' : 'RR Lock OFF'}</span>
+                </button>
+                {selectedDrawingId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleDrawingsChange(drawings.filter((d) => d.id !== selectedDrawingId));
+                      setSelectedDrawingId(null);
+                      setShowDrawingTools(false);
+                    }}
+                    className="flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-lg border-2 border-[#121212] bg-[#FDECEC] text-[#DC2626] text-[9.5px] font-black uppercase cursor-pointer min-h-[52px]"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span className="leading-tight text-center">Hapus Pilih</span>
+                  </button>
+                )}
+                {drawings.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleDrawingsChange([]);
+                      setSelectedDrawingId(null);
+                      setShowDrawingTools(false);
+                    }}
+                    className="flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-lg border-2 border-[#121212] bg-white text-[#121212] text-[9.5px] font-black uppercase cursor-pointer min-h-[52px]"
+                  >
+                    <Eraser className="w-4 h-4" />
+                    <span className="leading-tight text-center">Hapus Semua</span>
+                  </button>
+                )}
+              </div>
+            </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Live Tick Coverage & Isolated Backtest Modal */}
+      <LiveBacktestModal
+        open={showBacktestModal}
+        defaultSymbol={selectedSymbol || replaySymbol || 'BTCUSDc'}
+        defaultTimeframe={timeframe}
+        onClose={() => setShowBacktestModal(false)}
+        onStartBacktest={handleStartLiveBacktest}
+        onStartSimulator={() => void handleToggleSimulator()}
+        onOpenParquetReplay={() => navigate('/backtest')}
+      />
+
+      {/* Setup MT5 Modal */}
+      {showSetupModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setShowSetupModal(false)}>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="setup-mt5-title"
+            className="max-w-lg w-full bg-white border-2 border-[#121212] shadow-[6px_6px_0px_0px_#121212]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-2.5 bg-[#121212] text-white flex items-center justify-between">
+              <h2 id="setup-mt5-title" className="font-mono text-xs font-black uppercase">Setup MT5 Universal Hub (v2.11)</h2>
+              <button type="button" aria-label="Tutup modal Setup MT5" onClick={() => setShowSetupModal(false)} className="cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <div className="p-2.5 bg-[#E7F9F0] border border-[#059669] text-[11px] font-bold text-[#065F46]">
+                EA v2.11 cukup dipasang <strong>1 KALI di 1 chart</strong> — otomatis memindai semua pair broker &amp; streaming riwayat dalam (hingga 250.000 bar M1) ke UI Chart Replay ini secara read-only (tanpa OrderSend).
+              </div>
+              <div className="space-y-1">
+                <div className="font-black uppercase text-[10px]">File EA (salin ke MT5 Data Folder → MQL5/Experts/ lalu tekan F7 Compile)</div>
+                <code className="block p-2 bg-[#F4F4F0] border border-[#121212] font-mono text-[10px] break-all">
+                  server/integrations/mt5/ReplayFX_LiveQuoteFeed.mq5
+                </code>
+              </div>
+              <div className="space-y-1">
+                <div className="font-black uppercase text-[10px]">URL WebRequest MT5</div>
+                <div className="flex items-center gap-1">
+                  <code className="flex-1 p-2 bg-[#F4F4F0] border border-[#121212] font-mono text-[11px]">http://127.0.0.1:5000</code>
+                  <button type="button" onClick={() => copyText('url', 'http://127.0.0.1:5000')} className="p-2 border-2 border-[#121212] bg-white hover:bg-[#FFFDEB] cursor-pointer">
+                    {copiedKey === 'url' ? <Check className="w-4 h-4 text-[#059669]" /> : <Copy className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="font-black uppercase text-[10px]">InpApiKey</div>
+                <div className="flex items-center gap-1">
+                  <code className="flex-1 p-2 bg-[#F4F4F0] border border-[#121212] font-mono text-[11px]">replayfx_secret_token_123</code>
+                  <button type="button" onClick={() => copyText('key', 'replayfx_secret_token_123')} className="p-2 border-2 border-[#121212] bg-white hover:bg-[#FFFDEB] cursor-pointer">
+                    {copiedKey === 'key' ? <Check className="w-4 h-4 text-[#059669]" /> : <Copy className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <button type="button" onClick={() => setShowSetupModal(false)} className="w-full py-2 bg-[#121212] text-white font-black uppercase text-xs cursor-pointer">
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

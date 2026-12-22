@@ -24,16 +24,16 @@ export default function LiveDashboardCharts({ trades }: Props) {
     });
 
     let cumulative = 0;
-    return sortedTrades.filter(t => t.profit !== null).map((t, index) => {
-      cumulative += t.profit;
+    return sortedTrades.filter(t => t.closeTime !== null && t.profit !== null).map((t, index) => {
+      cumulative += Number(t.profit) || 0;
       return {
         tradeNum: index + 1,
         name: `T${index + 1}`,
         time: formatTradeTime(t.closeTime || t.openTime),
-        profit: t.profit,
+        profit: Number(t.profit) || 0,
         equity: cumulative,
         symbol: t.symbol,
-        side: t.type === 0 ? 'LONG' : t.type === 1 ? 'SHORT' : 'UNKNOWN' // MT5 types
+        side: t.side === 'BUY' || t.side === 'LONG' || t.type === 0 ? 'LONG' : 'SHORT'
       };
     });
   }, [trades]);

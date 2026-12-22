@@ -144,7 +144,13 @@ export function calculateMetrics(
   } = options;
 
   const centScale = balanceCurrency === 'CENT' ? 0.01 : 1;
-  const initialBalanceUsd = initialBalance * centScale;
+  const initialBalanceScale =
+    balanceCurrency === 'CENT'
+      ? 0.01
+      : balanceCurrency === 'IDR'
+        ? 1 / Math.max(1, usdIdrRate || 16000)
+        : 1;
+  const initialBalanceUsd = initialBalance * initialBalanceScale;
 
   // Sort closed trades chronologically by exit time
   const closedTrades = trades

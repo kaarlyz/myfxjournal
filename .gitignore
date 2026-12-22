@@ -95,6 +95,10 @@ server/prisma/prisma/*.db
 server/prisma/prisma/*.db-shm
 server/prisma/prisma/*.db-wal
 server/data/market-data/
+server/data/live-history/
+*.bars.csv
+*.bars.json
+*.ticks.jsonl
 .agents/
 .venv/
 __pycache__/

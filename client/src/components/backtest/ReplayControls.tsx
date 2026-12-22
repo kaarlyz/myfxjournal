@@ -19,11 +19,13 @@ import {
   MousePointer2,
   LayoutDashboard,
   Sparkles,
+  Layers,
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { SymbolPicker, SymbolOption } from './SymbolPicker';
 
-export type ReplaySpeed = 1 | 2 | 5 | 10;
+export type ReplaySpeed = 1 | 2 | 5 | 10 | 25;
+export type ReplayPlaybackStyle = 'tick' | 'bar';
 export type ChartTimeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
 export type AppMode = 'analysis' | 'selecting' | 'replay';
 
@@ -36,6 +38,8 @@ interface ReplayControlsProps {
   onReset: () => void;
   speed: ReplaySpeed;
   onSpeedChange: (speed: ReplaySpeed) => void;
+  playbackStyle?: ReplayPlaybackStyle;
+  onPlaybackStyleChange?: (style: ReplayPlaybackStyle) => void;
   timeframe?: ChartTimeframe;
   onTimeframeChange?: (tf: ChartTimeframe) => void;
   symbol?: string;
@@ -58,6 +62,8 @@ interface ReplayControlsProps {
   onToggleOrderPanel: () => void;
   isAiCopilotOpen?: boolean;
   onToggleAiCopilot?: () => void;
+  isMartingaleOpen?: boolean;
+  onToggleMartingale?: () => void;
   loading: boolean;
   selectionTime?: Date | null;
   onBack?: () => void;
@@ -72,6 +78,8 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
   onReset,
   speed,
   onSpeedChange,
+  playbackStyle = 'tick',
+  onPlaybackStyleChange,
   timeframe = 'M1',
   onTimeframeChange,
   symbol = 'XAUUSD',
@@ -94,6 +102,8 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
   onToggleOrderPanel,
   isAiCopilotOpen = true,
   onToggleAiCopilot,
+  isMartingaleOpen = false,
+  onToggleMartingale,
   loading,
   selectionTime,
   onBack,
@@ -101,7 +111,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
   const TFS: ChartTimeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 
   return (
-    <div className="bg-white border-2 border-[#121212] px-3 py-1.5 select-none w-full min-w-0 max-w-full text-[#121212] shadow-[3px_3px_0px_0px_#121212]">
+    <div className="replay-controls-bar bg-white border-2 border-[#121212] px-3 py-1.5 select-none w-full min-w-0 max-w-full text-[#121212] shadow-[3px_3px_0px_0px_#121212]">
       <div className="flex flex-wrap items-center justify-between gap-2">
 
         {/* Left: Asset + Timeframe */}
@@ -265,8 +275,29 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
               <RotateCcw className="w-3.5 h-3.5 stroke-[2.5]" />
             </button>
 
+            {onPlaybackStyleChange && (
+              <div className="flex items-center gap-0.5 ml-1 bg-[#F0F0F0] p-0.5 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]" title="Mode gerak candle: TICK halus seperti live MT5 atau BAR cepat seperti TradingView">
+                {(['tick', 'bar'] as ReplayPlaybackStyle[]).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => onPlaybackStyleChange(st)}
+                    className={`px-2 py-0.5 text-[10px] font-mono font-black uppercase transition-all cursor-pointer ${
+                      playbackStyle === st
+                        ? st === 'tick'
+                          ? 'bg-[#059669] text-white'
+                          : 'bg-[#1040C0] text-white'
+                        : 'text-[#121212] hover:bg-white'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="flex items-center gap-0.5 ml-1 bg-[#F0F0F0] p-0.5 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
-              {([1, 2, 5, 10] as ReplaySpeed[]).map((s) => (
+              {([1, 2, 5, 10, 25] as ReplaySpeed[]).map((s) => (
                 <button
                   key={s}
                   onClick={() => onSpeedChange(s)}
@@ -311,6 +342,20 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
 
         {/* Right: Utility buttons */}
         <div className="flex items-center gap-1.5 justify-end">
+          {onToggleMartingale && (
+            <button
+              onClick={onToggleMartingale}
+              title={isMartingaleOpen ? 'Tutup Martingale Simulator' : 'Buka Martingale Simulator (MT5 IDC)'}
+              className={`flex items-center gap-1.5 px-2.5 h-8 border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer ${
+                isMartingaleOpen
+                  ? 'bg-[#089981] text-white'
+                  : 'bg-white text-[#121212] hover:bg-[#E7F9F0]'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 stroke-[2.5]" />
+              <span className="hidden sm:inline">Martingale</span>
+            </button>
+          )}
           {onToggleAiCopilot && (
             <button
               onClick={onToggleAiCopilot}

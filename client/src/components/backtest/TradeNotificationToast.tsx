@@ -1,6 +1,12 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Check, X, ArrowUpRight, ArrowDownRight, AlertCircle, Info } from 'lucide-react';
+import { Check, X, ArrowUpRight, ArrowDownRight, AlertCircle, Info, Volume2, VolumeX } from 'lucide-react';
+import {
+  isTradeSoundEnabled,
+  setTradeSoundEnabled,
+  playTradeSound,
+  maybeShowBrowserNotification,
+} from '../../utils/tradeSounds';
 
 export type ToastKind = 'TP' | 'SL' | 'ENTRY' | 'CLOSE' | 'ERROR' | 'INFO';
 
@@ -27,9 +33,34 @@ export const TradeNotificationToast: React.FC<TradeNotificationToastProps> = ({
   toast,
   onDismiss,
 }) => {
+  const lastSoundToastIdRef = useRef<string | null>(null);
+  const [soundOn, setSoundOn] = useState<boolean>(isTradeSoundEnabled);
+
   useEffect(() => {
     if (!toast) return;
-    const duration = toast.durationMs || (toast.kind === 'TP' || toast.kind === 'SL' ? 4000 : 3200);
+    if (lastSoundToastIdRef.current !== toast.id) {
+      lastSoundToastIdRef.current = toast.id;
+      if (toast.kind === 'TP' || toast.kind === 'SL' || toast.kind === 'ENTRY' || toast.kind === 'CLOSE' || toast.kind === 'ERROR') {
+        playTradeSound(toast.kind);
+      }
+      if (toast.kind === 'TP' || toast.kind === 'SL' || toast.kind === 'ENTRY') {
+        const heading =
+          toast.kind === 'TP'
+            ? `TAKE PROFIT${toast.symbol ? ` • ${toast.symbol}` : ''}`
+            : toast.kind === 'SL'
+              ? `STOP LOSS${toast.symbol ? ` • ${toast.symbol}` : ''}`
+              : `${toast.side || 'ORDER'} EXECUTED${toast.symbol ? ` • ${toast.symbol}` : ''}`;
+        const body =
+          toast.message ||
+          (toast.amount !== undefined
+            ? `${toast.amount >= 0 ? '+' : '-'}$${Math.abs(toast.amount).toFixed(2)}${toast.rr ? ` (1:${toast.rr.toFixed(2)})` : ''}`
+            : toast.price !== undefined
+              ? `@${toast.price.toFixed(2)}`
+              : heading);
+        maybeShowBrowserNotification({ title: heading, body, tag: toast.id });
+      }
+    }
+    const duration = toast.durationMs || (toast.kind === 'TP' || toast.kind === 'SL' ? 5000 : 3400);
     const timer = window.setTimeout(() => {
       onDismiss();
     }, duration);
@@ -154,15 +185,31 @@ export const TradeNotificationToast: React.FC<TradeNotificationToastProps> = ({
               )}
             </div>
 
-            {/* Manual Dismiss button */}
-            <button
-              type="button"
-              onClick={onDismiss}
-              className="text-[#717182] hover:text-[#121212] hover:bg-[#F0F0F0] transition-colors p-1 -mr-1 -mt-1 cursor-pointer"
-              aria-label="Close notification"
-            >
-              <X className="w-4 h-4 stroke-[2.5]" />
-            </button>
+            {/* Mute toggle + Manual Dismiss button */}
+            <div className="flex flex-col items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !soundOn;
+                  setSoundOn(next);
+                  setTradeSoundEnabled(next);
+                  if (next) playTradeSound('ENTRY', true);
+                }}
+                title={soundOn ? 'Matikan suara notifikasi' : 'Nyalakan suara notifikasi'}
+                aria-label={soundOn ? 'Matikan suara' : 'Nyalakan suara'}
+                className="text-[#717182] hover:text-[#121212] hover:bg-[#F0F0F0] transition-colors p-0.5 cursor-pointer"
+              >
+                {soundOn ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={onDismiss}
+                className="text-[#717182] hover:text-[#121212] hover:bg-[#F0F0F0] transition-colors p-0.5 cursor-pointer"
+                aria-label="Close notification"
+              >
+                <X className="w-4 h-4 stroke-[2.5]" />
+              </button>
+            </div>
           </div>
         </motion.div>
       )}

@@ -84,17 +84,24 @@ router.get('/summary', async (req: Request, res: Response) => {
     const dailyPnl = Array.from(dailyMap.entries()).map(([date, pnl]) => ({ date, pnl }));
 
     let cumulative = 0;
+    const baseInitial = account?.initialBalance ?? currentBalance ?? 0;
+    let peakEquity = baseInitial;
+    let maxDrawdown = 0;
     const equityCurve = closedTrades.map(t => {
       cumulative += t.profit || 0;
+      const eq = baseInitial + cumulative;
+      if (eq > peakEquity) peakEquity = eq;
+      const dd = Math.max(0, peakEquity - eq);
+      if (dd > maxDrawdown) maxDrawdown = dd;
       return {
         time: t.closeTime || t.openTime,
-        equity: (account?.currentBalance ?? currentBalance ?? 0) + cumulative,
-        balance: (account?.currentBalance ?? currentBalance ?? 0) + cumulative,
+        equity: eq,
+        balance: eq,
         pnl: cumulative,
       };
     });
 
-    const symbolPerformance = Object.values(trades.reduce((acc: any, t: any) => {
+    const symbolPerformance = Object.values(closedTrades.reduce((acc: any, t: any) => {
       const key = t.symbol || 'UNKNOWN';
       if (!acc[key]) acc[key] = { symbol: key, trades: 0, pnl: 0, lots: 0 };
       acc[key].trades += 1;
@@ -104,7 +111,7 @@ router.get('/summary', async (req: Request, res: Response) => {
     }, {}));
 
     const sidePerformance = ['BUY', 'SELL'].map(side => {
-      const sideTrades = trades.filter(t => t.side === side);
+      const sideTrades = closedTrades.filter(t => t.side === side);
       return {
         side,
         trades: sideTrades.length,
@@ -128,7 +135,7 @@ router.get('/summary', async (req: Request, res: Response) => {
       averageLoss,
       bestTrade,
       worstTrade,
-      maxDrawdown: 0,
+      maxDrawdown,
       totalLots,
     };
 

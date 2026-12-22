@@ -43,9 +43,11 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { format } from 'date-fns';
-import { CandlestickChart, ChartCandle, ChartIndicators, DrawingItem, PlannedOrderPreview } from '../components/backtest/TradingViewChart';
+import { CandlestickChart, ChartCandle, ChartIndicators, ChartOverlayLine, DrawingItem, PlannedOrderPreview } from '../components/backtest/TradingViewChart';
 import { DrawingToolbar, DrawingTool } from '../components/backtest/DrawingToolbar';
-import { ReplayControls, ReplaySpeed, ChartTimeframe, AppMode } from '../components/backtest/ReplayControls';
+import { ReplayControls, ReplaySpeed, ReplayPlaybackStyle, ChartTimeframe, AppMode } from '../components/backtest/ReplayControls';
+import { QuickTradePill } from '../components/backtest/QuickTradePill';
+import { buildSyntheticCandlePath } from '../components/backtest/microTickHelper';
 import { SymbolPicker, SymbolOption, getCanonicalProvider } from '../components/backtest/SymbolPicker';
 import { getCachedCandles, setCachedCandles } from '../services/indexedDbCache';
 import { ReplayTimeline } from '../components/backtest/ReplayTimeline';
@@ -55,6 +57,23 @@ import { BacktestStats } from '../components/backtest/BacktestStats';
 import { TradeHistory } from '../components/backtest/TradeHistory';
 import { TradeNotificationToast, type TradeToastItem } from '../components/backtest/TradeNotificationToast';
 import { AiReplayCopilot, type AiCopilotSignal } from '../components/backtest/AiReplayCopilot';
+import { MartingaleSimPanel } from '../components/backtest/MartingaleSimPanel';
+import {
+  DEFAULT_MARTINGALE_CONFIG,
+  MartingaleConfig,
+  MartingaleSide,
+  MartingaleState,
+  calcPositionPnl,
+  closeAllPositions,
+  closeSideBasket,
+  closeSinglePosition,
+  computeMetrics,
+  computeSpreadPrice,
+  createInitialMartingaleState,
+  formatAccountNumber,
+  openManualSeed,
+  stepMartingaleCandle,
+} from '../components/backtest/martingaleEngine';
 import {
   PendingOrderRecord,
   OrderExecutionType,
@@ -118,6 +137,12 @@ export default function Backtest() {
   // Playback & Follow State
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speed, setSpeed] = useState<ReplaySpeed>(2);
+  const [playbackStyle, setPlaybackStyle] = useState<ReplayPlaybackStyle>('tick');
+  const playbackStyleRef = useRef<ReplayPlaybackStyle>('tick');
+  playbackStyleRef.current = playbackStyle;
+  const smoothBarRef = useRef<ChartCandle | null>(null);
+  const smoothPathRef = useRef<number[]>([]);
+  const smoothIdxRef = useRef<number>(0);
   const [followReplay, setFollowReplay] = useState<boolean>(true);
 
   // ── Single Source of Truth for Trades ──
@@ -407,8 +432,230 @@ export default function Backtest() {
   // UI Workspace State
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isOrderPanelOpen, setIsOrderPanelOpen] = useState<boolean>(true);
+  const [rightSidebarTab, setRightSidebarTab] = useState<'ORDER' | 'MARTINGALE'>('ORDER');
   const [isAiCopilotOpen, setIsAiCopilotOpen] = useState<boolean>(true);
+
+  // ── MT5-Style Martingale Grid Simulator State (isolated from standard replay sessions) ──
+  const [martingaleConfig, setMartingaleConfig] = useState<MartingaleConfig>(DEFAULT_MARTINGALE_CONFIG);
+  const [martingaleState, setMartingaleState] = useState<MartingaleState>(() =>
+    createInitialMartingaleState(DEFAULT_MARTINGALE_CONFIG),
+  );
+  const martingaleConfigRef = useRef<MartingaleConfig>(martingaleConfig);
+  const rightSidebarTabRef = useRef<'ORDER' | 'MARTINGALE'>(rightSidebarTab);
+  const lastMartingaleCandleMsRef = useRef<number | null>(null);
+  const lastMartingaleSymbolRef = useRef<string>(symbol);
+  useEffect(() => {
+    martingaleConfigRef.current = martingaleConfig;
+  }, [martingaleConfig]);
+  useEffect(() => {
+    rightSidebarTabRef.current = rightSidebarTab;
+  }, [rightSidebarTab]);
+
+  // Step Martingale engine once per new candle during ReplayFX, or keep Bid/Ask synced
+  useEffect(() => {
+    if (symbol !== lastMartingaleSymbolRef.current) {
+      lastMartingaleSymbolRef.current = symbol;
+      lastMartingaleCandleMsRef.current = null;
+    }
+    if (candles.length === 0) return;
+    const latest = candles[candles.length - 1];
+    const latestMs = new Date(latest.time).getTime();
+    if (!Number.isFinite(latestMs)) return;
+
+    const cfg = martingaleConfigRef.current;
+    const prevMs = lastMartingaleCandleMsRef.current;
+    const spreadPrice = computeSpreadPrice(cfg);
+
+    if (prevMs === null || appMode !== 'replay' || latestMs < prevMs) {
+      lastMartingaleCandleMsRef.current = latestMs;
+      setMartingaleState((prev) => ({
+        ...prev,
+        lastBid: latest.close,
+        lastAsk: latest.close + spreadPrice,
+        lastCandleTime: new Date(latestMs).toISOString(),
+      }));
+      return;
+    }
+
+    if (latestMs > prevMs) {
+      lastMartingaleCandleMsRef.current = latestMs;
+      setMartingaleState((prev) => {
+        const shouldStep = prev.isRunning || prev.positions.length > 0 || rightSidebarTabRef.current === 'MARTINGALE';
+        if (!shouldStep) {
+          return {
+            ...prev,
+            lastBid: latest.close,
+            lastAsk: latest.close + spreadPrice,
+            lastCandleTime: new Date(latestMs).toISOString(),
+          };
+        }
+        return stepMartingaleCandle(prev, latest, cfg);
+      });
+    }
+  }, [candles, symbol, appMode]);
+
+  const martingaleMetrics = useMemo(
+    () => computeMetrics(martingaleState, martingaleConfig),
+    [martingaleState, martingaleConfig],
+  );
+
+  const martingaleOverlayLines = useMemo<ChartOverlayLine[]>(() => {
+    const active = martingaleState.isRunning || martingaleState.positions.length > 0 || (martingaleConfig.showGridLines && rightSidebarTab === 'MARTINGALE');
+    if (!active || martingaleMetrics.bid <= 0) return [];
+    const lines: ChartOverlayLine[] = [];
+    const { bid, ask, buyBasket, sellBasket } = martingaleMetrics;
+    const fmtCompact = (val: number) => {
+      const sign = val >= 0 ? '+' : '-';
+      const abs = Math.abs(val);
+      if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+      if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
+      return `${sign}${abs.toFixed(0)}`;
+    };
+
+    if (martingaleConfig.showBidAskLines) {
+      lines.push({
+        id: 'BID',
+        price: bid,
+        title: 'BID',
+        color: '#DC2626',
+        lineWidth: 1,
+        lineStyle: 'dotted',
+      });
+      lines.push({
+        id: 'ASK',
+        price: ask,
+        title: 'ASK',
+        color: '#2563EB',
+        lineWidth: 1,
+        lineStyle: 'dotted',
+      });
+    }
+
+    if (martingaleConfig.showGridLines) {
+      for (const pos of martingaleState.positions) {
+        const isBuy = pos.side === 'BUY';
+        lines.push({
+          id: `POS_${pos.id}`,
+          price: pos.openPrice,
+          title: `#${pos.layer} ${isBuy ? 'B' : 'S'} ${pos.lot.toFixed(2)}L`,
+          color: isBuy ? '#1E40AF' : '#9F1239',
+          lineWidth: 1,
+          lineStyle: 'dashed',
+        });
+      }
+
+      for (const basket of [buyBasket, sellBasket]) {
+        if (!basket) continue;
+        lines.push({
+          id: `${basket.side}_BE`,
+          price: basket.avgEntry,
+          title: `BE ${basket.totalLot.toFixed(2)}L`,
+          color: '#D97706',
+          lineWidth: 1,
+          lineStyle: 'dashed',
+        });
+        if (basket.tpPrice !== null) {
+          lines.push({
+            id: `${basket.side}_TP`,
+            price: basket.tpPrice,
+            title: `TP ${fmtCompact(basket.tpEstimatedPnlAccount ?? 0)}`,
+            color: '#059669',
+            lineWidth: 1,
+            lineStyle: 'solid',
+          });
+        }
+        if (basket.slPrice !== null) {
+          lines.push({
+            id: `${basket.side}_SL`,
+            price: basket.slPrice,
+            title: `SL ${fmtCompact(basket.slEstimatedPnlAccount ?? 0)}`,
+            color: '#EA580C',
+            lineWidth: 1,
+            lineStyle: 'solid',
+          });
+        }
+        if (basket.nextGridPrice !== null && basket.nextGridLot !== null) {
+          lines.push({
+            id: `${basket.side}_GRID`,
+            price: basket.nextGridPrice,
+            title: `G#${basket.gridLayers + 1} ${basket.nextGridLot.toFixed(2)}L`,
+            color: '#7C3AED',
+            lineWidth: 1,
+            lineStyle: 'dotted',
+          });
+        }
+        if (basket.nextStopPrice !== null && basket.nextStopLot !== null) {
+          lines.push({
+            id: `${basket.side}_STOP`,
+            price: basket.nextStopPrice,
+            title: `${basket.side === 'BUY' ? 'B-STOP' : 'S-STOP'} ${basket.nextStopLot.toFixed(2)}L`,
+            color: '#0284C7',
+            lineWidth: 1,
+            lineStyle: 'dashed',
+          });
+        }
+      }
+    }
+
+    return lines;
+  }, [rightSidebarTab, martingaleState, martingaleConfig, martingaleMetrics]);
+
+  const handleMartingaleConfigChange = useCallback((patch: Partial<MartingaleConfig>) => {
+    setMartingaleConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleToggleMartingaleBot = useCallback(() => {
+    setMartingaleState((prev) => {
+      const nextRunning = !prev.isRunning;
+      if (nextRunning && prev.positions.length === 0 && prev.lastBid > 0) {
+        const cfg = martingaleConfigRef.current;
+        let next: MartingaleState = { ...prev, isRunning: true };
+        const sides: MartingaleSide[] = cfg.direction === 'BOTH' ? ['BUY', 'SELL'] : [cfg.direction];
+        for (const s of sides) {
+          next = openManualSeed(next, s, cfg, prev.lastCandleTime ?? undefined);
+        }
+        return { ...next, statusNote: `Bot RUNNING (${cfg.direction}) — seed layer dibuka.` };
+      }
+      return {
+        ...prev,
+        isRunning: nextRunning,
+        statusNote: nextRunning ? 'Bot RUNNING — menunggu grid / TP berikutnya.' : 'Bot PAUSED — posisi aktif tetap terpantau SL/TP.',
+      };
+    });
+  }, []);
+
+  const handleMartingaleManualEntry = useCallback((side: MartingaleSide) => {
+    setMartingaleState((prev) => openManualSeed(prev, side, martingaleConfigRef.current, prev.lastCandleTime ?? undefined));
+  }, []);
+
+  const handleMartingaleCloseAll = useCallback(() => {
+    setMartingaleState((prev) => closeAllPositions(prev, martingaleConfigRef.current, 'MANUAL'));
+  }, []);
+
+  const handleMartingaleCloseSide = useCallback((side: MartingaleSide) => {
+    setMartingaleState((prev) => closeSideBasket(prev, side, martingaleConfigRef.current, 'MANUAL'));
+  }, []);
+
+  const handleMartingaleClosePos = useCallback((posId: string) => {
+    setMartingaleState((prev) => closeSinglePosition(prev, posId, martingaleConfigRef.current));
+  }, []);
+
+  const handleMartingaleReset = useCallback(() => {
+    const latest = candlesRef.current[candlesRef.current.length - 1];
+    const bid = latest ? latest.close : 0;
+    const t = latest ? new Date(latest.time).toISOString() : null;
+    setMartingaleState(createInitialMartingaleState(martingaleConfigRef.current, bid, t));
+  }, []);
+
+  const handleToggleMartingalePanel = useCallback(() => {
+    setIsOrderPanelOpen((prev) => !prev);
+  }, []);
   const [isVisualOrderActive, setIsVisualOrderActive] = useState<boolean>(false);
+  const isVisualOrderActiveRef = useRef<boolean>(false);
+  const handleOrderPanelPlannedTradeChange = useCallback((next: PlannedOrderPreview | null) => {
+    if (isVisualOrderActiveRef.current) return;
+    setPlannedTrade(next);
+  }, []);
   const [tradeSide, setTradeSide] = useState<TradeSide>('LONG');
   const [bottomDrawerTab, setBottomDrawerTab] = useState<'NONE' | 'STATS' | 'HISTORY'>('NONE');
   const [isJumpDialogOpen, setIsJumpDialogOpen] = useState<boolean>(false);
@@ -458,6 +705,9 @@ export default function Backtest() {
     candleBufferRef.current = [];
     hasReachedDatasetEndRef.current = false;
     isSteppingRef.current = false;
+    smoothBarRef.current = null;
+    smoothPathRef.current = [];
+    smoothIdxRef.current = 0;
   }, []);
 
   const [activeToast, setActiveToast] = useState<TradeToastItem | null>(null);
@@ -838,6 +1088,10 @@ export default function Backtest() {
 
   // ── 5. User confirms replay start from selection cursor ──
   const handleConfirmReplayStart = async (time: Date) => {
+    stopPlayback();
+    smoothBarRef.current = null;
+    smoothPathRef.current = [];
+    smoothIdxRef.current = 0;
     setAppMode('replay');
     setSelectionTime(null);
     await initReplaySession(time, timeframe);
@@ -1353,6 +1607,9 @@ export default function Backtest() {
   // ── 10. Step Back Engine ──
   const stepBack = useCallback(() => {
     clearCandleBuffer();
+    smoothBarRef.current = null;
+    smoothPathRef.current = [];
+    smoothIdxRef.current = 0;
     const currentCandles = candlesRef.current;
     if (currentCandles.length <= 1 || appMode !== 'replay') return;
     setCandles((prev) => {
@@ -1390,14 +1647,104 @@ export default function Backtest() {
     setIsPlaying(true);
   }, [appMode, loading, stopPlayback, showToast, symbol]);
 
-  // ── 11. Replay Loop ──
+  // ── 11. Replay Loop (Smooth TICK or Fast BAR like TradingView) ──
   useEffect(() => {
     if (!isPlaying || appMode !== 'replay') return;
     let timer: NodeJS.Timeout | null = null;
     let isCancelled = false;
 
+    const finalizeSmoothBar = async () => {
+      const doneBar = smoothBarRef.current;
+      smoothBarRef.current = null;
+      smoothPathRef.current = [];
+      smoothIdxRef.current = 0;
+      if (!doneBar) return 'STEPPED';
+      const doneT = new Date(doneBar.time).getTime();
+      const cur = candlesRef.current;
+      if (cur.length > 0 && new Date(cur[cur.length - 1].time).getTime() === doneT) {
+        candlesRef.current = cur.slice(0, cur.length - 1);
+      }
+      // Re-inject at front of buffer so existing stepForward evaluates pending orders, SL/TP & DB sync identically
+      candleBufferRef.current.unshift(doneBar);
+      return stepForward();
+    };
+
     const tick = () => {
       if (isCancelled || !isPlayingRef.current || appMode !== 'replay') return;
+
+      if (playbackStyleRef.current === 'tick') {
+        if (!smoothBarRef.current) {
+          const currentCandles = candlesRef.current;
+          if (currentCandles.length === 0) return;
+          const lastCandle = currentCandles[currentCandles.length - 1];
+          const lastT = new Date(lastCandle.time).getTime();
+          while (candleBufferRef.current.length > 0) {
+            const bt = new Date(candleBufferRef.current[0].time).getTime();
+            if (bt <= lastT) candleBufferRef.current.shift();
+            else break;
+          }
+          if (candleBufferRef.current.length > 0) {
+            const nextBar = candleBufferRef.current.shift()!;
+            smoothBarRef.current = nextBar;
+            smoothPathRef.current = buildSyntheticCandlePath(nextBar, 12, symbol.includes('JPY') ? 3 : 2);
+            smoothIdxRef.current = 0;
+          } else {
+            // Buffer empty: fetch one bar cleanly via stepForward (which also prefetches ahead)
+            void stepForward().then((status) => {
+              if (isCancelled || !isPlayingRef.current || appMode !== 'replay' || status === 'END' || status === 'ERROR' || hasReachedDatasetEndRef.current) return;
+              const curSpeed = speedRef.current;
+              const intervalMs = curSpeed >= 25 ? 25 : curSpeed === 10 ? 50 : Math.max(80, 420 / curSpeed);
+              timer = setTimeout(tick, intervalMs);
+            });
+            return;
+          }
+        }
+
+        const bar = smoothBarRef.current;
+        const path = smoothPathRef.current;
+        const idx = smoothIdxRef.current;
+        const px = path[idx];
+        if (bar && px !== undefined) {
+          let hi = bar.open;
+          let lo = bar.open;
+          for (let i = 0; i <= idx; i++) {
+            if (path[i] > hi) hi = path[i];
+            if (path[i] < lo) lo = path[i];
+          }
+          const forming: ChartCandle = {
+            time: bar.time,
+            open: bar.open,
+            high: hi,
+            low: lo,
+            close: px,
+          };
+          const bt = new Date(bar.time).getTime();
+          setCandles((prev) => {
+            if (prev.length === 0) return [forming];
+            const lt = new Date(prev[prev.length - 1].time).getTime();
+            if (lt === bt) {
+              const copy = prev.slice();
+              copy[copy.length - 1] = forming;
+              return copy;
+            }
+            return [...prev, forming];
+          });
+          setReplayTime(new Date(bar.time));
+          const curSpeed = speedRef.current;
+          const microMs = curSpeed >= 25 ? 12 : curSpeed === 10 ? 22 : curSpeed === 5 ? 42 : curSpeed === 2 ? 85 : 165;
+          if (idx + 1 >= path.length) {
+            void finalizeSmoothBar().then((status) => {
+              if (isCancelled || !isPlayingRef.current || appMode !== 'replay' || status === 'END' || status === 'ERROR' || hasReachedDatasetEndRef.current) return;
+              timer = setTimeout(tick, microMs);
+            });
+          } else {
+            smoothIdxRef.current = idx + 1;
+            timer = setTimeout(tick, microMs);
+          }
+          return;
+        }
+      }
+
       void stepForward().then((status) => {
         if (
           isCancelled ||
@@ -1410,19 +1757,18 @@ export default function Backtest() {
           return;
         }
         const curSpeed = speedRef.current;
-        const intervalMs = curSpeed === 10 ? 30 : curSpeed === 5 ? 80 : Math.max(100, 1000 / curSpeed);
+        const intervalMs = curSpeed >= 25 ? 25 : curSpeed === 10 ? 45 : curSpeed === 5 ? 90 : Math.max(100, 900 / curSpeed);
         timer = setTimeout(tick, intervalMs);
       });
     };
 
-    // Start promptly (~50ms) so clicking Play responds immediately
-    timer = setTimeout(tick, 50);
+    timer = setTimeout(tick, 40);
 
     return () => {
       isCancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [isPlaying, speed, stepForward, appMode]);
+  }, [isPlaying, speed, playbackStyle, stepForward, appMode, symbol]);
 
   // ── 12. Open Trade Handler (Strict Single Active Trade) ──
   const handleOpenTrade = async (tradeParams: {
@@ -1802,6 +2148,7 @@ export default function Backtest() {
     }
 
     if (isVisualOrderActive) {
+      isVisualOrderActiveRef.current = false;
       setIsVisualOrderActive(false);
       return;
     }
@@ -1829,6 +2176,7 @@ export default function Backtest() {
       return;
     }
     setTradeSide(side);
+    isVisualOrderActiveRef.current = false;
     setIsVisualOrderActive(false);
     setPlannedTrade(null);
     setIsOrderPanelOpen(true);
@@ -1903,6 +2251,7 @@ export default function Backtest() {
     setControlledEntryPrice(tradeParams.entryPrice);
     setControlledSlPrice(tradeParams.slPrice);
     setControlledTpPrice(tradeParams.tpPrice);
+    isVisualOrderActiveRef.current = true;
     setIsVisualOrderActive(true);
     setIsOrderPanelOpen(false);
     setMobileSheetOpen(false);
@@ -1913,6 +2262,7 @@ export default function Backtest() {
     if (editingPendingOrderIdRef.current === id) {
       editingPendingOrderIdRef.current = null;
       originalPendingOrderRef.current = null;
+      isVisualOrderActiveRef.current = false;
       setIsVisualOrderActive(false);
       setPlannedTrade(null);
       setControlledEntryPrice(null);
@@ -1968,6 +2318,7 @@ export default function Backtest() {
     setControlledEntryPrice(po.entryPrice);
     setControlledSlPrice(po.slPrice);
     setControlledTpPrice(po.tpPrice);
+    isVisualOrderActiveRef.current = true;
     setIsVisualOrderActive(true);
     setIsOrderPanelOpen(false);
     setMobileSheetOpen(false);
@@ -2065,6 +2416,7 @@ export default function Backtest() {
       placedTime: new Date(),
     };
     setPendingOrders((prev) => [...prev, newPending]);
+    isVisualOrderActiveRef.current = false;
     setIsVisualOrderActive(false);
     setPlannedTrade(null);
     setControlledEntryPrice(null);
@@ -2112,6 +2464,7 @@ export default function Backtest() {
       riskAmount: plannedTrade.riskAmount,
     });
 
+    isVisualOrderActiveRef.current = false;
     setIsVisualOrderActive(false);
     setPlannedTrade(null);
     setControlledEntryPrice(null);
@@ -2126,6 +2479,7 @@ export default function Backtest() {
       editingPendingOrderIdRef.current = null;
       originalPendingOrderRef.current = null;
     }
+    isVisualOrderActiveRef.current = false;
     setIsVisualOrderActive(false);
     setPlannedTrade(null);
     setControlledEntryPrice(null);
@@ -2703,7 +3057,21 @@ export default function Backtest() {
           floatingPnL={liveFloatingPnl}
           floatingR={liveFloatingR}
           hasOpenPositions={Boolean(activeTrade && activeTrade.status === 'OPEN')}
+          overlayLines={martingaleOverlayLines}
         />
+        {activeTool !== 'cursor' && (
+          <div className="md:hidden absolute top-2 left-2 z-30 flex items-center gap-1.5 bg-[#121212] text-white px-2.5 py-1 border border-white/20 shadow-[2px_2px_0px_0px_#FFD000] text-[10px] font-mono font-bold">
+            <span className="uppercase">{activeTool.replace('_', ' ')}</span>
+            <span className="text-white/70">• tarik di chart</span>
+            <button
+              type="button"
+              onClick={() => setActiveTool('cursor')}
+              className="ml-1 px-1.5 py-0.5 bg-[#DC2626] text-white font-black uppercase text-[9px] cursor-pointer"
+            >
+              Batal
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Context line: compact price + session trades + active trade info. */}
@@ -2835,17 +3203,28 @@ export default function Backtest() {
                 <ChevronRight className="w-5 h-5" />
               </button>
 
-              {/* Replay Speed Toggle */}
+              {/* Replay Mode & Speed Toggle (TICK halus / BAR cepat) */}
+              <button
+                type="button"
+                onClick={() => setPlaybackStyle((st) => (st === 'tick' ? 'bar' : 'tick'))}
+                className={`mobile-icon-btn font-mono font-black text-[10px] min-w-[36px] border-2 border-[#121212] cursor-pointer ${
+                  playbackStyle === 'tick' ? 'bg-[#059669] text-white' : 'bg-[#1040C0] text-white'
+                }`}
+                aria-label={`Mode replay: ${playbackStyle}`}
+                title="Ganti Mode Gerak Candle (TICK halus / BAR cepat)"
+              >
+                {playbackStyle.toUpperCase()}
+              </button>
               <button
                 type="button"
                 onClick={() => {
-                  const speeds: ReplaySpeed[] = [1, 2, 5, 10];
+                  const speeds: ReplaySpeed[] = [1, 2, 5, 10, 25];
                   const next = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
                   setSpeed(next);
                 }}
                 className="mobile-icon-btn font-mono font-black text-xs min-w-[36px] bg-white border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
                 aria-label={`Kecepatan replay: ${speed}x`}
-                title="Ganti Kecepatan Replay (1x, 2x, 5x, 10x)"
+                title="Ganti Kecepatan Replay (1x, 2x, 5x, 10x, 25x)"
               >
                 {speed}x
               </button>
@@ -3085,37 +3464,59 @@ export default function Backtest() {
             )}
 
             {mobileSheetKind === 'ORDER' && (
-              <OrderPanel
-                ref={mobileOrderPanelRef}
-                symbol={symbol}
-                candles={candles}
-                currentPrice={currentPrice}
-                balance={balance}
-                riskPercent={riskPercent}
-                onRiskPercentChange={setRiskPercent}
-                activeTrade={activeTrade}
-                pendingOrders={pendingOrders}
-                onCancelPendingOrder={handleCancelPendingOrder}
-                onEditPendingOrder={handleEditPendingOrder}
-                onOpenTrade={handleOpenTrade}
-                onPlaceOrder={handlePlaceOrder}
-                onCloseTrade={handleManualClose}
-                onModifyTrade={handleModifyActiveTrade}
-                selectedSideOverride={tradeSide}
-                onSideChange={setTradeSide}
-                intrabarWarning={intrabarWarning}
-                isSubmitting={isSubmittingTrade}
-                appMode={appMode}
-                onActivateReplay={handleActivateBarReplay}
-                onPlannedTradeChange={setPlannedTrade}
-                onPickChartEntry={handlePickChartEntry}
-                onVisualOrderSubmit={handleSubmitVisualOrder}
-                controlledEntryPrice={controlledEntryPrice}
-                controlledSlPrice={controlledSlPrice}
-                controlledTpPrice={controlledTpPrice}
-                lockRR={lockRR}
-                onToggleLockRR={() => setLockRR(!lockRR)}
-              />
+              <div className="flex flex-col">
+                <MartingaleSimPanel
+                  compactBot
+                  symbol={symbol}
+                  config={martingaleConfig}
+                  state={martingaleState}
+                  metrics={martingaleMetrics}
+                  isReplayMode={appMode === 'replay'}
+                  isChartPlaying={isPlaying}
+                  onConfigChange={handleMartingaleConfigChange}
+                  onToggleBot={handleToggleMartingaleBot}
+                  onToggleChartPlay={togglePlayback}
+                  onStepForward={stepForward}
+                  onActivateReplay={handleActivateBarReplay}
+                  onManualEntry={handleMartingaleManualEntry}
+                  onManualCloseAll={handleMartingaleCloseAll}
+                  onManualCloseSide={handleMartingaleCloseSide}
+                  onClosePosition={handleMartingaleClosePos}
+                  onReset={handleMartingaleReset}
+                />
+                <OrderPanel
+                  ref={mobileOrderPanelRef}
+                  symbol={symbol}
+                  candles={candles}
+                  currentPrice={currentPrice}
+                  balance={balance}
+                  riskPercent={riskPercent}
+                  onRiskPercentChange={setRiskPercent}
+                  activeTrade={activeTrade}
+                  pendingOrders={pendingOrders}
+                  onCancelPendingOrder={handleCancelPendingOrder}
+                  onEditPendingOrder={handleEditPendingOrder}
+                  onOpenTrade={handleOpenTrade}
+                  onPlaceOrder={handlePlaceOrder}
+                  onCloseTrade={handleManualClose}
+                  onModifyTrade={handleModifyActiveTrade}
+                  selectedSideOverride={tradeSide}
+                  onSideChange={setTradeSide}
+                  intrabarWarning={intrabarWarning}
+                  isSubmitting={isSubmittingTrade}
+                  appMode={appMode}
+                  onActivateReplay={handleActivateBarReplay}
+                  onPlannedTradeChange={handleOrderPanelPlannedTradeChange}
+                  suppressPlannedSync={isVisualOrderActive}
+                  onPickChartEntry={handlePickChartEntry}
+                  onVisualOrderSubmit={handleSubmitVisualOrder}
+                  controlledEntryPrice={controlledEntryPrice}
+                  controlledSlPrice={controlledSlPrice}
+                  controlledTpPrice={controlledTpPrice}
+                  lockRR={lockRR}
+                  onToggleLockRR={() => setLockRR(!lockRR)}
+                />
+              </div>
             )}
 
             {mobileSheetKind === 'TOOLS' && (
@@ -3357,6 +3758,12 @@ export default function Backtest() {
                 autoPilotSpeed={autoPilotSpeed}
                 onChangeAutoPilotSpeed={setAutoPilotSpeed}
                 autoPilotStatusLog={autoPilotStatusLog}
+                onAddDrawings={(items) => handleDrawingsChange([...drawings, ...items])}
+                onClearDrawings={() => {
+                  handleDrawingsChange([]);
+                  setSelectedDrawingId(null);
+                }}
+                isLiveRealMode={false}
                 onClose={() => setMobileSheetOpen(false)}
                 onApplySignal={(sig: AiCopilotSignal) => {
                   if (sig.action === 'BUY') {
@@ -3453,6 +3860,8 @@ export default function Backtest() {
           onReset={replayReset ?? (() => {})}
           speed={speed}
           onSpeedChange={setSpeed}
+          playbackStyle={playbackStyle}
+          onPlaybackStyleChange={setPlaybackStyle}
           timeframe={timeframe}
           onTimeframeChange={handleTimeframeChange}
           symbol={symbol}
@@ -3579,6 +3988,7 @@ export default function Backtest() {
               floatingPnL={liveFloatingPnl}
               floatingR={liveFloatingR}
               hasOpenPositions={Boolean(activeTrade && activeTrade.status === 'OPEN')}
+              overlayLines={martingaleOverlayLines}
             />
 
             {/* ── Floating Draggable AI Replay Copilot Overlay ── */}
@@ -3612,6 +4022,12 @@ export default function Backtest() {
                     autoPilotSpeed={autoPilotSpeed}
                     onChangeAutoPilotSpeed={setAutoPilotSpeed}
                     autoPilotStatusLog={autoPilotStatusLog}
+                    onAddDrawings={(items) => handleDrawingsChange([...drawings, ...items])}
+                    onClearDrawings={() => {
+                      handleDrawingsChange([]);
+                      setSelectedDrawingId(null);
+                    }}
+                    isLiveRealMode={false}
                     onClose={() => setIsAiCopilotOpen(false)}
                     onApplySignal={(sig: AiCopilotSignal) => {
                       if (sig.action === 'BUY') {
@@ -3782,38 +4198,60 @@ export default function Backtest() {
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
             className="flex-shrink-0 border-l-2 border-[#121212] bg-[#F4F4F0] flex flex-col h-full overflow-hidden z-20"
           >
-            <div className="w-72 lg:w-80 h-full flex flex-col overflow-y-auto">
-              <OrderPanel
-                ref={orderPanelRef}
-                symbol={symbol}
-                candles={candles}
-                currentPrice={currentPrice}
-                balance={balance}
-                riskPercent={riskPercent}
-                onRiskPercentChange={setRiskPercent}
-                activeTrade={activeTrade}
-                pendingOrders={pendingOrders}
-                onCancelPendingOrder={handleCancelPendingOrder}
-                onEditPendingOrder={handleEditPendingOrder}
-                onOpenTrade={handleOpenTrade}
-                onPlaceOrder={handlePlaceOrder}
-                onCloseTrade={handleManualClose}
-                onModifyTrade={handleModifyActiveTrade}
-                selectedSideOverride={tradeSide}
-                onSideChange={setTradeSide}
-                intrabarWarning={intrabarWarning}
-                isSubmitting={isSubmittingTrade}
-                appMode={appMode}
-                onActivateReplay={handleActivateBarReplay}
-                onPlannedTradeChange={setPlannedTrade}
-                onPickChartEntry={handlePickChartEntry}
-                onVisualOrderSubmit={handleSubmitVisualOrder}
-                controlledEntryPrice={controlledEntryPrice}
-                controlledSlPrice={controlledSlPrice}
-                controlledTpPrice={controlledTpPrice}
-                lockRR={lockRR}
-                onToggleLockRR={() => setLockRR(!lockRR)}
-              />
+            <div className="w-72 lg:w-80 h-full flex flex-col overflow-hidden">
+              <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+                <MartingaleSimPanel
+                  compactBot
+                  symbol={symbol}
+                  config={martingaleConfig}
+                  state={martingaleState}
+                  metrics={martingaleMetrics}
+                  isReplayMode={appMode === 'replay'}
+                  isChartPlaying={isPlaying}
+                  onConfigChange={handleMartingaleConfigChange}
+                  onToggleBot={handleToggleMartingaleBot}
+                  onToggleChartPlay={togglePlayback}
+                  onStepForward={stepForward}
+                  onActivateReplay={handleActivateBarReplay}
+                  onManualEntry={handleMartingaleManualEntry}
+                  onManualCloseAll={handleMartingaleCloseAll}
+                  onManualCloseSide={handleMartingaleCloseSide}
+                  onClosePosition={handleMartingaleClosePos}
+                  onReset={handleMartingaleReset}
+                />
+                <OrderPanel
+                  ref={orderPanelRef}
+                  symbol={symbol}
+                  candles={candles}
+                  currentPrice={currentPrice}
+                  balance={balance}
+                  riskPercent={riskPercent}
+                  onRiskPercentChange={setRiskPercent}
+                  activeTrade={activeTrade}
+                  pendingOrders={pendingOrders}
+                  onCancelPendingOrder={handleCancelPendingOrder}
+                  onEditPendingOrder={handleEditPendingOrder}
+                  onOpenTrade={handleOpenTrade}
+                  onPlaceOrder={handlePlaceOrder}
+                  onCloseTrade={handleManualClose}
+                  onModifyTrade={handleModifyActiveTrade}
+                  selectedSideOverride={tradeSide}
+                  onSideChange={setTradeSide}
+                  intrabarWarning={intrabarWarning}
+                  isSubmitting={isSubmittingTrade}
+                  appMode={appMode}
+                  onActivateReplay={handleActivateBarReplay}
+                  onPlannedTradeChange={handleOrderPanelPlannedTradeChange}
+                  suppressPlannedSync={isVisualOrderActive}
+                  onPickChartEntry={handlePickChartEntry}
+                  onVisualOrderSubmit={handleSubmitVisualOrder}
+                  controlledEntryPrice={controlledEntryPrice}
+                  controlledSlPrice={controlledSlPrice}
+                  controlledTpPrice={controlledTpPrice}
+                  lockRR={lockRR}
+                  onToggleLockRR={() => setLockRR(!lockRR)}
+                />
+              </div>
             </div>
           </motion.aside>
         )}
@@ -3829,8 +4267,13 @@ export default function Backtest() {
       {mobileTerminal}
       {desktopWorkspace}
 
-      {/* Quick Trade Floating Actions - Rendered once at root to prevent multi-mount ref hijacking */}
-      {renderQuickTradePill()}
+      {/* Shared Draggable Quick Trade Floating Pill */}
+      <QuickTradePill
+        visible={appMode !== 'selecting' && !isSubmittingTrade && !activeTrade}
+        onBuy={() => handleChartOrderOpen('LONG')}
+        onSell={() => handleChartOrderOpen('SHORT')}
+        resetKey={`${urlSessionId || 'none'}-${loading}-${appMode}`}
+      />
 
       {/* ── Konfirmasi Keluar Replay Dialog ── */}
       <AnimatePresence>

@@ -7,11 +7,21 @@
     "postinstall": "npm run install:server && npm run install:client",
     "install:server": "npm install --prefix server",
     "install:client": "npm install --prefix client",
+    "setup:unix": "bash scripts/setup.sh",
+    "setup:win": "powershell -ExecutionPolicy Bypass -File scripts/setup.ps1",
     "dev": "concurrently -n \"server,client\" -c \"cyan,magenta\" \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
     "dev:clean": "fuser -k 5000/tcp 2>/dev/null || true; fuser -k 3000/tcp 2>/dev/null || true; npm run dev",
+    "check": "npm run check:server && npm run check:client && npm run check:mcp",
+    "check:server": "npx --prefix server tsc --noEmit -p server/tsconfig.json",
+    "check:client": "npx --prefix client tsc --noEmit -p client/tsconfig.json && npm run build --prefix client",
+    "check:mcp": "node --check server/integrations/mcp/replayfx-chart-mcp.mjs",
+    "mcp:chart": "node server/integrations/mcp/replayfx-chart-mcp.mjs",
     "prisma:generate": "npm run prisma:generate --prefix server",
     "prisma:push": "npm run prisma:push --prefix server",
-    "prisma:studio": "npm run prisma:studio --prefix server"
+    "prisma:studio": "npm run prisma:studio --prefix server",
+    "data:status": "node server/src/services/run_data_workflow.mjs status",
+    "data:import": "node server/src/services/run_data_workflow.mjs import",
+    "data:fetch": "node server/src/services/run_data_workflow.mjs fetch"
   },
   "dependencies": {
     "concurrently": "^8.2.2",

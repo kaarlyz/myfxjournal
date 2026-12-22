@@ -133,7 +133,7 @@ function LiveJournalContent() {
   const profitFactor = summary?.profitFactor ?? 0;
   const averageWin = summary?.averageWin ?? 0;
   const averageLoss = summary?.averageLoss ?? 0;
-  const symbolStats = Object.values(trades.reduce((acc: any, trade: any) => {
+  const symbolStats = Object.values(closedTrades.reduce((acc: any, trade: any) => {
     const key = trade.symbol || 'UNKNOWN';
     if (!acc[key]) acc[key] = { symbol: key, count: 0, pnl: 0 };
     acc[key].count += 1;
@@ -141,7 +141,7 @@ function LiveJournalContent() {
     return acc;
   }, {})).slice(0, 6) as Array<{ symbol: string; count: number; pnl: number }>;
   const sideStats = ['BUY', 'SELL'].map(side => {
-    const sideTrades = trades.filter(t => t.side === side);
+    const sideTrades = closedTrades.filter(t => t.side === side);
     return { side, count: sideTrades.length, pnl: sideTrades.reduce((sum, t) => sum + (Number(t.profit) || 0), 0) };
   });
 
@@ -158,12 +158,12 @@ function LiveJournalContent() {
   };
 
   return (
-    <div className="space-y-6 relative" ref={exportRef} id="live-journal-export-root">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center space-x-4">
-          <h1 className="text-3xl font-extrabold text-[#121212] uppercase tracking-tight font-display flex items-center gap-3">
-            <Activity className="w-8 h-8 text-[var(--profit)]" strokeWidth={3} />
-            Live Journal
+    <div className="space-y-3.5 sm:space-y-6 relative" ref={exportRef} id="live-journal-export-root">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 sm:gap-4">
+        <div className="flex items-center justify-between sm:justify-start gap-2 sm:space-x-4">
+          <h1 className="text-xl sm:text-3xl font-extrabold text-[#121212] uppercase tracking-tight font-display flex items-center gap-2 sm:gap-3">
+            <Activity className="w-6 h-6 sm:w-8 sm:h-8 text-[var(--profit)] shrink-0" strokeWidth={3} />
+            <span>Live Journal</span>
           </h1>
           <PageGuide
             title="Live Journal"
@@ -186,25 +186,32 @@ function LiveJournalContent() {
             nextAction="Jika belum ada data, buka Trading Accounts dan Integrations untuk menyambungkan MT5."
           />
         </div>
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center flex-wrap gap-1.5 sm:gap-2">
+          <Link
+            to="/live-terminal"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:px-3 sm:py-2 bg-[#089981] text-white border-2 border-[#121212] font-extrabold uppercase tracking-wider text-[10px] sm:text-[11px] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#059669]"
+          >
+            <Activity className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            <span>Live Terminal</span>
+          </Link>
           {activeAccount && (
             <>
-              <Button variant="secondary" onClick={exportLivePng} disabled={isExporting} data-export-hide>
-                <Camera className="w-4 h-4" />
+              <Button variant="secondary" size="sm" onClick={exportLivePng} disabled={isExporting} data-export-hide>
+                <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 <span>{isExporting ? 'Exporting...' : 'Export PNG'}</span>
               </Button>
-              <Button variant="secondary" onClick={() => window.open(`/reports/live/${activeAccount.id}/print`, '_blank')} data-export-hide>
-                <FileText className="w-4 h-4" />
-                <span>Preview PDF</span>
+              <Button variant="secondary" size="sm" onClick={() => window.open(`/reports/live/${activeAccount.id}/print`, '_blank')} data-export-hide>
+                <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <span>PDF</span>
               </Button>
             </>
           )}
-          <button onClick={() => { fetchTrades(); fetchSummary(); }} className="p-2 border-2 border-[#121212] bg-white hover:bg-[#F0F0F0] rounded-sm transition shadow-[2px_2px_0px_0px_#121212] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none" title="Refresh">
-            <RefreshCw className={`w-4 h-4 text-[#121212] font-bold ${loading ? 'animate-spin' : ''}`} />
+          <button onClick={() => { fetchTrades(); fetchSummary(); }} className="p-1.5 sm:p-2 border-2 border-[#121212] bg-white hover:bg-[#F0F0F0] rounded-sm transition shadow-[2px_2px_0px_0px_#121212] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none" title="Refresh">
+            <RefreshCw className={`w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#121212] font-bold ${loading ? 'animate-spin' : ''}`} />
           </button>
-          <Button variant="blue" onClick={() => setIsAdding(!isAdding)}>
-            <Plus className="w-4 h-4" />
-            <span>Add Manual Trade</span>
+          <Button variant="blue" size="sm" onClick={() => setIsAdding(!isAdding)}>
+            <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            <span>Add Trade</span>
           </Button>
         </div>
       </div>
@@ -215,13 +222,13 @@ function LiveJournalContent() {
 
       {/* Dashboard Summary Cards */}
       {activeAccount && (
-        <div className="bg-white border-2 border-[#121212] p-6 shadow-[6px_6px_0px_0px_#121212] mb-6 relative overflow-hidden">
+        <div className="bg-white border-2 border-[#121212] p-3.5 sm:p-6 shadow-[4px_4px_0px_0px_#121212] sm:shadow-[6px_6px_0px_0px_#121212] mb-4 sm:mb-6 relative overflow-hidden">
           <div className="absolute top-0 right-0 w-32 h-32 bg-[var(--profit)] opacity-5 rounded-bl-[100%]" />
           
-          <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 gap-4 border-b-4 border-[#121212] pb-6">
-            <div className="flex items-center space-x-4">
-              <div className="w-14 h-14 bg-[#F0F0F0] border-2 border-[#121212] shadow-[3px_3px_0px_0px_#121212] flex items-center justify-center font-display font-extrabold text-[15px] uppercase tracking-wider text-[#1040C0]">
-                {activeAccount.platform}
+          <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-3.5 sm:mb-6 gap-2.5 sm:gap-4 border-b-2 sm:border-b-4 border-[#121212] pb-3.5 sm:pb-6">
+            <div className="flex items-center space-x-3 sm:space-x-4">
+              <div className="w-10 h-10 sm:w-14 sm:h-14 bg-[#F0F0F0] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] sm:shadow-[3px_3px_0px_0px_#121212] flex items-center justify-center font-display font-extrabold text-[11px] sm:text-[13px] uppercase tracking-wider text-[#1040C0] shrink-0">
+                {activeAccount.platform === 'MT5_FORWARD' ? 'FWD' : activeAccount.platform}
               </div>
               <div>
                 <select value={activeAccountId || ''} onChange={(e) => setActiveAccountId(e.target.value)}
@@ -311,7 +318,9 @@ function LiveJournalContent() {
             </div>
             <div className="bg-white border-2 border-[#121212] p-3 shadow-[2px_2px_0px_0px_#121212]">
               <p className="text-[10px] font-bold text-[#717182] uppercase tracking-wider mb-0.5">Max Drawdown</p>
-              <p className="text-lg font-extrabold text-[#121212] font-number">-</p>
+              <p className="text-lg font-extrabold text-[var(--loss)] font-number">
+                {summary?.maxDrawdown ? formatPnL(-Math.abs(summary.maxDrawdown), activeAccount.currency) : '-'}
+              </p>
             </div>
           </div>
           {trades.length === 0 && (
@@ -490,7 +499,7 @@ function LiveJournalContent() {
                       {t.takeProfit && <div className="text-[11px]"><span className="text-[#717182] mr-1">TP:</span>{t.takeProfit}</div>}
                     </td>
                     <td className="px-6 py-4">
-                      {t.profit !== null ? (
+                      {t.closeTime && t.profit !== null ? (
                         <div className={`font-extrabold font-number text-[15px] ${t.profit > 0 ? 'text-[var(--profit)]' : t.profit < 0 ? 'text-[var(--loss)]' : 'text-[#717182]'}`}>
                           {formatPnL(t.profit, activeAccount?.currency || 'USD')}
                         </div>

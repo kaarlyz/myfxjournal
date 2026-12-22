@@ -79,15 +79,43 @@ export default function MarketData() {
   const fetchData = async () => {
     setLoading(true);
     try {
-      const [catRes, jobsRes] = await Promise.all([
+      const [catRes, jobsRes, pqRes] = await Promise.all([
         apiFetch(apiUrl('/mt5/catalog'), { headers: defaultHeaders() }),
         apiFetch(apiUrl('/mt5/jobs'), { headers: defaultHeaders() }),
+        apiFetch(apiUrl('/backtest/symbols'), { headers: defaultHeaders() }),
       ]);
 
+      const mergedCatalog: CatalogItem[] = [];
       if (catRes.ok) {
         const data = await catRes.json();
-        setCatalog(data.catalog || []);
+        if (Array.isArray(data.catalog)) mergedCatalog.push(...data.catalog);
       }
+      if (pqRes.ok) {
+        const pqData = await pqRes.json();
+        const pqSymbols: any[] = Array.isArray(pqData?.data) ? pqData.data : [];
+        for (const s of pqSymbols) {
+          const sym = String(s.symbol || '').toUpperCase();
+          const alreadyListed = mergedCatalog.some(
+            (c) => c.symbol.toUpperCase() === sym && String(c.provider).toUpperCase() === String(s.provider || 'PARQUET').toUpperCase(),
+          );
+          if (!alreadyListed && sym) {
+            mergedCatalog.push({
+              id: `parquet_${sym}`,
+              provider: String(s.provider || 'PARQUET'),
+              symbol: sym,
+              dataType: 'CANDLE',
+              timeframe: 'M1',
+              dateFrom: String(s.dateFrom || new Date().toISOString()),
+              dateTo: String(s.dateTo || new Date().toISOString()),
+              tickCount: 0,
+              candleCount: Number(s.candleCount || 0),
+              lastSyncedAt: String(s.dateTo || new Date().toISOString()),
+              downloadStatus: 'COMPLETE',
+            });
+          }
+        }
+      }
+      setCatalog(mergedCatalog);
       if (jobsRes.ok) {
         const data = await jobsRes.json();
         setJobs(data.jobs || []);

@@ -1,9 +1,35 @@
 import React, { useState } from 'react';
-import { Sparkles, Brain, RefreshCw, Zap, Check, ArrowUpRight, ArrowDownRight, AlertTriangle, ShieldCheck, Play, SlidersHorizontal } from 'lucide-react';
+import {
+  Sparkles,
+  Brain,
+  RefreshCw,
+  Zap,
+  Check,
+  ArrowUpRight,
+  ArrowDownRight,
+  AlertTriangle,
+  ShieldCheck,
+  Play,
+  SlidersHorizontal,
+  Send,
+  Copy,
+  Plug,
+  Volume2,
+  VolumeX,
+  Bell,
+} from 'lucide-react';
 import { Button } from '../ui/Button';
 import { Badge } from '../ui/Badge';
 import { Card, CardBody } from '../ui/Card';
 import { apiUrl, defaultHeaders } from '../../utils/api';
+import { parseCustomAiCommand } from '../../utils/aiChartAgent';
+import {
+  isTradeSoundEnabled,
+  setTradeSoundEnabled,
+  playTradeSound,
+  requestBrowserNotifPermission,
+  isBrowserNotifEnabled,
+} from '../../utils/tradeSounds';
 
 export interface AiCopilotSignal {
   action: 'BUY' | 'SELL' | 'WAIT';
@@ -33,6 +59,20 @@ interface AiReplayCopilotProps {
   onClose?: () => void;
   className?: string;
 
+  // Native Charting + MCP Bridge Props
+  onAddDrawings?: (drawings: any[]) => void;
+  onClearDrawings?: () => void;
+  isLiveRealMode?: boolean;
+  mcpEnabled?: boolean;
+  onToggleMcp?: (on: boolean) => void;
+  mcpStatus?: {
+    chartConnected: boolean;
+    mcpActiveRecently: boolean;
+    pendingCount: number;
+    mcpScriptPath?: string;
+    recentCommands?: Array<{ id: string; type: string; status: string; source: string }>;
+  } | null;
+
   // Auto-Pilot Props
   isAutoPilotActive?: boolean;
   onToggleAutoPilot?: (active: boolean) => void;
@@ -53,12 +93,27 @@ export function AiReplayCopilot({
   onPlacePending,
   onClose,
   className = '',
+  onAddDrawings,
+  onClearDrawings,
+  isLiveRealMode = false,
+  mcpEnabled = false,
+  onToggleMcp,
+  mcpStatus = null,
   isAutoPilotActive = false,
   onToggleAutoPilot,
   autoPilotSpeed = 1000,
   onChangeAutoPilotSpeed,
   autoPilotStatusLog = ''
 }: AiReplayCopilotProps) {
+  const [copilotTab, setCopilotTab] = useState<'agent' | 'mcp'>('agent');
+  const [customCmd, setCustomCmd] = useState<string>('');
+  const [cmdLoading, setCmdLoading] = useState<boolean>(false);
+  const [cmdEngineLabel, setCmdEngineLabel] = useState<string>('AGY AI');
+  const [cmdLog, setCmdLog] = useState<Array<{ cmd: string; reply: string; engine: string; isError?: boolean }>>([]);
+  const [autoExecCmd, setAutoExecCmd] = useState<boolean>(!isLiveRealMode);
+  const [copiedMcp, setCopiedMcp] = useState<boolean>(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(isTradeSoundEnabled);
+  const [notifEnabled, setNotifEnabled] = useState<boolean>(isBrowserNotifEnabled);
   const [loading, setLoading] = useState(false);
   const [signal, setSignal] = useState<AiCopilotSignal | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -98,7 +153,7 @@ export function AiReplayCopilot({
     const timeoutId = setTimeout(() => controller.abort(), 30000);
 
     try {
-      const recentCandles = candles.slice(-40);
+      const recentCandles = candles.slice(-120);
       const endpointUrl = apiUrl('/ai/analyze-chart');
       console.log('[AI Copilot] Requesting:', endpointUrl);
 
@@ -166,6 +221,165 @@ export function AiReplayCopilot({
     });
     setAppliedToast('✅ Sinyal AI Diterapkan! Parameter OrderPanel terisi otomatis.');
     setTimeout(() => setAppliedToast(null), 4000);
+  };
+
+  const mcpScriptPath =
+    mcpStatus?.mcpScriptPath || '<PATH_TO_REPO>/server/integrations/mcp/replayfx-chart-mcp.mjs';
+
+  const mcpConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        'replayfx-chart': {
+          command: 'node',
+          args: [mcpScriptPath],
+          env: {
+            REPLAYFX_API_URL: 'http://127.0.0.1:5000',
+            REPLAYFX_API_TOKEN: 'replayfx_secret_token_123',
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const runCustomCommand = async (overrideText?: string, forceLocal = false) => {
+    const text = (overrideText ?? customCmd).trim();
+    if (!text || cmdLoading) return;
+
+    if (forceLocal) {
+      const res = parseCustomAiCommand(text, {
+        symbol,
+        timeframe,
+        currentPrice,
+        candles,
+        minRR,
+        riskPercent,
+        allowAutoExecute: autoExecCmd,
+      });
+      if (res.clearDrawings && onClearDrawings) onClearDrawings();
+      if (res.drawingsToAdd.length > 0 && onAddDrawings) onAddDrawings(res.drawingsToAdd);
+      if (res.signal) {
+        setSignal(res.signal);
+        onApplySignal({
+          ...res.signal,
+          riskPercent: res.signal.riskPercent ?? riskPercent,
+          plannedRR: res.signal.plannedRR ?? minRR,
+        });
+      }
+      if (res.executeAction) {
+        if (res.executeAction.kind === 'MARKET' && onExecuteMarket) {
+          onExecuteMarket({
+            side: res.executeAction.side,
+            entryPrice: res.executeAction.entryPrice,
+            slPrice: res.executeAction.slPrice,
+            tpPrice: res.executeAction.tpPrice,
+            riskPercent,
+          });
+        } else if (res.executeAction.kind === 'PENDING' && onPlacePending) {
+          onPlacePending({
+            side: res.executeAction.side,
+            orderType: res.executeAction.orderType,
+            price: res.executeAction.entryPrice,
+            slPrice: res.executeAction.slPrice,
+            tpPrice: res.executeAction.tpPrice,
+            riskPercent,
+          });
+        }
+      }
+      playTradeSound('AI');
+      setAppliedToast(res.summary);
+      setCmdLog((prev) => [{ cmd: text, reply: res.summary, engine: 'Lokal Cepat' }, ...prev].slice(0, 6));
+      if (!overrideText) setCustomCmd('');
+      setTimeout(() => setAppliedToast(null), 5000);
+      return;
+    }
+
+    setCmdLoading(true);
+    setError(null);
+    setAppliedToast(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 42000);
+    try {
+      const res = await fetch(apiUrl('/ai/command-chart'), {
+        method: 'POST',
+        headers: defaultHeaders({ 'Content-Type': 'application/json' }),
+        signal: controller.signal,
+        body: JSON.stringify({
+          command: text,
+          symbol,
+          timeframe,
+          currentPrice,
+          recentCandles: candles.slice(-300),
+          minRR,
+          riskPercent,
+          allowAutoExecute: autoExecCmd,
+          language: 'id',
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) {
+        throw new Error(json?.error || `HTTP ${res.status} — gagal menghubungi backend AI.`);
+      }
+
+      const engine = json.meta?.modelUsed
+        ? `${String(json.meta.provider || 'AI').toUpperCase()} • ${json.meta.modelUsed}`
+        : 'AI';
+      setCmdEngineLabel(engine);
+
+      if (json.clearDrawings && onClearDrawings) onClearDrawings();
+      if (Array.isArray(json.drawings) && json.drawings.length > 0 && onAddDrawings) {
+        onAddDrawings(json.drawings);
+      }
+      if (json.signal) {
+        setSignal(json.signal);
+        if (json.signal.action !== 'WAIT') {
+          onApplySignal({
+            ...json.signal,
+            riskPercent: json.signal.riskPercent ?? riskPercent,
+            plannedRR: json.signal.plannedRR ?? minRR,
+          });
+        }
+      }
+      if (json.execute && autoExecCmd) {
+        if (json.execute.kind === 'MARKET' && onExecuteMarket) {
+          onExecuteMarket({
+            side: json.execute.side,
+            entryPrice: json.execute.entryPrice,
+            slPrice: json.execute.slPrice,
+            tpPrice: json.execute.tpPrice,
+            riskPercent,
+          });
+        } else if (json.execute.kind === 'PENDING' && onPlacePending) {
+          onPlacePending({
+            side: json.execute.side,
+            orderType: json.execute.orderType,
+            price: json.execute.entryPrice,
+            slPrice: json.execute.slPrice,
+            tpPrice: json.execute.tpPrice,
+            riskPercent,
+          });
+        }
+      }
+
+      const drawnInfo = Array.isArray(json.drawings) && json.drawings.length > 0 ? ` (${json.drawings.length} gambar)` : '';
+      const replyText = `${json.reply || 'Selesai.'}${drawnInfo}`;
+      playTradeSound('AI');
+      setAppliedToast(replyText);
+      setCmdLog((prev) => [{ cmd: text, reply: replyText, engine }, ...prev].slice(0, 6));
+      if (!overrideText) setCustomCmd('');
+      setTimeout(() => setAppliedToast(null), 6000);
+    } catch (err: any) {
+      const msg =
+        err?.name === 'AbortError'
+          ? 'Timeout >32 detik saat memanggil AI. Coba lagi atau pakai tombol Cepat Lokal.'
+          : err?.message || 'Gagal memanggil AI backend.';
+      setError(msg);
+      setCmdLog((prev) => [{ cmd: text, reply: msg, engine: 'Error', isError: true }, ...prev].slice(0, 6));
+    } finally {
+      clearTimeout(timeoutId);
+      setCmdLoading(false);
+    }
   };
 
   const handleExecuteMarketDirect = () => {
@@ -266,7 +480,253 @@ export function AiReplayCopilot({
       </div>
 
       {isExpanded && (
-        <CardBody className="p-3 space-y-3 bg-[#F8F9FA]">
+        <CardBody className="p-2.5 space-y-2.5 bg-[#F8F9FA]">
+          {/* Mode Tabs: Native Agent Command vs MCP Bridge & Audio */}
+          <div className="grid grid-cols-2 border-2 border-[#121212] bg-white overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setCopilotTab('agent')}
+              className={`py-1.5 text-[10px] font-mono font-black uppercase border-r border-[#121212] cursor-pointer flex items-center justify-center gap-1 ${
+                copilotTab === 'agent' ? 'bg-[#121212] text-[#FFD000]' : 'bg-white text-[#121212] hover:bg-[#F4F4F0]'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Agent &amp; Cmd</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCopilotTab('mcp')}
+              className={`py-1.5 text-[10px] font-mono font-black uppercase cursor-pointer flex items-center justify-center gap-1 ${
+                copilotTab === 'mcp' ? 'bg-[#1040C0] text-white' : 'bg-white text-[#121212] hover:bg-[#EBF2FF]'
+              }`}
+            >
+              <Plug className="w-3 h-3" />
+              <span>MCP &amp; Audio</span>
+            </button>
+          </div>
+
+          {copilotTab === 'mcp' ? (
+            <div className="space-y-2.5">
+              {/* MCP Bridge Status & Toggle */}
+              <div className="p-2.5 bg-white border-2 border-[#121212] rounded-lg space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-black text-[10.5px] uppercase flex items-center gap-1.5">
+                    <span className={`w-2 h-2 rounded-full ${mcpEnabled && mcpStatus?.chartConnected ? 'bg-[#059669] animate-pulse' : 'bg-slate-400'}`} />
+                    <span>MCP Chart Bridge</span>
+                  </span>
+                  {onToggleMcp && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleMcp(!mcpEnabled)}
+                      className={`px-2 py-0.5 text-[9.5px] font-mono font-black uppercase border border-[#121212] cursor-pointer ${
+                        mcpEnabled ? 'bg-[#059669] text-white' : 'bg-[#F4F4F0] text-[#121212]'
+                      }`}
+                    >
+                      {mcpEnabled ? 'ON' : 'OFF'}
+                    </button>
+                  )}
+                </div>
+                <div className="text-[10px] font-mono text-[#525252] leading-snug">
+                  Status: <strong>{mcpEnabled ? (mcpStatus?.mcpActiveRecently ? 'AI/MCP Terhubung!' : 'Bridge Siap (menunggu MCP)') : 'Nonaktif'}</strong>
+                  <br />
+                  Hubungkan Antigravity / Claude / Cursor langsung ke chart ini untuk baca candle, gambar S/R/trendline/posisi, dan simulasi order.
+                </div>
+
+                {/* Copy MCP JSON Snippet */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[9.5px] font-mono font-black uppercase text-[#1040C0]">mcp_config.json</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(mcpConfigJson).catch(() => {});
+                        setCopiedMcp(true);
+                        setTimeout(() => setCopiedMcp(false), 1800);
+                      }}
+                      className="px-2 py-0.5 bg-[#FFD000] border border-[#121212] text-[9px] font-mono font-black uppercase inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedMcp ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedMcp ? 'Disalin!' : 'Salin JSON'}</span>
+                    </button>
+                  </div>
+                  <pre className="p-2 bg-[#121212] text-[#E5E7EB] text-[8.5px] font-mono rounded overflow-x-auto leading-tight max-h-32">
+                    {mcpConfigJson}
+                  </pre>
+                </div>
+
+                {mcpStatus?.recentCommands && mcpStatus.recentCommands.length > 0 && (
+                  <div className="pt-1 border-t border-[#121212]/10 space-y-0.5">
+                    <div className="text-[9px] font-mono font-black uppercase text-[#525252]">Perintah MCP Terakhir</div>
+                    {mcpStatus.recentCommands.slice(0, 4).map((c) => (
+                      <div key={c.id} className="text-[9px] font-mono flex items-center justify-between">
+                        <span className="font-bold">{c.type}</span>
+                        <span className={c.status === 'acked' ? 'text-[#059669]' : c.status === 'failed' ? 'text-[#DC2626]' : 'text-[#D97706]'}>
+                          {c.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Sound & Browser Notification Controls */}
+              <div className="p-2.5 bg-white border-2 border-[#121212] rounded-lg space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono font-black text-[10.5px] uppercase flex items-center gap-1.5">
+                    {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-[#059669]" /> : <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />}
+                    <span>Suara &amp; Notifikasi SL/TP</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !soundEnabled;
+                      setSoundEnabled(next);
+                      setTradeSoundEnabled(next);
+                      if (next) playTradeSound('TP', true);
+                    }}
+                    className={`px-2 py-0.5 text-[9.5px] font-mono font-black uppercase border border-[#121212] cursor-pointer ${
+                      soundEnabled ? 'bg-[#059669] text-white' : 'bg-[#FDECEC] text-[#DC2626]'
+                    }`}
+                  >
+                    {soundEnabled ? 'ON' : 'MUTE'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => playTradeSound('TP', true)}
+                    className="py-1 bg-[#E7F9F0] border border-[#059669] text-[#065F46] font-mono text-[9.5px] font-black uppercase cursor-pointer"
+                  >
+                    Tes TP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => playTradeSound('SL', true)}
+                    className="py-1 bg-[#FDECEC] border border-[#DC2626] text-[#991B1B] font-mono text-[9.5px] font-black uppercase cursor-pointer"
+                  >
+                    Tes SL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void requestBrowserNotifPermission().then((ok) => setNotifEnabled(ok));
+                    }}
+                    className={`py-1 border border-[#121212] font-mono text-[9.5px] font-black uppercase inline-flex items-center justify-center gap-0.5 cursor-pointer ${
+                      notifEnabled ? 'bg-[#EBF2FF] text-[#1040C0]' : 'bg-white text-[#121212]'
+                    }`}
+                  >
+                    <Bell className="w-2.5 h-2.5" />
+                    <span>{notifEnabled ? 'Aktif' : 'Notif'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Custom Command Input Box (REAL AGY AI / LLM Chart Agent) */}
+              <div className="p-2 bg-white border-2 border-[#121212] rounded-lg shadow-[2px_2px_0px_0px_#121212] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span className="font-mono font-black text-[10px] uppercase text-[#121212] truncate">
+                      Perintah AI Native
+                    </span>
+                    <span className="px-1 py-0.2 bg-[#E7F9F0] border border-[#059669] text-[#065F46] font-mono text-[8px] font-bold shrink-0">
+                      {cmdEngineLabel}
+                    </span>
+                  </div>
+                  <label className="flex items-center gap-1 text-[9px] font-mono font-bold text-[#525252] cursor-pointer shrink-0" title="Jika aktif, perintah seperti 'entry buy' langsung mengeksekusi simulasi order">
+                    <input
+                      type="checkbox"
+                      checked={autoExecCmd}
+                      onChange={(e) => setAutoExecCmd(e.target.checked)}
+                      className="accent-[#059669]"
+                    />
+                    <span>Auto-Entry</span>
+                  </label>
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void runCustomCommand();
+                  }}
+                  className="flex gap-1"
+                >
+                  <input
+                    type="text"
+                    value={customCmd}
+                    disabled={cmdLoading}
+                    onChange={(e) => setCustomCmd(e.target.value)}
+                    placeholder="cth: analisa dulu apakah layak buy? atau gambar S/R..."
+                    className="flex-1 min-w-0 h-8 px-2 text-[11px] font-mono bg-[#FAF9F5] border-2 border-[#121212] focus:outline-none focus:bg-[#FFFDEB] disabled:opacity-60"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!customCmd.trim() || cmdLoading}
+                    className="h-8 px-2.5 bg-[#1040C0] hover:bg-[#0D3399] disabled:opacity-40 text-white border-2 border-[#121212] flex items-center justify-center cursor-pointer shrink-0"
+                    title="Kirim perintah ke AGY AI backend"
+                  >
+                    {cmdLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  </button>
+                </form>
+                {cmdLoading && (
+                  <div className="text-[9.5px] font-mono font-bold text-[#1040C0] flex items-center gap-1">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    <span>AGY AI sedang membaca candle &amp; mengeksekusi perintah...</span>
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-1">
+                  {[
+                    ['Market Structure', 'Petakan seluruh market structure HH, HL, LH, LL serta BOS dan CHoCH dari seluruh riwayat structureSwings & structureBreaks (bukan cuma 2 swing terakhir).', false],
+                    ['Analisis Full', 'Analisis struktur market luas (300 bar), lalu gambar support resistance utama, trendline dari swing nyata, zona demand/supply, dan setup terbaik jika valid.', false],
+                    ['S/R', 'Gambar garis horizontal support dan resistance utama dari rentang penuh data candle.', false],
+                    ['Trendline', 'Gambar trendline sesuai arah tren dominan yang menempel tepat pada dua swing wick nyata dari structureSwings.', false],
+                    ['Demand/Supply', 'Gambar zona rectangle demand dan supply terbaru.', false],
+                    ['Fib', 'Gambar fibonacci retracement dari swing high ke swing low utama.', false],
+                    ['Setup Buy', 'Evaluasi setup BUY terbaik dengan RR minimal sesuai preferensi dan gambar long_position jika valid; jika tidak valid jelaskan kenapa.', false],
+                    ['Setup Sell', 'Evaluasi setup SELL terbaik dengan RR minimal sesuai preferensi dan gambar short_position jika valid; jika tidak valid jelaskan kenapa.', false],
+                    ['Hapus', 'hapus semua gambar', true],
+                  ].map(([label, cmdText, localInstant]) => (
+                    <button
+                      key={String(label)}
+                      type="button"
+                      disabled={cmdLoading}
+                      onClick={() => void runCustomCommand(String(cmdText), Boolean(localInstant))}
+                      className={`px-1.5 py-0.5 text-[9px] font-mono font-bold border border-[#121212] disabled:opacity-50 cursor-pointer ${
+                        label === 'Hapus'
+                          ? 'bg-[#FDECEC] text-[#DC2626] hover:bg-[#FECACA]'
+                          : 'bg-[#F4F4F0] text-[#121212] hover:bg-[#FFD000]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {cmdLog.length > 0 && (
+                  <div
+                    className={`text-[9.5px] font-mono px-2 py-1.5 border leading-snug max-h-28 overflow-y-auto space-y-1 ${
+                      cmdLog[0].isError
+                        ? 'bg-[#FDECEC] border-[#DC2626] text-[#991B1B]'
+                        : 'bg-[#E7F9F0] border-[#059669] text-[#065F46]'
+                    }`}
+                  >
+                    <div className="font-black text-[8.5px] uppercase flex items-center justify-between gap-2">
+                      <span className="truncate">&gt; {cmdLog[0].cmd}</span>
+                      <span className="shrink-0 opacity-80">{cmdLog[0].engine}</span>
+                    </div>
+                    <div className="break-words">{cmdLog[0].reply}</div>
+                    {cmdLog[0].isError && (
+                      <button
+                        type="button"
+                        onClick={() => void runCustomCommand(cmdLog[0].cmd, true)}
+                        className="underline font-bold cursor-pointer"
+                      >
+                        Jalankan via Mode Lokal Cepat
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
           {/* TRADER PREFERENCES & RISK/RR PARAMETERS */}
           <div className="p-2.5 bg-white border-2 border-[#121212] rounded-lg shadow-[2px_2px_0px_0px_#121212] space-y-2">
             <div className="flex items-center justify-between">
@@ -590,6 +1050,8 @@ export function AiReplayCopilot({
                 </div>
               )}
             </div>
+          )}
+            </>
           )}
         </CardBody>
       )}

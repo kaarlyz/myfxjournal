@@ -13,19 +13,22 @@ export const getApiBaseUrl = () => {
     const clean = envUrl.trim().replace(/\/$/, '');
     return clean.endsWith('/api') ? clean : `${clean}/api`;
   }
+  // Always use same-origin /api proxy for localhost, private LAN/Wi-Fi IPs, mDNS .local, and tunnels
   if (typeof window !== 'undefined' && window.location?.hostname) {
     const hostname = window.location.hostname;
-    const isLocalhost =
+    const isLocalOrLan =
       hostname === 'localhost' ||
       hostname === '127.0.0.1' ||
-      hostname === '::1';
-    // If accessed via cloudflare tunnel or same host proxy, relative /api works seamlessly
-    if (hostname.includes('trycloudflare.com')) {
+      hostname === '::1' ||
+      hostname.endsWith('.local') ||
+      hostname.includes('trycloudflare.com') ||
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname) ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(hostname);
+    if (isLocalOrLan) {
       return '/api';
     }
-    if (!isLocalhost) {
-      return FALLBACK_NGROK_URL;
-    }
+    return FALLBACK_NGROK_URL;
   }
   return '/api';
 };

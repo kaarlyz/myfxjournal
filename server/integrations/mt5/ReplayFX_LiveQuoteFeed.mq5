@@ -1,0 +1,1083 @@
+//+------------------------------------------------------------------+
+//|                                     ReplayFX_LiveQuoteFeed.mq5   |
+//|  100% READ-ONLY Universal Broker Symbol Catalog + Live Feed Hub  |
+//|  Attach ONCE to ANY single chart — serves ALL broker pairs.      |
+//|  NO OrderSend / NO trading actions — safe for real accounts.     |
+//+------------------------------------------------------------------+
+#property copyright "ReplayFX / KAFX Journal"
+#property version   "2.11"
+#property strict
+#property description "Scans ALL broker symbols (SymbolsTotal(false)), supports 2-way on-demand symbol switching, fast OHLC seeding & chunked deep broker history downloads for ReplayFX Live Terminal (/live-terminal) & Backtest. 100% read-only."
+
+input string InpApiUrl           = "http://127.0.0.1:5000";      // ReplayFX Backend URL
+input string InpApiKey           = "replayfx_secret_token_123";  // REPLAYFX_SECRET_TOKEN / SystemSetting secretToken
+input string InpSymbols          = "";                           // Kosong = pair chart aktif sebagai default awal
+input int    InpIntervalMs       = 100;                          // Timer push interval (ms, min 50)
+input int    InpSeedBars         = 1500;                         // Jumlah candle awal cepat per timeframe
+input int    InpDeepChunkBars    = 2000;                         // Ukuran batch download riwayat dalam (bars)
+input int    InpDeepM1Bars       = 250000;                       // Target maks riwayat M1 (mentok broker)
+input int    InpDeepM5Bars       = 100000;                       // Target maks riwayat M5
+input int    InpDeepM15Bars      = 50000;                        // Target maks riwayat M15
+input int    InpDeepM30Bars      = 30000;                        // Target maks riwayat M30
+input int    InpDeepH1Bars       = 20000;                        // Target maks riwayat H1
+input int    InpDeepH4Bars       = 10000;                        // Target maks riwayat H4
+input int    InpDeepD1Bars       = 5000;                         // Target maks riwayat D1
+input int    InpHeartbeatMs      = 2000;                         // Heartbeat walau harga belum berubah (ms)
+input int    InpSpecRefreshMs    = 15000;                        // Refresh spec statis simbol (ms)
+input int    InpValRefreshMs     = 2000;                         // Refresh tickValue/margin dinamis (ms)
+input int    InpCatalogChunkSize = 60;                           // Jumlah simbol per batch POST catalog
+input int    InpMaxActiveSymbols = 10;                           // Maks pair aktif di-stream serentak
+
+string   g_symbols[];
+double   g_lastBid[];
+double   g_lastAsk[];
+long     g_lastTickMsc[];
+
+// Cached static symbol metadata
+int      g_digits[];
+double   g_pointSize[];
+double   g_tickSize[];
+double   g_contractSize[];
+double   g_swapLong[];
+double   g_swapShort[];
+double   g_minLot[];
+double   g_lotStep[];
+double   g_maxLot[];
+string   g_currProfit[];
+ulong    g_lastSpecMs[];
+
+// Cached dynamic broker conversion values
+double   g_tickValProfit[];
+double   g_tickValLoss[];
+double   g_marginPerLot[];
+double   g_valRefPrice[];
+ulong    g_lastValMs[];
+
+// Pending dynamic seed queue (symbols requested by web UI, with retry for history download)
+string   g_seedQueue[];
+int      g_seedRetries[];
+ulong    g_seedNextAttemptMs[];
+
+// Pending chunked deep broker history queue ("BTCUSDc:M1") — non-blocking, 1 chunk per OnTimer
+string   g_deepSym[];
+string   g_deepTf[];
+int      g_deepOffset[];
+int      g_deepTarget[];
+int      g_deepRetries[];
+ulong    g_deepNextMs[];
+ulong    g_lastDeepChunkMs = 0;
+
+// Cached terminal/account metadata
+long     g_cachedOffsetSec = 0;
+ulong    g_lastOffsetMs    = 0;
+string   g_broker          = "";
+string   g_server          = "";
+string   g_acctCurr        = "";
+long     g_leverage        = 0;
+double   g_stopOutLvl      = 0.0;
+ulong    g_lastAcctMs      = 0;
+
+ulong    g_lastSentAtMs    = 0;
+ulong    g_lastErrLogMs    = 0;
+ulong    g_lastPushRttMs   = 0;
+bool     g_hasPushRtt      = false;
+bool     g_needCatalogPush = true;
+
+string JsonEscape(string s)
+{
+   StringReplace(s, "\\", "\\\\");
+   StringReplace(s, "\"", "\\\"");
+   StringReplace(s, "\r", " ");
+   StringReplace(s, "\n", " ");
+   return s;
+}
+
+// Lightweight flat JSON parsers for backend command responses
+bool JsonGetBool(string json, string key, bool defaultVal)
+{
+   string needle = "\"" + key + "\":";
+   int pos = StringFind(json, needle);
+   if(pos < 0) return defaultVal;
+   int start = pos + StringLen(needle);
+   while(start < StringLen(json) && StringSubstr(json, start, 1) == " ") start++;
+   if(StringSubstr(json, start, 4) == "true") return true;
+   if(StringSubstr(json, start, 5) == "false") return false;
+   return defaultVal;
+}
+
+string JsonGetString(string json, string key)
+{
+   string needle = "\"" + key + "\":";
+   int pos = StringFind(json, needle);
+   if(pos < 0) return "";
+   int start = pos + StringLen(needle);
+   int len = StringLen(json);
+   while(start < len && StringSubstr(json, start, 1) == " ") start++;
+   if(start >= len || StringSubstr(json, start, 1) != "\"") return "";
+   start++;
+   string out = "";
+   for(int i = start; i < len; i++)
+   {
+      string ch = StringSubstr(json, i, 1);
+      if(ch == "\\" && i + 1 < len)
+      {
+         out += StringSubstr(json, i + 1, 1);
+         i++;
+         continue;
+      }
+      if(ch == "\"") break;
+      out += ch;
+   }
+   return out;
+}
+
+long GetServerToUtcOffsetSec(bool forceRefresh)
+{
+   ulong nowMs = GetTickCount64();
+   if(!forceRefresh && g_lastOffsetMs > 0 && (nowMs - g_lastOffsetMs) < 60000)
+      return g_cachedOffsetSec;
+
+   datetime tc = TimeCurrent();
+   datetime tg = TimeGMT();
+   if(tc <= 0 || tg <= 0)
+      return g_cachedOffsetSec;
+
+   long raw = (long)(tc - tg);
+   if(raw < -43200 || raw > 50400)
+      return g_cachedOffsetSec;
+
+   g_cachedOffsetSec = (long)(MathRound((double)raw / 900.0) * 900.0);
+   g_lastOffsetMs = nowMs;
+   return g_cachedOffsetSec;
+}
+
+void RefreshAccountMetaIfNeeded(ulong nowMs, bool force)
+{
+   if(!force && g_lastAcctMs > 0 && (nowMs - g_lastAcctMs) < (ulong)MathMax(2000, InpSpecRefreshMs))
+      return;
+   g_broker     = AccountInfoString(ACCOUNT_COMPANY);
+   g_server     = AccountInfoString(ACCOUNT_SERVER);
+   g_acctCurr   = AccountInfoString(ACCOUNT_CURRENCY);
+   g_leverage   = AccountInfoInteger(ACCOUNT_LEVERAGE);
+   g_stopOutLvl = AccountInfoDouble(ACCOUNT_MARGIN_SO_SO);
+   g_lastAcctMs = nowMs;
+}
+
+int HttpPostJson(string endpoint, string jsonBody, ulong &rttMsOut, string &respBodyOut, int timeoutMs = 1500)
+{
+   string url = InpApiUrl;
+   while(StringLen(url) > 0 && StringSubstr(url, StringLen(url) - 1, 1) == "/")
+      url = StringSubstr(url, 0, StringLen(url) - 1);
+   url += endpoint;
+
+   string headers = "Content-Type: application/json\r\nAuthorization: Bearer " + InpApiKey + "\r\n";
+   char postData[];
+   char resultData[];
+   string resultHeaders = "";
+
+   int bodyLen = StringLen(jsonBody);
+   StringToCharArray(jsonBody, postData, 0, bodyLen, CP_UTF8);
+
+   ResetLastError();
+   ulong t0 = GetTickCount64();
+   int status = WebRequest("POST", url, headers, timeoutMs, postData, resultData, resultHeaders);
+   rttMsOut = GetTickCount64() - t0;
+
+   respBodyOut = (ArraySize(resultData) > 0) ? CharArrayToString(resultData, 0, WHOLE_ARRAY, CP_UTF8) : "";
+
+   if(status < 0)
+   {
+      ulong nowMs = GetTickCount64();
+      if(nowMs - g_lastErrLogMs >= 10000)
+      {
+         g_lastErrLogMs = nowMs;
+         int err = GetLastError();
+         if(err == 4014)
+            Print("[ReplayFX LiveFeed] WebRequest blocked (4014). Tambahkan URL '", InpApiUrl,
+                  "' di Tools -> Options -> Expert Advisors -> Allow WebRequest.");
+         else
+            Print("[ReplayFX LiveFeed] POST gagal ", url, " err=", err);
+      }
+   }
+   else if(status >= 400)
+   {
+      ulong nowMs = GetTickCount64();
+      if(nowMs - g_lastErrLogMs >= 10000)
+      {
+         g_lastErrLogMs = nowMs;
+         Print("[ReplayFX LiveFeed] HTTP ", status, " dari ", url, ": ", respBodyOut);
+      }
+   }
+   return status;
+}
+
+int FindSymbolIndex(string sym)
+{
+   int n = ArraySize(g_symbols);
+   for(int i = 0; i < n; i++)
+      if(g_symbols[i] == sym) return i;
+   return -1;
+}
+
+void ResetSlotDefaults(int idx)
+{
+   g_lastBid[idx]       = 0.0;
+   g_lastAsk[idx]       = 0.0;
+   g_lastTickMsc[idx]   = 0;
+   g_digits[idx]        = 2;
+   g_pointSize[idx]     = 0.01;
+   g_tickSize[idx]      = 0.01;
+   g_contractSize[idx]  = 0.01;
+   g_swapLong[idx]      = 0.0;
+   g_swapShort[idx]     = 0.0;
+   g_minLot[idx]        = 0.01;
+   g_lotStep[idx]       = 0.01;
+   g_maxLot[idx]        = 200.0;
+   g_currProfit[idx]    = "USD";
+   g_lastSpecMs[idx]    = 0;
+   g_tickValProfit[idx] = 0.0;
+   g_tickValLoss[idx]   = 0.0;
+   g_marginPerLot[idx]  = 0.0;
+   g_valRefPrice[idx]   = 0.0;
+   g_lastValMs[idx]     = 0;
+}
+
+void ResizeAllSymbolArrays(int n)
+{
+   ArrayResize(g_symbols, n);
+   ArrayResize(g_lastBid, n);
+   ArrayResize(g_lastAsk, n);
+   ArrayResize(g_lastTickMsc, n);
+   ArrayResize(g_digits, n);
+   ArrayResize(g_pointSize, n);
+   ArrayResize(g_tickSize, n);
+   ArrayResize(g_contractSize, n);
+   ArrayResize(g_swapLong, n);
+   ArrayResize(g_swapShort, n);
+   ArrayResize(g_minLot, n);
+   ArrayResize(g_lotStep, n);
+   ArrayResize(g_maxLot, n);
+   ArrayResize(g_currProfit, n);
+   ArrayResize(g_lastSpecMs, n);
+   ArrayResize(g_tickValProfit, n);
+   ArrayResize(g_tickValLoss, n);
+   ArrayResize(g_marginPerLot, n);
+   ArrayResize(g_valRefPrice, n);
+   ArrayResize(g_lastValMs, n);
+}
+
+void RefreshStaticSpecIfNeeded(int idx, ulong nowMs, bool force)
+{
+   if(!force && g_lastSpecMs[idx] > 0 && (nowMs - g_lastSpecMs[idx]) < (ulong)MathMax(5000, InpSpecRefreshMs))
+      return;
+
+   string sym = g_symbols[idx];
+   int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double pointSize = SymbolInfoDouble(sym, SYMBOL_POINT);
+   if(pointSize <= 0.0) pointSize = MathPow(10.0, -MathMax(0, digits));
+   double tickSize = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0) tickSize = pointSize;
+
+   g_digits[idx]       = digits;
+   g_pointSize[idx]    = pointSize;
+   g_tickSize[idx]     = tickSize;
+   g_contractSize[idx] = SymbolInfoDouble(sym, SYMBOL_TRADE_CONTRACT_SIZE);
+   g_swapLong[idx]     = SymbolInfoDouble(sym, SYMBOL_SWAP_LONG);
+   g_swapShort[idx]    = SymbolInfoDouble(sym, SYMBOL_SWAP_SHORT);
+   g_minLot[idx]       = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   g_lotStep[idx]      = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+   g_maxLot[idx]       = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   g_currProfit[idx]   = SymbolInfoString(sym, SYMBOL_CURRENCY_PROFIT);
+   g_lastSpecMs[idx]   = nowMs;
+}
+
+int EnsureActiveSymbol(string sym)
+{
+   StringTrimLeft(sym);
+   StringTrimRight(sym);
+   if(StringLen(sym) == 0) return -1;
+
+   int existing = FindSymbolIndex(sym);
+   if(existing >= 0) return existing;
+
+   // Auto-enable in Market Watch without attaching EA to another chart
+   if(!SymbolSelect(sym, true))
+   {
+      Print("[ReplayFX LiveFeed] Gagal SymbolSelect(", sym, ") err=", GetLastError());
+      return -1;
+   }
+
+   int n = ArraySize(g_symbols);
+   int maxActive = MathMax(1, MathMin(25, InpMaxActiveSymbols));
+   if(n >= maxActive)
+   {
+      // Drop the oldest symbol slot (shift left) to stay within budget
+      for(int i = 0; i < n - 1; i++)
+      {
+         g_symbols[i]       = g_symbols[i + 1];
+         g_lastBid[i]       = g_lastBid[i + 1];
+         g_lastAsk[i]       = g_lastAsk[i + 1];
+         g_lastTickMsc[i]   = g_lastTickMsc[i + 1];
+         g_digits[i]        = g_digits[i + 1];
+         g_pointSize[i]     = g_pointSize[i + 1];
+         g_tickSize[i]      = g_tickSize[i + 1];
+         g_contractSize[i]  = g_contractSize[i + 1];
+         g_swapLong[i]      = g_swapLong[i + 1];
+         g_swapShort[i]     = g_swapShort[i + 1];
+         g_minLot[i]        = g_minLot[i + 1];
+         g_lotStep[i]       = g_lotStep[i + 1];
+         g_maxLot[i]        = g_maxLot[i + 1];
+         g_currProfit[i]    = g_currProfit[i + 1];
+         g_lastSpecMs[i]    = g_lastSpecMs[i + 1];
+         g_tickValProfit[i] = g_tickValProfit[i + 1];
+         g_tickValLoss[i]   = g_tickValLoss[i + 1];
+         g_marginPerLot[i]  = g_marginPerLot[i + 1];
+         g_valRefPrice[i]   = g_valRefPrice[i + 1];
+         g_lastValMs[i]     = g_lastValMs[i + 1];
+      }
+      int lastIdx = n - 1;
+      g_symbols[lastIdx] = sym;
+      ResetSlotDefaults(lastIdx);
+      RefreshStaticSpecIfNeeded(lastIdx, GetTickCount64(), true);
+      return lastIdx;
+   }
+
+   ResizeAllSymbolArrays(n + 1);
+   g_symbols[n] = sym;
+   ResetSlotDefaults(n);
+   RefreshStaticSpecIfNeeded(n, GetTickCount64(), true);
+   return n;
+}
+
+void ApplyActiveListFromCsv(string csv)
+{
+   StringTrimLeft(csv);
+   StringTrimRight(csv);
+   if(StringLen(csv) == 0) return;
+
+   string parts[];
+   int cnt = StringSplit(csv, ',', parts);
+   int maxActive = MathMax(1, MathMin(25, InpMaxActiveSymbols));
+   for(int i = 0; i < cnt && i < maxActive; i++)
+   {
+      StringTrimLeft(parts[i]);
+      StringTrimRight(parts[i]);
+      if(StringLen(parts[i]) > 0)
+         EnsureActiveSymbol(parts[i]);
+   }
+}
+
+void EnqueueSeed(string sym)
+{
+   StringTrimLeft(sym);
+   StringTrimRight(sym);
+   if(StringLen(sym) == 0) return;
+
+   int qLen = ArraySize(g_seedQueue);
+   for(int i = 0; i < qLen; i++)
+   {
+      if(g_seedQueue[i] == sym)
+      {
+         g_seedRetries[i] = 0;
+         g_seedNextAttemptMs[i] = 0;
+         return;
+      }
+   }
+   ArrayResize(g_seedQueue, qLen + 1);
+   ArrayResize(g_seedRetries, qLen + 1);
+   ArrayResize(g_seedNextAttemptMs, qLen + 1);
+   g_seedQueue[qLen] = sym;
+   g_seedRetries[qLen] = 0;
+   g_seedNextAttemptMs[qLen] = 0;
+}
+
+void EnqueueSeedFromCsv(string csv)
+{
+   StringTrimLeft(csv);
+   StringTrimRight(csv);
+   if(StringLen(csv) == 0) return;
+
+   string parts[];
+   int cnt = StringSplit(csv, ',', parts);
+   for(int i = 0; i < cnt; i++)
+      EnqueueSeed(parts[i]);
+}
+
+ENUM_TIMEFRAMES ParseTfLabel(string tfLabel)
+{
+   if(tfLabel == "M1")  return PERIOD_M1;
+   if(tfLabel == "M5")  return PERIOD_M5;
+   if(tfLabel == "M15") return PERIOD_M15;
+   if(tfLabel == "M30") return PERIOD_M30;
+   if(tfLabel == "H1")  return PERIOD_H1;
+   if(tfLabel == "H4")  return PERIOD_H4;
+   if(tfLabel == "D1")  return PERIOD_D1;
+   return PERIOD_CURRENT;
+}
+
+int GetDeepTargetForTf(string tfLabel)
+{
+   if(tfLabel == "M1")  return MathMax(1000, InpDeepM1Bars);
+   if(tfLabel == "M5")  return MathMax(1000, InpDeepM5Bars);
+   if(tfLabel == "M15") return MathMax(1000, InpDeepM15Bars);
+   if(tfLabel == "M30") return MathMax(1000, InpDeepM30Bars);
+   if(tfLabel == "H1")  return MathMax(1000, InpDeepH1Bars);
+   if(tfLabel == "H4")  return MathMax(500, InpDeepH4Bars);
+   if(tfLabel == "D1")  return MathMax(200, InpDeepD1Bars);
+   return MathMax(1000, InpSeedBars);
+}
+
+void EnqueueDeepSeed(string sym, string tfLabel)
+{
+   StringTrimLeft(sym);
+   StringTrimRight(sym);
+   StringTrimLeft(tfLabel);
+   StringTrimRight(tfLabel);
+   StringToUpper(tfLabel);
+   if(StringLen(sym) == 0 || ParseTfLabel(tfLabel) == PERIOD_CURRENT) return;
+
+   int qLen = ArraySize(g_deepSym);
+   for(int i = 0; i < qLen; i++)
+   {
+      if(g_deepSym[i] == sym && g_deepTf[i] == tfLabel)
+      {
+         g_deepOffset[i] = 0;
+         g_deepRetries[i] = 0;
+         g_deepNextMs[i] = 0;
+         return;
+      }
+   }
+   ArrayResize(g_deepSym, qLen + 1);
+   ArrayResize(g_deepTf, qLen + 1);
+   ArrayResize(g_deepOffset, qLen + 1);
+   ArrayResize(g_deepTarget, qLen + 1);
+   ArrayResize(g_deepRetries, qLen + 1);
+   ArrayResize(g_deepNextMs, qLen + 1);
+   g_deepSym[qLen] = sym;
+   g_deepTf[qLen] = tfLabel;
+   g_deepOffset[qLen] = 0;
+   g_deepTarget[qLen] = GetDeepTargetForTf(tfLabel);
+   g_deepRetries[qLen] = 0;
+   g_deepNextMs[qLen] = 0;
+}
+
+void EnqueueDeepSeedFromCsv(string csv)
+{
+   StringTrimLeft(csv);
+   StringTrimRight(csv);
+   if(StringLen(csv) == 0) return;
+
+   string parts[];
+   int cnt = StringSplit(csv, ',', parts);
+   for(int i = 0; i < cnt; i++)
+   {
+      string pair = parts[i];
+      StringTrimLeft(pair);
+      StringTrimRight(pair);
+      int colon = StringFind(pair, ":");
+      if(colon > 0)
+      {
+         string s = StringSubstr(pair, 0, colon);
+         string t = StringSubstr(pair, colon + 1);
+         EnqueueDeepSeed(s, t);
+      }
+      else if(StringLen(pair) > 0)
+      {
+         EnqueueDeepSeed(pair, "M1");
+      }
+   }
+}
+
+void RemoveDeepQueueItem(int pos)
+{
+   int n = ArraySize(g_deepSym);
+   for(int i = pos; i < n - 1; i++)
+   {
+      g_deepSym[i] = g_deepSym[i + 1];
+      g_deepTf[i] = g_deepTf[i + 1];
+      g_deepOffset[i] = g_deepOffset[i + 1];
+      g_deepTarget[i] = g_deepTarget[i + 1];
+      g_deepRetries[i] = g_deepRetries[i + 1];
+      g_deepNextMs[i] = g_deepNextMs[i + 1];
+   }
+   ArrayResize(g_deepSym, n - 1);
+   ArrayResize(g_deepTf, n - 1);
+   ArrayResize(g_deepOffset, n - 1);
+   ArrayResize(g_deepTarget, n - 1);
+   ArrayResize(g_deepRetries, n - 1);
+   ArrayResize(g_deepNextMs, n - 1);
+}
+
+bool PostDeepBarsChunk(int idx, ENUM_TIMEFRAMES tf, string tfLabel, int offset, int count, int targetBars, long serverOffsetSec, bool &isDoneOut, int &copiedOut)
+{
+   isDoneOut = false;
+   copiedOut = 0;
+   string sym = g_symbols[idx];
+   MqlRates rates[];
+   ArraySetAsSeries(rates, false);
+   ResetLastError();
+   int copied = CopyRates(sym, tf, offset, count, rates);
+   int err = GetLastError();
+   copiedOut = copied;
+
+   int brokerTotal = (int)SeriesInfoInteger(sym, tf, SERIES_BARS_COUNT);
+   int digits = g_digits[idx];
+   double pointSize = g_pointSize[idx];
+   double contractSize = g_contractSize[idx];
+   int spreadPts = (int)SymbolInfoInteger(sym, SYMBOL_SPREAD);
+   string currProfit = g_currProfit[idx];
+
+   if(copied <= 0)
+   {
+      // MT5 may still be downloading history from broker server (err 4401)
+      if(err == 4401) return false;
+      isDoneOut = true;
+      string doneJson = "{\"symbol\":\"" + JsonEscape(sym) + "\""
+                      + ",\"timeframe\":\"" + tfLabel + "\""
+                      + ",\"deep\":true,\"done\":true"
+                      + ",\"targetBars\":" + IntegerToString(MathMax(1, offset))
+                      + ",\"brokerTotalBars\":" + IntegerToString(MathMax(0, brokerTotal))
+                      + ",\"bars\":[]}";
+      ulong rtt = 0; string resp = "";
+      HttpPostJson("/api/live-quotes/seed", doneJson, rtt, resp, 2500);
+      return true;
+   }
+
+   int nextOffset = offset + copied;
+   isDoneOut = (copied < count) || (nextOffset >= targetBars);
+
+   string json = "{\"symbol\":\"" + JsonEscape(sym) + "\""
+               + ",\"timeframe\":\"" + tfLabel + "\""
+               + ",\"digits\":" + IntegerToString(digits)
+               + ",\"pointSize\":" + DoubleToString(pointSize, 8)
+               + ",\"contractSize\":" + DoubleToString(contractSize, 6)
+               + ",\"spreadPoints\":" + IntegerToString(spreadPts)
+               + ",\"currencyProfit\":\"" + JsonEscape(currProfit) + "\""
+               + ",\"deep\":true"
+               + ",\"done\":" + (isDoneOut ? "true" : "false")
+               + ",\"targetBars\":" + IntegerToString(targetBars)
+               + ",\"brokerTotalBars\":" + IntegerToString(MathMax(0, brokerTotal))
+               + ",\"bars\":[";
+
+   for(int i = 0; i < copied; i++)
+   {
+      long utcSec = (long)rates[i].time - serverOffsetSec;
+      if(i > 0) json += ",";
+      json += "{\"time\":" + IntegerToString(utcSec)
+            + ",\"open\":" + DoubleToString(rates[i].open, digits)
+            + ",\"high\":" + DoubleToString(rates[i].high, digits)
+            + ",\"low\":" + DoubleToString(rates[i].low, digits)
+            + ",\"close\":" + DoubleToString(rates[i].close, digits)
+            + ",\"volume\":" + IntegerToString((long)rates[i].tick_volume)
+            + "}";
+   }
+   json += "]}";
+
+   ulong rttMs = 0;
+   string resp = "";
+   int st = HttpPostJson("/api/live-quotes/seed", json, rttMs, resp, 3500);
+   if(st >= 200 && st < 300)
+   {
+      Print("[ReplayFX LiveFeed] Deep chunk ", sym, " ", tfLabel, " offset=", offset, " copied=", copied, " done=", (isDoneOut ? "true" : "false"), " (", rttMs, " ms)");
+      return true;
+   }
+   return false;
+}
+
+void ProcessOneDeepSeedChunk(ulong nowMs)
+{
+   int n = ArraySize(g_deepSym);
+   if(n == 0) return;
+   if(g_lastDeepChunkMs > 0 && (nowMs - g_lastDeepChunkMs) < 150) return;
+
+   for(int i = 0; i < n; i++)
+   {
+      if(nowMs < g_deepNextMs[i]) continue;
+      string sym = g_deepSym[i];
+      string tfLabel = g_deepTf[i];
+      ENUM_TIMEFRAMES tf = ParseTfLabel(tfLabel);
+      int idx = EnsureActiveSymbol(sym);
+      if(idx < 0 || tf == PERIOD_CURRENT)
+      {
+         RemoveDeepQueueItem(i);
+         return;
+      }
+
+      long offsetSec = GetServerToUtcOffsetSec(false);
+      int chunk = MathMax(250, MathMin(2000, InpDeepChunkBars));
+      int remaining = MathMax(1, g_deepTarget[i] - g_deepOffset[i]);
+      int reqCount = MathMin(chunk, remaining);
+
+      bool isDone = false;
+      int copied = 0;
+      g_lastDeepChunkMs = nowMs;
+      bool ok = PostDeepBarsChunk(idx, tf, tfLabel, g_deepOffset[i], reqCount, g_deepTarget[i], offsetSec, isDone, copied);
+      if(ok)
+      {
+         g_deepRetries[i] = 0;
+         if(isDone)
+         {
+            RemoveDeepQueueItem(i);
+         }
+         else
+         {
+            g_deepOffset[i] += copied;
+            g_deepNextMs[i] = nowMs + 150;
+         }
+      }
+      else
+      {
+         g_deepRetries[i]++;
+         if(g_deepRetries[i] >= 5)
+         {
+            Print("[ReplayFX LiveFeed] Deep history selesai/limit tercapai untuk ", sym, " ", tfLabel, " offset=", g_deepOffset[i]);
+            string doneJson = "{\"symbol\":\"" + JsonEscape(sym) + "\",\"timeframe\":\"" + tfLabel + "\",\"deep\":true,\"done\":true,\"targetBars\":" + IntegerToString(MathMax(1, g_deepOffset[i])) + ",\"bars\":[]}";
+            ulong rtt = 0; string resp = "";
+            HttpPostJson("/api/live-quotes/seed", doneJson, rtt, resp, 2500);
+            RemoveDeepQueueItem(i);
+         }
+         else
+         {
+            g_deepNextMs[i] = nowMs + 900;
+         }
+      }
+      return;
+   }
+}
+
+void GetExactTickValues(string sym, double ask, double tickSize, double &tickValProfit, double &tickValLoss)
+{
+   tickValProfit = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE_PROFIT);
+   tickValLoss   = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE_LOSS);
+
+   if(tickSize > 0.0 && ask > 0.0)
+   {
+      double probeTicks = 100.0;
+      double move = tickSize * probeTicks;
+      double profitOut = 0.0;
+      double lossOut = 0.0;
+      if(OrderCalcProfit(ORDER_TYPE_BUY, sym, 1.0, ask, ask + move, profitOut) && profitOut > 0.0)
+         tickValProfit = profitOut / probeTicks;
+      if(OrderCalcProfit(ORDER_TYPE_BUY, sym, 1.0, ask, ask - move, lossOut) && lossOut < 0.0)
+         tickValLoss = MathAbs(lossOut) / probeTicks;
+   }
+
+   if(tickValLoss <= 0.0) tickValLoss = tickValProfit;
+   if(tickValProfit <= 0.0) tickValProfit = tickValLoss;
+}
+
+double GetExactMarginPerLot(string sym, double ask)
+{
+   double marginOut = 0.0;
+   if(ask > 0.0 && OrderCalcMargin(ORDER_TYPE_BUY, sym, 1.0, ask, marginOut) && marginOut > 0.0)
+      return marginOut;
+   if(ask > 0.0 && OrderCalcMargin(ORDER_TYPE_BUY, sym, 0.01, ask, marginOut) && marginOut > 0.0)
+      return marginOut * 100.0;
+   return 0.0;
+}
+
+void RefreshDynamicValuesIfNeeded(int idx, double ask, ulong nowMs, bool force)
+{
+   bool movedMaterially = (g_valRefPrice[idx] <= 0.0) ||
+                          (MathAbs(ask - g_valRefPrice[idx]) / g_valRefPrice[idx] >= 0.0015);
+   if(!force && !movedMaterially && g_lastValMs[idx] > 0 && (nowMs - g_lastValMs[idx]) < (ulong)MathMax(500, InpValRefreshMs))
+      return;
+
+   string sym = g_symbols[idx];
+   double tvp = 0.0, tvl = 0.0;
+   GetExactTickValues(sym, ask, g_tickSize[idx], tvp, tvl);
+   double marginPerLot = GetExactMarginPerLot(sym, ask);
+
+   if(tvp > 0.0) g_tickValProfit[idx] = tvp;
+   if(tvl > 0.0) g_tickValLoss[idx]   = tvl;
+   if(marginPerLot > 0.0) g_marginPerLot[idx] = marginPerLot;
+   g_valRefPrice[idx] = ask;
+   g_lastValMs[idx]   = nowMs;
+}
+
+int SeedTimeframeBars(int idx, ENUM_TIMEFRAMES tf, string tfLabel, long serverOffsetSec)
+{
+   if(InpSeedBars <= 0)
+      return 0;
+
+   string sym = g_symbols[idx];
+   MqlRates rates[];
+   ArraySetAsSeries(rates, false);
+   int copied = CopyRates(sym, tf, 0, InpSeedBars, rates);
+   if(copied <= 0)
+      return 0;
+
+   int digits = g_digits[idx];
+   double pointSize = g_pointSize[idx];
+   double contractSize = g_contractSize[idx];
+   int spreadPts = (int)SymbolInfoInteger(sym, SYMBOL_SPREAD);
+   string currProfit = g_currProfit[idx];
+
+   string json = "{\"symbol\":\"" + JsonEscape(sym) + "\""
+               + ",\"timeframe\":\"" + tfLabel + "\""
+               + ",\"digits\":" + IntegerToString(digits)
+               + ",\"pointSize\":" + DoubleToString(pointSize, 8)
+               + ",\"contractSize\":" + DoubleToString(contractSize, 6)
+               + ",\"spreadPoints\":" + IntegerToString(spreadPts)
+               + ",\"currencyProfit\":\"" + JsonEscape(currProfit) + "\""
+               + ",\"bars\":[";
+
+   for(int i = 0; i < copied; i++)
+   {
+      long utcSec = (long)rates[i].time - serverOffsetSec;
+      if(i > 0) json += ",";
+      json += "{\"time\":" + IntegerToString(utcSec)
+            + ",\"open\":" + DoubleToString(rates[i].open, digits)
+            + ",\"high\":" + DoubleToString(rates[i].high, digits)
+            + ",\"low\":" + DoubleToString(rates[i].low, digits)
+            + ",\"close\":" + DoubleToString(rates[i].close, digits)
+            + ",\"volume\":" + IntegerToString((long)rates[i].tick_volume)
+            + "}";
+   }
+   json += "]}";
+
+   ulong rttMs = 0;
+   string resp = "";
+   int st = HttpPostJson("/api/live-quotes/seed", json, rttMs, resp, 2500);
+   if(st >= 200 && st < 300)
+   {
+      Print("[ReplayFX LiveFeed] Seeded ", copied, " bars ", sym, " ", tfLabel, " (", rttMs, " ms)");
+      return copied;
+   }
+   return 0;
+}
+
+void RemoveSeedQueueItem(int pos)
+{
+   int n = ArraySize(g_seedQueue);
+   for(int i = pos; i < n - 1; i++)
+   {
+      g_seedQueue[i] = g_seedQueue[i + 1];
+      g_seedRetries[i] = g_seedRetries[i + 1];
+      g_seedNextAttemptMs[i] = g_seedNextAttemptMs[i + 1];
+   }
+   ArrayResize(g_seedQueue, n - 1);
+   ArrayResize(g_seedRetries, n - 1);
+   ArrayResize(g_seedNextAttemptMs, n - 1);
+}
+
+void ProcessOnePendingSeed(ulong nowMs)
+{
+   int n = ArraySize(g_seedQueue);
+   if(n == 0) return;
+
+   for(int i = 0; i < n; i++)
+   {
+      if(nowMs < g_seedNextAttemptMs[i]) continue;
+
+      string sym = g_seedQueue[i];
+      int idx = EnsureActiveSymbol(sym);
+      if(idx < 0)
+      {
+         RemoveSeedQueueItem(i);
+         return;
+      }
+
+      long offsetSec = GetServerToUtcOffsetSec(false);
+      int m1  = SeedTimeframeBars(idx, PERIOD_M1,  "M1",  offsetSec);
+      int m5  = SeedTimeframeBars(idx, PERIOD_M5,  "M5",  offsetSec);
+      int m15 = SeedTimeframeBars(idx, PERIOD_M15, "M15", offsetSec);
+      int h1  = SeedTimeframeBars(idx, PERIOD_H1,  "H1",  offsetSec);
+
+      if(m1 > 0 || m5 > 0 || m15 > 0 || h1 > 0)
+      {
+         // Force immediate tick push with broker exact spec for the newly selected symbol
+         g_lastTickMsc[idx] = 0;
+         g_lastValMs[idx] = 0;
+         // Queue background deep history so chart & backtest quickly get full broker bars
+         EnqueueDeepSeed(sym, "M1");
+         EnqueueDeepSeed(sym, "M5");
+         RemoveSeedQueueItem(i);
+      }
+      else
+      {
+         g_seedRetries[i]++;
+         if(g_seedRetries[i] >= 6)
+         {
+            Print("[ReplayFX LiveFeed] Seed history gagal setelah 6x percobaan untuk ", sym);
+            RemoveSeedQueueItem(i);
+         }
+         else
+         {
+            g_seedNextAttemptMs[i] = nowMs + 1000;
+         }
+      }
+      return;
+   }
+}
+
+void PushBrokerCatalog()
+{
+   int total = SymbolsTotal(false);
+   if(total <= 0)
+   {
+      g_needCatalogPush = false;
+      return;
+   }
+
+   RefreshAccountMetaIfNeeded(GetTickCount64(), true);
+   int chunk = MathMax(20, MathMin(150, InpCatalogChunkSize));
+   int totalBatches = (total + chunk - 1) / chunk;
+   int okCount = 0;
+
+   for(int b = 0; b < totalBatches; b++)
+   {
+      int start = b * chunk;
+      int end = MathMin(total, start + chunk);
+
+      string json = "{\"broker\":\"" + JsonEscape(g_broker) + "\""
+                  + ",\"server\":\"" + JsonEscape(g_server) + "\""
+                  + ",\"accountCurrency\":\"" + JsonEscape(g_acctCurr) + "\""
+                  + ",\"leverage\":" + IntegerToString(g_leverage)
+                  + ",\"reset\":" + (b == 0 ? "true" : "false")
+                  + ",\"batchIndex\":" + IntegerToString(b)
+                  + ",\"totalBatches\":" + IntegerToString(totalBatches)
+                  + ",\"totalSymbols\":" + IntegerToString(total)
+                  + ",\"symbols\":[";
+
+      int emitted = 0;
+      for(int i = start; i < end; i++)
+      {
+         string sym = SymbolName(i, false);
+         if(StringLen(sym) == 0) continue;
+
+         string path = SymbolInfoString(sym, SYMBOL_PATH);
+         string desc = SymbolInfoString(sym, SYMBOL_DESCRIPTION);
+         string currProfit = SymbolInfoString(sym, SYMBOL_CURRENCY_PROFIT);
+         string currBase = SymbolInfoString(sym, SYMBOL_CURRENCY_BASE);
+         int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+         double pointSize = SymbolInfoDouble(sym, SYMBOL_POINT);
+         if(pointSize <= 0.0) pointSize = MathPow(10.0, -MathMax(0, digits));
+         double contractSize = SymbolInfoDouble(sym, SYMBOL_TRADE_CONTRACT_SIZE);
+         int spreadPts = (int)SymbolInfoInteger(sym, SYMBOL_SPREAD);
+         long tradeMode = SymbolInfoInteger(sym, SYMBOL_TRADE_MODE);
+         bool visible = (SymbolInfoInteger(sym, SYMBOL_SELECT) != 0);
+
+         if(emitted > 0) json += ",";
+         json += "{\"symbol\":\"" + JsonEscape(sym) + "\""
+               + ",\"path\":\"" + JsonEscape(path) + "\""
+               + ",\"description\":\"" + JsonEscape(desc) + "\""
+               + ",\"digits\":" + IntegerToString(digits)
+               + ",\"pointSize\":" + DoubleToString(pointSize, 8)
+               + ",\"contractSize\":" + DoubleToString(contractSize, 6)
+               + ",\"currencyProfit\":\"" + JsonEscape(currProfit) + "\""
+               + ",\"currencyBase\":\"" + JsonEscape(currBase) + "\""
+               + ",\"spreadPoints\":" + IntegerToString(spreadPts)
+               + ",\"tradeMode\":" + IntegerToString(tradeMode)
+               + ",\"visible\":" + (visible ? "true" : "false")
+               + "}";
+         emitted++;
+      }
+      json += "]}";
+
+      ulong rttMs = 0;
+      string resp = "";
+      int st = HttpPostJson("/api/live-quotes/catalog", json, rttMs, resp, 3000);
+      if(st >= 200 && st < 300)
+         okCount += emitted;
+      else
+         break;
+   }
+
+   g_needCatalogPush = false;
+   Print("[ReplayFX LiveFeed] Synced broker catalog: ", okCount, "/", total, " symbols (", totalBatches, " batches)");
+}
+
+void PushQuotesIfNeeded(bool forceHeartbeat)
+{
+   int n = ArraySize(g_symbols);
+   if(n == 0)
+      return;
+
+   ulong nowMs = GetTickCount64();
+   long serverOffsetMs = GetServerToUtcOffsetSec(false) * 1000;
+   RefreshAccountMetaIfNeeded(nowMs, forceHeartbeat);
+
+   long pingUs = TerminalInfoInteger(TERMINAL_PING_LAST);
+   string pingJson = (pingUs > 0) ? DoubleToString((double)pingUs / 1000.0, 1) : "null";
+   string eaPushJson = g_hasPushRtt ? IntegerToString((long)g_lastPushRttMs) : "null";
+
+   bool anyChanged = false;
+   string ticksJson = "";
+   int count = 0;
+
+   for(int i = 0; i < n; i++)
+   {
+      string sym = g_symbols[i];
+      MqlTick tick;
+      if(!SymbolInfoTick(sym, tick))
+         continue;
+      if(tick.bid <= 0 || tick.ask <= 0)
+         continue;
+
+      bool changed = (tick.bid != g_lastBid[i]) || (tick.ask != g_lastAsk[i]) || (tick.time_msc != g_lastTickMsc[i]);
+      if(changed) anyChanged = true;
+
+      if(!changed && !forceHeartbeat)
+         continue;
+
+      g_lastBid[i] = tick.bid;
+      g_lastAsk[i] = tick.ask;
+      g_lastTickMsc[i] = tick.time_msc;
+
+      RefreshStaticSpecIfNeeded(i, nowMs, false);
+      RefreshDynamicValuesIfNeeded(i, tick.ask, nowMs, forceHeartbeat);
+
+      int digits = g_digits[i];
+      double pointSize = g_pointSize[i];
+      long spreadPts = (pointSize > 0) ? (long)MathRound((tick.ask - tick.bid) / pointSize) : 0;
+      long utcTimeMs = (long)tick.time_msc - serverOffsetMs;
+      double vol = (tick.volume_real > 0.0) ? tick.volume_real : (double)tick.volume;
+
+      if(count > 0) ticksJson += ",";
+      ticksJson += "{\"symbol\":\"" + JsonEscape(sym) + "\""
+                 + ",\"bid\":" + DoubleToString(tick.bid, digits)
+                 + ",\"ask\":" + DoubleToString(tick.ask, digits)
+                 + ",\"spreadPoints\":" + IntegerToString(spreadPts)
+                 + ",\"pointSize\":" + DoubleToString(pointSize, 8)
+                 + ",\"tickSize\":" + DoubleToString(g_tickSize[i], 8)
+                 + ",\"tickValueProfit\":" + DoubleToString(g_tickValProfit[i], 6)
+                 + ",\"tickValueLoss\":" + DoubleToString(g_tickValLoss[i], 6)
+                 + ",\"marginPerLot\":" + DoubleToString(g_marginPerLot[i], 4)
+                 + ",\"swapLong\":" + DoubleToString(g_swapLong[i], 4)
+                 + ",\"swapShort\":" + DoubleToString(g_swapShort[i], 4)
+                 + ",\"minLot\":" + DoubleToString(g_minLot[i], 4)
+                 + ",\"lotStep\":" + DoubleToString(g_lotStep[i], 4)
+                 + ",\"maxBrokerLot\":" + DoubleToString(g_maxLot[i], 4)
+                 + ",\"stopOutLevelPct\":" + DoubleToString(g_stopOutLvl, 2)
+                 + ",\"digits\":" + IntegerToString(digits)
+                 + ",\"contractSize\":" + DoubleToString(g_contractSize[i], 6)
+                 + ",\"currencyProfit\":\"" + JsonEscape(g_currProfit[i]) + "\""
+                 + ",\"volume\":" + DoubleToString(vol, 4)
+                 + ",\"pingMs\":" + pingJson
+                 + ",\"eaPushMs\":" + eaPushJson
+                 + ",\"timeMs\":" + IntegerToString(utcTimeMs)
+                 + "}";
+      count++;
+   }
+
+   if(count == 0)
+      return;
+   if(!anyChanged && !forceHeartbeat)
+      return;
+
+   string payload = "{\"broker\":\"" + JsonEscape(g_broker) + "\""
+                  + ",\"server\":\"" + JsonEscape(g_server) + "\""
+                  + ",\"accountCurrency\":\"" + JsonEscape(g_acctCurr) + "\""
+                  + ",\"leverage\":" + IntegerToString(g_leverage)
+                  + ",\"pingMs\":" + pingJson
+                  + ",\"eaPushMs\":" + eaPushJson
+                  + ",\"ticks\":[" + ticksJson + "]}";
+
+   ulong rttMs = 0;
+   string resp = "";
+   if(HttpPostJson("/api/live-quotes/tick", payload, rttMs, resp, 1500) >= 200)
+   {
+      g_lastSentAtMs = GetTickCount64();
+      g_lastPushRttMs = rttMs;
+      g_hasPushRtt = true;
+
+      // 2-way command channel from web UI (no re-attaching EA needed!)
+      if(StringLen(resp) > 0)
+      {
+         if(JsonGetBool(resp, "syncCatalog", false))
+            g_needCatalogPush = true;
+         string activeCsv = JsonGetString(resp, "active");
+         if(StringLen(activeCsv) > 0)
+            ApplyActiveListFromCsv(activeCsv);
+         string seedCsv = JsonGetString(resp, "seed");
+         if(StringLen(seedCsv) > 0)
+            EnqueueSeedFromCsv(seedCsv);
+         string deepCsv = JsonGetString(resp, "deepSeed");
+         if(StringLen(deepCsv) > 0)
+            EnqueueDeepSeedFromCsv(deepCsv);
+      }
+   }
+}
+
+int OnInit()
+{
+   ResizeAllSymbolArrays(0);
+   ArrayResize(g_seedQueue, 0);
+   ArrayResize(g_seedRetries, 0);
+   ArrayResize(g_seedNextAttemptMs, 0);
+   ArrayResize(g_deepSym, 0);
+   ArrayResize(g_deepTf, 0);
+   ArrayResize(g_deepOffset, 0);
+   ArrayResize(g_deepTarget, 0);
+   ArrayResize(g_deepRetries, 0);
+   ArrayResize(g_deepNextMs, 0);
+
+   string rawList = InpSymbols;
+   StringTrimLeft(rawList);
+   StringTrimRight(rawList);
+
+   if(StringLen(rawList) == 0)
+   {
+      EnsureActiveSymbol(_Symbol);
+   }
+   else
+   {
+      string parts[];
+      int cnt = StringSplit(rawList, ',', parts);
+      for(int i = 0; i < cnt; i++)
+         EnsureActiveSymbol(parts[i]);
+   }
+
+   int n = ArraySize(g_symbols);
+   if(n == 0)
+   {
+      Print("[ReplayFX LiveFeed] Tidak ada symbol valid.");
+      return(INIT_FAILED);
+   }
+
+   GetServerToUtcOffsetSec(true);
+   RefreshAccountMetaIfNeeded(GetTickCount64(), true);
+
+   // Seed initial attached symbol(s)
+   for(int i = 0; i < n; i++)
+      EnqueueSeed(g_symbols[i]);
+
+   // Automatically push ALL broker symbols on attach
+   g_needCatalogPush = true;
+   PushBrokerCatalog();
+   ProcessOnePendingSeed(GetTickCount64());
+   PushQuotesIfNeeded(true);
+
+   int interval = MathMax(50, InpIntervalMs);
+   EventSetMillisecondTimer(interval);
+   Print("[ReplayFX LiveFeed] v2.10 Started UNIVERSAL READ-ONLY hub (", n, " initial, ", SymbolsTotal(false), " broker symbols, seed=", InpSeedBars, ", deepM1=", InpDeepM1Bars, ", ", interval, " ms) -> ", InpApiUrl);
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   Print("[ReplayFX LiveFeed] Stopped (reason=", reason, ").");
+}
+
+void OnTimer()
+{
+   ulong nowMs = GetTickCount64();
+   if(g_needCatalogPush)
+   {
+      PushBrokerCatalog();
+      return;
+   }
+   if(ArraySize(g_seedQueue) > 0)
+   {
+      ProcessOnePendingSeed(nowMs);
+   }
+   bool needHeartbeat = (nowMs - g_lastSentAtMs) >= (ulong)MathMax(500, InpHeartbeatMs);
+   PushQuotesIfNeeded(needHeartbeat);
+   if(ArraySize(g_deepSym) > 0)
+   {
+      ProcessOneDeepSeedChunk(nowMs);
+   }
+}
+//+------------------------------------------------------------------+

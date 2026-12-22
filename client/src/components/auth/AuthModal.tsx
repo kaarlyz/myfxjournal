@@ -105,7 +105,7 @@ export default function AuthModal({
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.95, y: 15 }}
           transition={{ duration: 0.18, ease: 'easeOut' }}
-          className="relative z-10 w-full max-w-md mx-auto bg-white border-4 border-[#121212] shadow-[12px_12px_0px_0px_#121212] p-6 sm:p-8 rounded-xl"
+          className="relative z-10 w-full max-w-md max-h-[92dvh] overflow-y-auto mx-auto bg-white border-4 border-[#121212] shadow-[8px_8px_0px_0px_#121212] sm:shadow-[12px_12px_0px_0px_#121212] p-5 sm:p-8 rounded-xl"
         >
           {/* Top Window Bar */}
           <div className="flex items-center justify-between pb-3.5 mb-5 border-b-2 border-[#121212]">

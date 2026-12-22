@@ -70,6 +70,10 @@ export function getSymbolLabel(sym: string, catalog?: SymbolOption[]): string | 
   if (normalized === 'XAUUSD') {
     return 'Gold';
   }
+  if (normalized.includes('BTC')) return 'Bitcoin';
+  if (normalized.includes('ETH')) return 'Ethereum';
+  if (normalized.includes('SOL')) return 'Solana';
+  if (normalized.includes('BNB')) return 'BNB';
   return null;
 }
 

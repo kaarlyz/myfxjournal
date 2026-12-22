@@ -22,6 +22,9 @@ const SUPPORTED_AGY_MODELS = [
 function resolveAgyBinary(): string {
   const custom = process.env.AGY_BIN?.trim();
   if (custom && fs.existsSync(custom)) return custom;
+  const localBin = `${os.homedir()}/.local/bin/agy`;
+  if (fs.existsSync(localBin)) return localBin;
+  if (fs.existsSync('/usr/local/bin/agy')) return '/usr/local/bin/agy';
   if (fs.existsSync('/usr/bin/agy')) return '/usr/bin/agy';
   return 'agy';
 }
@@ -247,7 +250,7 @@ ${userContent}`;
       '--model',
       modelToUse,
       '--print-timeout',
-      '25s',
+      '35s',
       `-p=${combinedPrompt}`,
     ];
 
@@ -265,8 +268,8 @@ ${userContent}`;
       if (settled) return;
       settled = true;
       try { child.kill('SIGTERM'); } catch (_) {}
-      reject(new Error('AGY AI request timed out (28s limit)'));
-    }, 28000);
+      reject(new Error('AGY AI request timed out (38s limit)'));
+    }, 38000);
 
     child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
     child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
@@ -453,6 +456,418 @@ router.post('/config', async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     return res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// POST /api/ai/command-chart — Real LLM chart-agent executing custom natural-language commands (drawings + plans + optional order execution)
+router.post('/command-chart', async (req: Request, res: Response) => {
+  try {
+    const {
+      command = '',
+      symbol = 'BTCUSDc',
+      timeframe = 'M1',
+      currentPrice = 0,
+      recentCandles = [],
+      drawingsCount = 0,
+      openPositions = [],
+      minRR = 2.0,
+      riskPercent = 1.0,
+      allowAutoExecute = false,
+      language = 'id',
+    } = req.body || {};
+
+    const cleanCmd = String(command || '').trim();
+    if (!cleanCmd) {
+      return res.status(400).json({ ok: false, error: 'Perintah tidak boleh kosong.' });
+    }
+    if (!Array.isArray(recentCandles) || recentCandles.length < 3) {
+      return res.status(400).json({ ok: false, error: 'Data candle belum cukup (minimal 3 bar).' });
+    }
+
+    const toMs = (t: any): number => {
+      if (typeof t === 'number') return t > 1e11 ? Math.round(t) : Math.round(t * 1000);
+      const ms = new Date(t).getTime();
+      return Number.isFinite(ms) ? ms : Date.now();
+    };
+
+    const compactCandles = recentCandles.slice(-300).map((c: any) => ({
+      timeMs: toMs(c.time),
+      o: Number(c.open ?? c.o ?? 0),
+      h: Number(c.high ?? c.h ?? 0),
+      l: Number(c.low ?? c.l ?? 0),
+      c: Number(c.close ?? c.c ?? 0),
+    })).filter((c) => Number.isFinite(c.o) && c.o > 0 && Number.isFinite(c.h) && Number.isFinite(c.l));
+
+    const lastC = compactCandles[compactCandles.length - 1];
+    const prevC = compactCandles[Math.max(0, compactCandles.length - 2)];
+    const lastMs = lastC.timeMs;
+    const stepMs = Math.max(60_000, lastMs - prevC.timeMs || 60_000);
+    const futureMs = lastMs + stepMs * 16;
+    const livePrice = Number(currentPrice) > 0 ? Number(currentPrice) : lastC.c;
+
+    // ── Wide-Window Market Structure Engine (across ALL up to 300 candles!) ──
+    const n = compactCandles.length;
+    const windowHigh = Math.max(...compactCandles.map((c) => c.h));
+    const windowLow = Math.min(...compactCandles.map((c) => c.l));
+    const eq50 = (windowHigh + windowLow) / 2;
+    const sma = (arr: number[], period: number) => {
+      const slice = arr.slice(-period);
+      return slice.length > 0 ? slice.reduce((a, b) => a + b, 0) / slice.length : livePrice;
+    };
+    const allCloses = compactCandles.map((c) => c.c);
+    const sma20 = sma(allCloses, 20);
+    const sma50 = sma(allCloses, 50);
+    const sma100 = sma(allCloses, Math.min(100, n));
+    const wideMetrics = computeSmcTechnicalMetrics(compactCandles.slice(-60), livePrice);
+    const macroTrend = sma20 > sma50 && sma50 >= sma100 * 0.999 ? 'BULLISH' : sma20 < sma50 && sma50 <= sma100 * 1.001 ? 'BEARISH' : (sma20 > sma50 ? 'BULLISH_WEAK' : sma20 < sma50 ? 'BEARISH_WEAK' : 'RANGE');
+
+    // Fractal swing detection (radius adapts to candle count so structure covers the FULL chart cleanly)
+    const pivotR = n >= 120 ? 4 : n >= 50 ? 3 : 2;
+    const rawSwings: Array<{ idx: number; timeMs: number; price: number; kind: 'H' | 'L' }> = [];
+    for (let i = pivotR; i < n - pivotR; i++) {
+      let isH = true;
+      let isL = true;
+      const cur = compactCandles[i];
+      for (let k = i - pivotR; k <= i + pivotR; k++) {
+        if (k === i) continue;
+        if (compactCandles[k].h > cur.h) isH = false;
+        if (compactCandles[k].l < cur.l) isL = false;
+      }
+      if (isH && !isL) rawSwings.push({ idx: i, timeMs: cur.timeMs, price: cur.h, kind: 'H' });
+      else if (isL && !isH) rawSwings.push({ idx: i, timeMs: cur.timeMs, price: cur.l, kind: 'L' });
+    }
+
+    // Filter to clean alternating H -> L -> H -> L zig-zag swings (keep more extreme when same kind repeats)
+    const alternating: typeof rawSwings = [];
+    for (const sw of rawSwings) {
+      const prev = alternating[alternating.length - 1];
+      if (!prev) {
+        alternating.push(sw);
+      } else if (prev.kind === sw.kind) {
+        if ((sw.kind === 'H' && sw.price >= prev.price) || (sw.kind === 'L' && sw.price <= prev.price)) {
+          alternating[alternating.length - 1] = sw;
+        }
+      } else {
+        alternating.push(sw);
+      }
+    }
+
+    // Classify HH / LH / HL / LL across up to 16 major alternating swings
+    let prevHighPx: number | null = null;
+    let prevLowPx: number | null = null;
+    const structureSwings = alternating.slice(-16).map((sw) => {
+      let tag: string;
+      if (sw.kind === 'H') {
+        tag = prevHighPx === null ? 'H' : sw.price >= prevHighPx ? 'HH' : 'LH';
+        prevHighPx = sw.price;
+      } else {
+        tag = prevLowPx === null ? 'L' : sw.price >= prevLowPx ? 'HL' : 'LL';
+        prevLowPx = sw.price;
+      }
+      return { idx: sw.idx, timeMs: sw.timeMs, price: Number(sw.price.toFixed(4)), kind: sw.kind, tag };
+    });
+
+    // Detect BOS / CHoCH structure breaks
+    const structureBreaks: Array<{ label: 'BOS' | 'CHoCH'; direction: 'BULL' | 'BEAR'; fromTimeMs: number; breakTimeMs: number; price: number }> = [];
+    let lastTrendDir: 'BULL' | 'BEAR' | null = null;
+    for (let i = 2; i < structureSwings.length; i++) {
+      const cur = structureSwings[i];
+      const priorSame = [...structureSwings.slice(0, i)].reverse().find((s) => s.kind === cur.kind);
+      if (!priorSame) continue;
+      if (cur.kind === 'H' && cur.price > priorSame.price) {
+        // Find candle that first closed above priorSame.price after priorSame.idx
+        for (let b = priorSame.idx + 1; b <= Math.min(n - 1, cur.idx); b++) {
+          if (compactCandles[b].c > priorSame.price) {
+            const label = lastTrendDir === 'BEAR' ? 'CHoCH' : 'BOS';
+            structureBreaks.push({ label, direction: 'BULL', fromTimeMs: priorSame.timeMs, breakTimeMs: compactCandles[b].timeMs, price: priorSame.price });
+            lastTrendDir = 'BULL';
+            break;
+          }
+        }
+      } else if (cur.kind === 'L' && cur.price < priorSame.price) {
+        for (let b = priorSame.idx + 1; b <= Math.min(n - 1, cur.idx); b++) {
+          if (compactCandles[b].c < priorSame.price) {
+            const label = lastTrendDir === 'BULL' ? 'CHoCH' : 'BOS';
+            structureBreaks.push({ label, direction: 'BEAR', fromTimeMs: priorSame.timeMs, breakTimeMs: compactCandles[b].timeMs, price: priorSame.price });
+            lastTrendDir = 'BEAR';
+            break;
+          }
+        }
+      }
+    }
+
+    // Wick-snap helper: guarantees ZERO floating mid-air lines (every endpoint snaps to real bar high/low!)
+    const snapToRealWick = (timeMs: number, rawPrice: number, prefer?: 'H' | 'L') => {
+      let bestIdx = 0;
+      let bestDiff = Infinity;
+      for (let i = 0; i < n; i++) {
+        const diff = Math.abs(compactCandles[i].timeMs - timeMs);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+      // Search +-2 bars for closest real wick matching rawPrice (handles slight LLM rounding)
+      let snapIdx = bestIdx;
+      let snapPx = compactCandles[bestIdx].c;
+      let bestPxErr = Infinity;
+      const from = Math.max(0, bestIdx - 2);
+      const to = Math.min(n - 1, bestIdx + 2);
+      for (let i = from; i <= to; i++) {
+        const c = compactCandles[i];
+        const candidates = prefer === 'H' ? [c.h] : prefer === 'L' ? [c.l] : [c.h, c.l];
+        for (const px of candidates) {
+          const err = Math.abs(px - rawPrice);
+          if (err < bestPxErr) {
+            bestPxErr = err;
+            snapIdx = i;
+            snapPx = px;
+          }
+        }
+      }
+      return { timeMs: compactCandles[snapIdx].timeMs, price: snapPx };
+    };
+
+    const sysPrompt = `You are MurplyFX Native Chart Agent — an institutional SMC & Market Structure AI directly controlling a live TradingView-style chart.
+You receive FULL WIDE-WINDOW MARKET DATA covering ${n} candles (macro stats, pre-computed exact alternating fractal swings HH/HL/LH/LL in "structureSwings", detected BOS/CHoCH breaks in "structureBreaks", plus the last 60 raw candles).
+
+STRICT RULES:
+1. Obey the user's EXACT command intelligently. NEVER ignore what they asked or draw unrelated objects.
+2. If the user asks to CLEAR/DELETE drawings: set "clearDrawings": true and "drawings": [].
+3. If the user asks a QUESTION / ANALYSIS ONLY (without asking to draw or trade): answer accurately in "reply" with "drawings": [] and "execute": null.
+4. When asked to draw **MARKET STRUCTURE** (or full analysis): use the FULL "structureSwings" array (ALL major alternating swings across the wide window, NOT just the last 2 tiny candles!) AND "structureBreaks" (BOS / CHoCH):
+   - Connect consecutive swings in "structureSwings" with "trendline" segments, setting "label" to "HH", "LH", "HL", or "LL" and color "#059669" (bullish leg) or "#DC2626" (bearish leg).
+   - Draw "structureBreaks" as horizontal dashed-style trendlines from fromTimeMs to breakTimeMs at price, with "label": "BOS" or "CHoCH" and color "#2563EB" (BOS) / "#7C3AED" (CHoCH).
+   - Copy exact "timeMs" and exact "price" from "structureSwings" / "structureBreaks" — NEVER invent or round timestamps/prices!
+5. When asked to draw **TRENDLINE**: anchor BOTH startTime/startPrice and endTime/endPrice directly on two real matching swings from "structureSwings" (HH->LH for bearish or HL->HL for bullish).
+6. When asked to draw **S/R**, **Demand/Supply**, **Fibonacci**, or **Setup Long/Short**: include crisp short "label" values (e.g. "SUP", "RES", "DEMAND", "SUPPLY", "FIB", "LONG", "SHORT").
+7. For "long_position" / "short_position": include startTime, startPrice (entry), endTime (${futureMs}), endPrice (tp), slPrice, tpPrice.
+8. For "execute": ONLY populate "execute" if allowAutoExecute is true AND the user explicitly asked to open/entry/pasang an order! Otherwise set "execute": null.
+9. Output language for "reply", "setupName", "reasoning": ${language === 'en' ? 'English' : 'Bahasa Indonesia santai tapi tajam & akurat'}.
+
+STRICT JSON SCHEMA (output ONLY raw JSON, zero markdown fences):
+{
+  "reply": "Jawaban atau ringkasan tindakan sesuai perintah user",
+  "clearDrawings": false,
+  "drawings": [
+    {
+      "type": "hline" | "trendline" | "rect" | "fibonacci" | "long_position" | "short_position",
+      "label": "HH",
+      "price": 0,
+      "startTime": 0,
+      "startPrice": 0,
+      "endTime": 0,
+      "endPrice": 0,
+      "slPrice": 0,
+      "tpPrice": 0,
+      "color": "#059669"
+    }
+  ],
+  "signal": null | {
+    "action": "BUY" | "SELL" | "WAIT",
+    "orderType": "MARKET" | "BUY_LIMIT" | "SELL_LIMIT" | "BUY_STOP" | "SELL_STOP",
+    "confidence": 75,
+    "setupName": "...",
+    "reasoning": "...",
+    "entryPrice": 0,
+    "slPrice": 0,
+    "tpPrice": 0,
+    "plannedRR": 2.0
+  },
+  "execute": null | {
+    "kind": "MARKET" | "PENDING",
+    "side": "LONG" | "SHORT",
+    "orderType": "MARKET" | "BUY_LIMIT" | "SELL_LIMIT" | "BUY_STOP" | "SELL_STOP",
+    "entryPrice": 0,
+    "slPrice": 0,
+    "tpPrice": 0
+  }
+}`;
+
+    const payload = {
+      command: cleanCmd,
+      symbol,
+      timeframe,
+      totalCandlesAnalyzed: n,
+      currentPrice: livePrice,
+      lastCandleTimeMs: lastMs,
+      suggestedFutureTimeMs: futureMs,
+      wideStats: {
+        windowStartMs: compactCandles[0].timeMs,
+        windowEndMs: lastMs,
+        windowHigh: Number(windowHigh.toFixed(4)),
+        windowLow: Number(windowLow.toFixed(4)),
+        equilibrium50: Number(eq50.toFixed(4)),
+        priceZone: livePrice <= eq50 ? 'DISCOUNT' : 'PREMIUM',
+        sma20: Number(sma20.toFixed(4)),
+        sma50: Number(sma50.toFixed(4)),
+        sma100: Number(sma100.toFixed(4)),
+        macroTrend,
+        atr14: wideMetrics?.atr14 ?? null,
+      },
+      structureSwings,
+      structureBreaks: structureBreaks.slice(-8),
+      drawingsCurrentlyOnChart: Number(drawingsCount || 0),
+      openPositionsCount: Array.isArray(openPositions) ? openPositions.length : 0,
+      minRR,
+      riskPercent,
+      allowAutoExecute: Boolean(allowAutoExecute),
+      recentCandles: compactCandles.slice(-60),
+    };
+
+    const config = await getAiConfig();
+    const rawReply = await queryLLM(
+      [{ role: 'user', content: `Execute this user chart command strictly using the FULL ${n}-candle wide market structure:\n${JSON.stringify(payload)}` }],
+      config,
+      sysPrompt,
+    );
+
+    const parsed = extractStructuredJson(rawReply, 'AUDIT');
+    // Normalize, validate & wick-snap drawing items safely so ZERO lines float in mid-air
+    const normalizeType = (t: string) => {
+      const s = String(t || '').toLowerCase().trim();
+      if (s === 'fib' || s === 'fibonacci') return 'fibonacci';
+      if (s === 'rect' || s === 'rectangle' || s === 'zone' || s === 'box' || s === 'ob' || s === 'fvg') return 'rect';
+      if (s === 'long' || s === 'buy' || s === 'long_position') return 'long_position';
+      if (s === 'short' || s === 'sell' || s === 'short_position') return 'short_position';
+      if (s === 'trend' || s === 'line' || s === 'trendline') return 'trendline';
+      if (s === 'hline' || s === 'horizontal' || s === 'sr') return 'hline';
+      return '';
+    };
+
+    const rawDrawings = Array.isArray(parsed?.drawings) ? parsed.drawings : [];
+    const safeDrawings: any[] = [];
+    const stamp = Date.now();
+    for (let i = 0; i < Math.min(28, rawDrawings.length); i++) {
+      const d = rawDrawings[i];
+      if (!d || typeof d !== 'object') continue;
+      const type = normalizeType(d.type);
+      if (!type) continue;
+      const label = typeof d.label === 'string' && d.label.trim() ? d.label.trim().slice(0, 18) : undefined;
+      const color = typeof d.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(d.color)
+        ? d.color
+        : (type === 'short_position' ? '#DC2626' : '#059669');
+      if (type === 'hline') {
+        const price = Number(d.price ?? d.startPrice);
+        if (!Number.isFinite(price) || price <= 0) continue;
+        safeDrawings.push({ id: `ai_llm_${stamp}_${i}`, type, price, color, label });
+      } else if (type === 'long_position' || type === 'short_position') {
+        const startPrice = Number(d.startPrice ?? d.entryPrice ?? d.price ?? livePrice);
+        const slPrice = Number(d.slPrice);
+        const tpPrice = Number(d.tpPrice ?? d.endPrice);
+        if (!Number.isFinite(startPrice) || startPrice <= 0) continue;
+        safeDrawings.push({
+          id: `ai_llm_${stamp}_${i}`,
+          type,
+          startTime: Number.isFinite(Number(d.startTime)) && Number(d.startTime) > 1e11 ? Number(d.startTime) : lastMs,
+          endTime: Number.isFinite(Number(d.endTime)) && Number(d.endTime) > 1e11 ? Number(d.endTime) : futureMs,
+          startPrice,
+          endPrice: Number.isFinite(tpPrice) && tpPrice > 0 ? tpPrice : startPrice,
+          slPrice: Number.isFinite(slPrice) && slPrice > 0 ? slPrice : undefined,
+          tpPrice: Number.isFinite(tpPrice) && tpPrice > 0 ? tpPrice : undefined,
+          color,
+          label,
+          lockRR: Boolean(Number.isFinite(slPrice) && Number.isFinite(tpPrice)),
+        });
+      } else {
+        const rawStartPrice = Number(d.startPrice ?? d.price);
+        const rawEndPrice = Number(d.endPrice ?? d.startPrice ?? d.price);
+        const rawStartTime = Number(d.startTime);
+        const rawEndTime = Number(d.endTime);
+        if (!Number.isFinite(rawStartPrice) || rawStartPrice <= 0 || !Number.isFinite(rawEndPrice) || rawEndPrice <= 0) continue;
+
+        let startTime = Number.isFinite(rawStartTime) && rawStartTime > 1e11 ? rawStartTime : compactCandles[Math.max(0, compactCandles.length - 15)].timeMs;
+        let endTime = Number.isFinite(rawEndTime) && rawEndTime > 1e11 ? rawEndTime : (type === 'rect' ? futureMs : lastMs);
+        let startPrice = rawStartPrice;
+        let endPrice = rawEndPrice;
+
+        // Snap trendline & fibonacci endpoints directly onto exact real candle wicks (skip horizontal BOS/CHoCH break lines & future rect right edges)
+        const isBreakLine = Boolean(label && /^(BOS|CHoCH)$/i.test(label));
+        if (type === 'trendline' && !isBreakLine) {
+          const isHighEnd = Boolean(label && /^(HH|LH|H)$/i.test(label));
+          const isLowEnd = Boolean(label && /^(HL|LL|L)$/i.test(label));
+          const s1 = snapToRealWick(startTime, startPrice);
+          const s2 = snapToRealWick(endTime, endPrice, isHighEnd ? 'H' : isLowEnd ? 'L' : undefined);
+          startTime = s1.timeMs;
+          startPrice = s1.price;
+          endTime = s2.timeMs;
+          endPrice = s2.price;
+        } else if (type === 'fibonacci') {
+          const s1 = snapToRealWick(startTime, startPrice);
+          const s2 = snapToRealWick(endTime, endPrice);
+          startTime = s1.timeMs;
+          startPrice = s1.price;
+          endTime = s2.timeMs;
+          endPrice = s2.price;
+        }
+
+        safeDrawings.push({
+          id: `ai_llm_${stamp}_${i}`,
+          type,
+          startTime,
+          endTime,
+          startPrice,
+          endPrice,
+          color,
+          label,
+        });
+      }
+    }
+
+    const rawSig = parsed?.signal && typeof parsed.signal === 'object' ? parsed.signal : null;
+    const safeSignal = rawSig && ['BUY', 'SELL', 'WAIT'].includes(String(rawSig.action).toUpperCase())
+      ? {
+          action: String(rawSig.action).toUpperCase() as 'BUY' | 'SELL' | 'WAIT',
+          orderType: rawSig.orderType || 'MARKET',
+          confidence: Number.isFinite(Number(rawSig.confidence)) ? Number(rawSig.confidence) : 70,
+          setupName: String(rawSig.setupName || 'AI Chart Command'),
+          reasoning: String(rawSig.reasoning || parsed.reply || ''),
+          entryPrice: Number.isFinite(Number(rawSig.entryPrice)) && Number(rawSig.entryPrice) > 0 ? Number(rawSig.entryPrice) : null,
+          slPrice: Number.isFinite(Number(rawSig.slPrice)) && Number(rawSig.slPrice) > 0 ? Number(rawSig.slPrice) : null,
+          tpPrice: Number.isFinite(Number(rawSig.tpPrice)) && Number(rawSig.tpPrice) > 0 ? Number(rawSig.tpPrice) : null,
+          plannedRR: Number.isFinite(Number(rawSig.plannedRR)) && Number(rawSig.plannedRR) > 0 ? Number(rawSig.plannedRR) : null,
+          riskPercent,
+          slDistancePips: null,
+        }
+      : null;
+
+    const rawExec = allowAutoExecute && parsed?.execute && typeof parsed.execute === 'object' ? parsed.execute : null;
+    const safeExecute =
+      rawExec && ['LONG', 'SHORT'].includes(String(rawExec.side).toUpperCase())
+        ? {
+            kind: String(rawExec.orderType || 'MARKET').toUpperCase() === 'MARKET' ? 'MARKET' : 'PENDING',
+            side: String(rawExec.side).toUpperCase() as 'LONG' | 'SHORT',
+            orderType: String(rawExec.orderType || 'MARKET').toUpperCase(),
+            entryPrice: Number.isFinite(Number(rawExec.entryPrice)) && Number(rawExec.entryPrice) > 0 ? Number(rawExec.entryPrice) : livePrice,
+            slPrice: Number.isFinite(Number(rawExec.slPrice)) && Number(rawExec.slPrice) > 0 ? Number(rawExec.slPrice) : 0,
+            tpPrice: Number.isFinite(Number(rawExec.tpPrice)) && Number(rawExec.tpPrice) > 0 ? Number(rawExec.tpPrice) : 0,
+          }
+        : null;
+
+    const reply =
+      typeof parsed?.reply === 'string' && parsed.reply.trim()
+        ? parsed.reply.trim()
+        : (typeof parsed?.summaryVerdict === 'string' && parsed.summaryVerdict !== 'Analisis tergenerasi tetapi memerlukan penataan format.'
+            ? rawReply.slice(0, 400)
+            : rawReply.slice(0, 400));
+
+    return res.json({
+      ok: true,
+      reply,
+      clearDrawings: Boolean(parsed?.clearDrawings),
+      drawings: safeDrawings,
+      signal: safeSignal,
+      execute: safeExecute,
+      meta: {
+        provider: config.provider,
+        modelUsed: config.model,
+        symbol,
+        timeframe,
+      },
+    });
+  } catch (error: any) {
+    console.error('AI Command Chart Error:', error);
+    return res.status(500).json({ ok: false, error: error.message || 'Gagal menjalankan perintah AI.' });
   }
 });
 

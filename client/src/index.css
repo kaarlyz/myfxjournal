@@ -75,7 +75,10 @@
 html {
   scroll-behavior: smooth;
   font-size: 16px;
-  overscroll-behavior-y: none;
+  overscroll-behavior: none;
+  overflow-x: clip;
+  -webkit-text-size-adjust: 100%;
+  touch-action: manipulation;
 }
 
 body {
@@ -85,11 +88,15 @@ body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  overscroll-behavior-y: none;
+  overscroll-behavior: none;
+  overflow-x: clip;
+  -webkit-tap-highlight-color: transparent;
 }
 
 #root {
-  overscroll-behavior-y: none;
+  overscroll-behavior: none;
+  min-height: 100dvh;
+  overflow-x: clip;
 }
 
 /* ── Scrollbar ── */
@@ -97,6 +104,8 @@ body {
 ::-webkit-scrollbar-track { background: var(--bg-base); }
 ::-webkit-scrollbar-thumb { background: rgba(18, 18, 18, 0.25); border-radius: 0; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(18, 18, 18, 0.45); }
+.scrollbar-none { scrollbar-width: none; -ms-overflow-style: none; }
+.scrollbar-none::-webkit-scrollbar { display: none; }
 
 /* ── Typography Utilities ── */
 .font-display {
@@ -122,14 +131,14 @@ body {
 /* ── App Layout Shell ── */
 .app-shell {
   display: flex;
-  min-height: 100vh;
+  min-height: 100dvh;
   background: var(--bg-base);
 }
 
 /* ── Sidebar ── */
 .sidebar {
   width: 256px;
-  min-height: 100vh;
+  min-height: 100dvh;
   background: var(--bg-surface);
   border-right: var(--border-heavy);
   display: flex;
@@ -137,7 +146,7 @@ body {
   flex-shrink: 0;
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: 100dvh;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -147,7 +156,7 @@ body {
   flex: 1;
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  min-height: 100dvh;
   overflow: hidden;
   min-width: 0;
 }
@@ -156,7 +165,7 @@ body {
   flex: 1;
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  min-height: 100dvh;
   overflow: hidden;
 }
 
@@ -1258,9 +1267,10 @@ textarea:focus-visible {
 
 @media (max-width: 768px) {
   .sidebar { display: none; }
-  .page-body { padding: 16px; }
-  .metric-value-xl { font-size: 30px; }
-  .metric-value-lg { font-size: 22px; }
+  .topbar { height: 42px; padding: 0 12px; gap: 8px; }
+  .page-body { padding: 12px; }
+  .metric-value-xl { font-size: 26px; }
+  .metric-value-lg { font-size: 20px; }
 }
 
 /* ── Export & Print Mode ── */

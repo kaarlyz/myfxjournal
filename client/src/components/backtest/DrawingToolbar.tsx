@@ -82,7 +82,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
           }`}
         >
           <Sparkles className="w-4 h-4 text-[#1040C0] stroke-[2.5]" />
-          <div className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50 flex items-center gap-1.5">
+          <div className="hidden md:flex absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50 items-center gap-1.5">
             <span>⚡ MurplyFX AI Copilot</span>
             <span className="w-2 h-2 rounded-full bg-[#10B981] animate-pulse" />
           </div>
@@ -114,7 +114,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
             {t.icon}
             
             {/* Tooltip on hover */}
-            <div className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
+            <div className="hidden md:block absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
               <div className="flex items-center gap-1.5">
                 <span>{t.label}</span>
                 <span className="bg-[#F0F0F0] text-[#121212] px-1 py-0.2 font-mono text-[9px] border border-[#121212]">{t.shortcut}</span>
@@ -139,7 +139,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
           }`}
         >
           {lockRR ? <Lock className="w-4 h-4 stroke-[2.5]" /> : <Unlock className="w-4 h-4 stroke-[2.5]" />}
-          <div className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
+          <div className="hidden md:block absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
             {lockRR ? 'Lock RR: ON (Kunci Rasio)' : 'Lock RR: OFF'}
           </div>
         </button>
@@ -154,7 +154,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
           className="relative group p-2 text-[#DC2626] hover:bg-[#FDECEC] border-2 border-transparent hover:border-[#121212] transition-all active:scale-95 cursor-pointer"
         >
           <Trash2 className="w-4 h-4 stroke-[2.5]" />
-          <div className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#DC2626] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
+          <div className="hidden md:block absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#DC2626] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
             Hapus Terpilih (Del)
           </div>
         </button>
@@ -169,7 +169,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
           className="relative group p-2 text-[#121212] hover:bg-[#FFFDEB] border-2 border-transparent hover:border-[#121212] transition-all active:scale-95 cursor-pointer"
         >
           <Eraser className="w-4 h-4 stroke-[2.5]" />
-          <div className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
+          <div className="hidden md:block absolute left-full ml-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 bg-white text-[#121212] text-[11px] font-bold border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity z-50">
             Hapus Semua Gambar
           </div>
         </button>
