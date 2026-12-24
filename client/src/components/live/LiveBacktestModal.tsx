@@ -135,6 +135,17 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
   const [pullProgress, setPullProgress] = useState<HistoryProgressSnapshot | null>(null);
   const [allPullProgress, setAllPullProgress] = useState<HistoryProgressSnapshot[]>([]);
   const [pulling, setPulling] = useState(false);
+  const [tickDays, setTickDays] = useState<number>(7);
+  const [tickPulling, setTickPulling] = useState(false);
+  const [tickProgress, setTickProgress] = useState<{
+    state: 'idle' | 'queued' | 'downloading' | 'complete';
+    loadedTicks: number;
+    targetDays: number;
+    oldestTimeMs?: number | null;
+    newestTimeMs?: number | null;
+    ticksPerSec?: number;
+    startedAt?: number | null;
+  } | null>(null);
   const [createSession, setCreateSession] = useState(true);
   const [sessionName, setSessionName] = useState('');
   const [sessionNameEdited, setSessionNameEdited] = useState(false);
@@ -245,6 +256,15 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
         }
       })
       .catch(() => {});
+    setTickProgress(null);
+    void apiFetch(apiUrl(`/live-quotes/ticks/status?symbol=${encodeURIComponent(selectedSym)}`))
+      .then((r) => r.json())
+      .then((json) => {
+        if (json?.progress && (json.progress.state === 'queued' || json.progress.state === 'downloading')) {
+          setTickProgress(json.progress);
+        }
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, selectedSym, tf]);
 
@@ -281,6 +301,48 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, selectedSym, tf, pullProgress?.state, allPullProgress.length]);
+
+  // Poll real historical tick download progress (CopyTicksRange)
+  useEffect(() => {
+    if (!open || !selectedSym || !tickProgress) return;
+    if (tickProgress.state !== 'queued' && tickProgress.state !== 'downloading') return;
+    let lastCount = tickProgress.loadedTicks;
+    const timer = setInterval(() => {
+      void apiFetch(apiUrl(`/live-quotes/ticks/status?symbol=${encodeURIComponent(selectedSym)}`))
+        .then((r) => r.json())
+        .then((json) => {
+          const p = json?.progress;
+          if (!p) return;
+          setTickProgress(p);
+          if (p.state === 'complete' || Number(p.loadedTicks || 0) >= lastCount + 1500) {
+            lastCount = Number(p.loadedTicks || 0);
+            void reloadReplayData(selectedSym, tf, true);
+          }
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, selectedSym, tf, tickProgress?.state]);
+
+  const handlePullTicks = async () => {
+    if (!selectedSym) return;
+    setTickPulling(true);
+    setError(null);
+    try {
+      const res = await apiFetch(apiUrl('/live-quotes/ticks/pull'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: selectedSym, days: tickDays }),
+      });
+      const json = await res.json();
+      if (json?.progress) setTickProgress(json.progress);
+    } catch (e: any) {
+      setError(e?.message || 'Gagal meminta download tick historis MT5.');
+    } finally {
+      setTickPulling(false);
+    }
+  };
 
   const handlePullHistory = async (allTimeframes: boolean) => {
     if (!selectedSym) return;
@@ -569,7 +631,57 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
                     >
                       Unduh Semua TF
                     </button>
+                    <div className="inline-flex items-center gap-1 border border-[#059669] bg-[#E7F9F0] p-0.5">
+                      <select
+                        value={tickDays}
+                        onChange={(e) => setTickDays(Number(e.target.value))}
+                        aria-label="Rentang hari tick historis"
+                        className="bg-white border border-[#059669]/50 text-[9.5px] font-black px-1 py-0.5 text-[#065F46] cursor-pointer"
+                      >
+                        <option value={3}>3 Hari</option>
+                        <option value={7}>7 Hari</option>
+                        <option value={14}>14 Hari</option>
+                        <option value={30}>30 Hari</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={tickPulling || tickProgress?.state === 'queued' || tickProgress?.state === 'downloading'}
+                        onClick={() => void handlePullTicks()}
+                        className="px-2 py-0.5 bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white text-[9.5px] font-black uppercase inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Unduh Tick Real</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {tickProgress && tickProgress.state !== 'idle' && (
+                    <div
+                      className={`p-2 border-2 text-[9.5px] font-mono space-y-0.5 ${
+                        tickProgress.state === 'complete'
+                          ? 'bg-[#E7F9F0] border-[#059669] text-[#065F46]'
+                          : 'bg-[#FFFDEB] border-[#D97706] text-[#92400E]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-black uppercase">
+                        <span>
+                          Tick Real ({tickProgress.targetDays}h) • {tickProgress.state === 'complete' ? 'Selesai' : tickProgress.state === 'downloading' ? 'Mengunduh...' : 'Antre EA v2.12'}
+                        </span>
+                        <span className="tabular-nums">{tickProgress.loadedTicks.toLocaleString()} tick</span>
+                      </div>
+                      <div className="text-[9px] flex flex-wrap items-center justify-between gap-1">
+                        <span>
+                          {tickProgress.oldestTimeMs ? `${fmtTs(tickProgress.oldestTimeMs, true)} → ${fmtTs(tickProgress.newestTimeMs, true)}` : 'Menunggu chunk CopyTicksRange...'}
+                        </span>
+                        {tickProgress.ticksPerSec ? <span>{tickProgress.ticksPerSec.toLocaleString()}/dtk</span> : null}
+                      </div>
+                      {tickProgress.state === 'queued' && tickProgress.startedAt && Date.now() - tickProgress.startedAt >= 8000 && (
+                        <div className="text-[9px] text-[#B45309] font-bold">
+                          Pastikan <code>ReplayFX_LiveQuoteFeed.mq5 v2.12</code> sudah di-compile (F7) &amp; terpasang ulang di chart MT5.
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {pullProgress && (pullProgress.state === 'queued' || pullProgress.state === 'downloading' || pullProgress.state === 'complete') && (
                     <DownloadProgressCard

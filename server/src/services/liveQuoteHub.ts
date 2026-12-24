@@ -18,7 +18,7 @@ export const TIMEFRAME_SECONDS: Record<LiveTimeframe, number> = {
 };
 
 const MAX_BARS_PER_TF = 250_000;
-const MAX_RECORDED_TICKS = 100_000;
+const MAX_RECORDED_TICKS = 300_000;
 const FLUSH_INTERVAL_MS = 10_000;
 const CONNECTED_THRESHOLD_MS = 6000;
 const MAX_ACTIVE_SUBSCRIPTIONS = 8;
@@ -49,6 +49,21 @@ export interface HistoryDownloadProgress {
   chunksReceived: number;
   barsPerSec: number;
   etaSeconds: number | null;
+  updatedAt: number;
+}
+
+export interface TickHistoryDownloadProgress {
+  symbol: string;
+  state: 'idle' | 'queued' | 'downloading' | 'complete';
+  loadedTicks: number;
+  targetDays: number;
+  oldestTimeMs: number | null;
+  newestTimeMs: number | null;
+  startedAt: number | null;
+  startTicks: number;
+  lastChunkTicks: number;
+  chunksReceived: number;
+  ticksPerSec: number;
   updatedAt: number;
 }
 
@@ -163,6 +178,7 @@ export interface EaCommandsResponse {
   active: string;
   seed: string;
   deepSeed: string;
+  deepTicks: string;
 }
 
 export interface TickPayload {
@@ -256,7 +272,9 @@ class LiveQuoteHub extends EventEmitter {
   private activeSubscriptions: string[] = [];
   private seedQueue = new Set<string>();
   private deepSeedQueue = new Set<string>();
+  private deepTicksQueue = new Set<string>();
   private downloadProgress = new Map<string, HistoryDownloadProgress>();
+  private tickDownloadProgress = new Map<string, TickHistoryDownloadProgress>();
   private autoSeedCooldown = new Map<string, number>();
   private terminalMeta: TerminalMeta | null = null;
   private simTimer: NodeJS.Timeout | null = null;
@@ -1066,6 +1084,185 @@ class LiveQuoteHub extends EventEmitter {
     return LIVE_TIMEFRAMES.map((tf) => this.getDownloadProgress(rawSymbol, tf));
   }
 
+  requestDeepTicks(rawSymbol: string, rawDays = 7): { queued: string; progress: TickHistoryDownloadProgress } {
+    const symbol = rawSymbol.trim();
+    const targetDays = Math.max(1, Math.min(365, Math.round(Number(rawDays) || 7)));
+    if (!symbol) {
+      return {
+        queued: '',
+        progress: {
+          symbol: '',
+          state: 'idle',
+          loadedTicks: 0,
+          targetDays,
+          oldestTimeMs: null,
+          newestTimeMs: null,
+          startedAt: null,
+          startTicks: 0,
+          lastChunkTicks: 0,
+          chunksReceived: 0,
+          ticksPerSec: 0,
+          updatedAt: 0,
+        },
+      };
+    }
+
+    // Ensure symbol stays subscribed so EA reads the deepTicks command quickly
+    this.activeSubscriptions = [
+      symbol,
+      ...this.activeSubscriptions.filter((s) => s.toLowerCase() !== symbol.toLowerCase()),
+    ].slice(0, MAX_ACTIVE_SUBSCRIPTIONS);
+
+    const key = `${symbol}:${targetDays}`;
+    for (const prevKey of Array.from(this.deepTicksQueue)) {
+      if (prevKey.toLowerCase().startsWith(`${symbol.toLowerCase()}:`)) {
+        this.deepTicksQueue.delete(prevKey);
+      }
+    }
+    this.deepTicksQueue.add(key);
+
+    const store = this.findStoreCI(symbol);
+    const list = store?.tickLog || [];
+    const nowMs = Date.now();
+    const prog: TickHistoryDownloadProgress = {
+      symbol,
+      state: 'queued',
+      loadedTicks: list.length,
+      targetDays,
+      oldestTimeMs: list.length > 0 ? list[0].timeMs : null,
+      newestTimeMs: list.length > 0 ? list[list.length - 1].timeMs : null,
+      startedAt: nowMs,
+      startTicks: list.length,
+      lastChunkTicks: 0,
+      chunksReceived: 0,
+      ticksPerSec: 0,
+      updatedAt: nowMs,
+    };
+    this.tickDownloadProgress.set(symbol.toLowerCase(), prog);
+    return { queued: key, progress: prog };
+  }
+
+  getTickDownloadProgress(rawSymbol: string): TickHistoryDownloadProgress {
+    const symbol = rawSymbol.trim();
+    const existing = this.tickDownloadProgress.get(symbol.toLowerCase());
+    const store = this.findStoreCI(symbol);
+    const list = store?.tickLog || [];
+    if (existing) {
+      return {
+        ...existing,
+        loadedTicks: list.length,
+        oldestTimeMs: list.length > 0 ? list[0].timeMs : existing.oldestTimeMs,
+        newestTimeMs: list.length > 0 ? list[list.length - 1].timeMs : existing.newestTimeMs,
+      };
+    }
+    return {
+      symbol,
+      state: 'idle',
+      loadedTicks: list.length,
+      targetDays: 7,
+      oldestTimeMs: list.length > 0 ? list[0].timeMs : null,
+      newestTimeMs: list.length > 0 ? list[list.length - 1].timeMs : null,
+      startedAt: null,
+      startTicks: list.length,
+      lastChunkTicks: 0,
+      chunksReceived: 0,
+      ticksPerSec: 0,
+      updatedAt: 0,
+    };
+  }
+
+  ingestHistoricalTicks(
+    rawSymbol: string,
+    ticksInput: Array<{ timeMs?: number; bid?: number; ask?: number; spreadPoints?: number }>,
+    meta?: {
+      digits?: number;
+      pointSize?: number;
+      contractSize?: number;
+      targetDays?: number;
+      done?: boolean;
+    },
+  ): number {
+    const symbol = rawSymbol.trim();
+    if (!symbol) return 0;
+
+    const digits = Number.isFinite(Number(meta?.digits)) ? Math.round(Number(meta?.digits)) : defaultDigitsForSymbol(symbol);
+    const pointSize = Number.isFinite(Number(meta?.pointSize)) && Number(meta?.pointSize) > 0
+      ? Number(meta?.pointSize)
+      : Math.pow(10, -digits);
+    const contractSize = Number.isFinite(Number(meta?.contractSize)) && Number(meta?.contractSize) > 0
+      ? Number(meta?.contractSize)
+      : defaultContractSizeForSymbol(symbol);
+
+    const store = this.getOrCreateStore(symbol, digits, pointSize, contractSize, 'mt5');
+    const seen = new Set<string>();
+    const merged: RecordedLiveTick[] = [];
+
+    const pushUnique = (t: RecordedLiveTick) => {
+      const k = `${t.timeMs}|${t.bid}|${t.ask}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      merged.push(t);
+    };
+
+    for (const existing of store.tickLog) pushUnique(existing);
+    let accepted = 0;
+    if (Array.isArray(ticksInput)) {
+      for (const row of ticksInput) {
+        const timeMs = Number(row?.timeMs);
+        const bid = Number(row?.bid);
+        const ask = Number(row?.ask);
+        if (!Number.isFinite(timeMs) || timeMs <= 0 || !Number.isFinite(bid) || bid <= 0 || !Number.isFinite(ask) || ask <= 0) {
+          continue;
+        }
+        const spreadPoints = Number.isFinite(Number(row?.spreadPoints))
+          ? Number(row?.spreadPoints)
+          : Math.max(0, Math.round((ask - bid) / pointSize));
+        pushUnique({ timeMs: Math.round(timeMs), bid, ask, spreadPoints });
+        accepted++;
+      }
+    }
+
+    if (accepted > 0) {
+      merged.sort((a, b) => a.timeMs - b.timeMs);
+      store.tickLog = merged.slice(-MAX_RECORDED_TICKS);
+      store.ticksDirty = true;
+      store.dirty = true;
+      this.ensureFlushTimer();
+    }
+
+    const nowMs = Date.now();
+    const pKey = symbol.toLowerCase();
+    const prev = this.tickDownloadProgress.get(pKey);
+    const listNow = store.tickLog;
+    const isDone = Boolean(meta?.done);
+    const startedAt = prev?.startedAt && prev.state !== 'complete' ? prev.startedAt : nowMs;
+    const startTicks = prev?.startedAt && prev.state !== 'complete' ? prev.startTicks : Math.max(0, listNow.length - accepted);
+    const chunksReceived = (prev && prev.state !== 'complete' ? prev.chunksReceived : 0) + (accepted > 0 ? 1 : 0);
+    const elapsedSec = Math.max(0.25, (nowMs - startedAt) / 1000);
+    const gained = Math.max(0, listNow.length - startTicks);
+    const ticksPerSec = gained > 0 ? Math.round(gained / elapsedSec) : (prev?.ticksPerSec ?? 0);
+
+    this.tickDownloadProgress.set(pKey, {
+      symbol,
+      state: isDone ? 'complete' : 'downloading',
+      loadedTicks: listNow.length,
+      targetDays: Number.isFinite(Number(meta?.targetDays)) && Number(meta?.targetDays) > 0 ? Number(meta?.targetDays) : (prev?.targetDays ?? 7),
+      oldestTimeMs: listNow.length > 0 ? listNow[0].timeMs : null,
+      newestTimeMs: listNow.length > 0 ? listNow[listNow.length - 1].timeMs : null,
+      startedAt,
+      startTicks,
+      lastChunkTicks: Array.isArray(ticksInput) ? ticksInput.length : 0,
+      chunksReceived,
+      ticksPerSec,
+      updatedAt: nowMs,
+    });
+
+    if (isDone) {
+      this.flushDirtyStores(true);
+    }
+    return accepted;
+  }
+
   private findStoreCI(rawSymbol: string): SymbolStore | undefined {
     const direct = this.symbols.get(rawSymbol);
     if (direct) return direct;
@@ -1254,8 +1451,10 @@ class LiveQuoteHub extends EventEmitter {
     this.seedQueue.clear();
     const deepSeed = Array.from(this.deepSeedQueue).join(',');
     this.deepSeedQueue.clear();
+    const deepTicks = Array.from(this.deepTicksQueue).join(',');
+    this.deepTicksQueue.clear();
     const active = this.activeSubscriptions.join(',');
-    return { syncCatalog, active, seed, deepSeed };
+    return { syncCatalog, active, seed, deepSeed, deepTicks };
   }
 
   getCatalog(opts?: { q?: string; category?: string }) {

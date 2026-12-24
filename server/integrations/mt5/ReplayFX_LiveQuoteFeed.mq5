@@ -5,9 +5,9 @@
 //|  NO OrderSend / NO trading actions — safe for real accounts.     |
 //+------------------------------------------------------------------+
 #property copyright "ReplayFX / KAFX Journal"
-#property version   "2.11"
+#property version   "2.12"
 #property strict
-#property description "Scans ALL broker symbols (SymbolsTotal(false)), supports 2-way on-demand symbol switching, fast OHLC seeding & chunked deep broker history downloads for ReplayFX Live Terminal (/live-terminal) & Backtest. 100% read-only."
+#property description "Scans ALL broker symbols (SymbolsTotal(false)), supports 2-way on-demand symbol switching, fast OHLC seeding, chunked deep broker bar history (CopyRates) & chunked real historical Bid/Ask ticks (CopyTicksRange) for ReplayFX Live Terminal (/live-terminal) & Backtest. 100% read-only."
 
 input string InpApiUrl           = "http://127.0.0.1:5000";      // ReplayFX Backend URL
 input string InpApiKey           = "replayfx_secret_token_123";  // REPLAYFX_SECRET_TOKEN / SystemSetting secretToken
@@ -22,6 +22,9 @@ input int    InpDeepM30Bars      = 30000;                        // Target maks 
 input int    InpDeepH1Bars       = 20000;                        // Target maks riwayat H1
 input int    InpDeepH4Bars       = 10000;                        // Target maks riwayat H4
 input int    InpDeepD1Bars       = 5000;                         // Target maks riwayat D1
+input int    InpDeepTickDays     = 7;                            // Default rentang hari tick historis (CopyTicksRange)
+input int    InpDeepTickChunk    = 1500;                         // Ukuran batch POST tick historis
+input int    InpDeepTickMax      = 250000;                       // Batas maks tick per tarikan agar terminal ringan
 input int    InpHeartbeatMs      = 2000;                         // Heartbeat walau harga belum berubah (ms)
 input int    InpSpecRefreshMs    = 15000;                        // Refresh spec statis simbol (ms)
 input int    InpValRefreshMs     = 2000;                         // Refresh tickValue/margin dinamis (ms)
@@ -66,6 +69,17 @@ int      g_deepTarget[];
 int      g_deepRetries[];
 ulong    g_deepNextMs[];
 ulong    g_lastDeepChunkMs = 0;
+
+// Pending chunked historical Bid/Ask tick queue ("BTCUSDc:7") — 100% read-only CopyTicksRange
+string   g_tickSym[];
+long     g_tickToMsc[];
+long     g_tickFromMsc[];
+int      g_tickDays[];
+int      g_tickLoaded[];
+int      g_tickEmptyWindows[];
+int      g_tickRetries[];
+ulong    g_tickNextMs[];
+ulong    g_lastTickChunkMs = 0;
 
 // Cached terminal/account metadata
 long     g_cachedOffsetSec = 0;
@@ -506,6 +520,221 @@ void RemoveDeepQueueItem(int pos)
    ArrayResize(g_deepTarget, n - 1);
    ArrayResize(g_deepRetries, n - 1);
    ArrayResize(g_deepNextMs, n - 1);
+}
+
+void EnqueueDeepTicks(string sym, int days)
+{
+   StringTrimLeft(sym);
+   StringTrimRight(sym);
+   if(StringLen(sym) == 0) return;
+   int targetDays = MathMax(1, MathMin(365, days > 0 ? days : InpDeepTickDays));
+   long nowSrvMsc = (long)TimeCurrent() * 1000 + 60000;
+   long fromSrvMsc = nowSrvMsc - (long)targetDays * 86400 * 1000;
+
+   int qLen = ArraySize(g_tickSym);
+   for(int i = 0; i < qLen; i++)
+   {
+      if(g_tickSym[i] == sym)
+      {
+         g_tickToMsc[i] = nowSrvMsc;
+         g_tickFromMsc[i] = fromSrvMsc;
+         g_tickDays[i] = targetDays;
+         g_tickLoaded[i] = 0;
+         g_tickEmptyWindows[i] = 0;
+         g_tickRetries[i] = 0;
+         g_tickNextMs[i] = 0;
+         return;
+      }
+   }
+   ArrayResize(g_tickSym, qLen + 1);
+   ArrayResize(g_tickToMsc, qLen + 1);
+   ArrayResize(g_tickFromMsc, qLen + 1);
+   ArrayResize(g_tickDays, qLen + 1);
+   ArrayResize(g_tickLoaded, qLen + 1);
+   ArrayResize(g_tickEmptyWindows, qLen + 1);
+   ArrayResize(g_tickRetries, qLen + 1);
+   ArrayResize(g_tickNextMs, qLen + 1);
+   g_tickSym[qLen] = sym;
+   g_tickToMsc[qLen] = nowSrvMsc;
+   g_tickFromMsc[qLen] = fromSrvMsc;
+   g_tickDays[qLen] = targetDays;
+   g_tickLoaded[qLen] = 0;
+   g_tickEmptyWindows[qLen] = 0;
+   g_tickRetries[qLen] = 0;
+   g_tickNextMs[qLen] = 0;
+}
+
+void EnqueueDeepTicksFromCsv(string csv)
+{
+   StringTrimLeft(csv);
+   StringTrimRight(csv);
+   if(StringLen(csv) == 0) return;
+   string parts[];
+   int cnt = StringSplit(csv, ',', parts);
+   for(int i = 0; i < cnt; i++)
+   {
+      string pair = parts[i];
+      StringTrimLeft(pair);
+      StringTrimRight(pair);
+      int colon = StringFind(pair, ":");
+      if(colon > 0)
+      {
+         string s = StringSubstr(pair, 0, colon);
+         int d = (int)StringToInteger(StringSubstr(pair, colon + 1));
+         EnqueueDeepTicks(s, d > 0 ? d : InpDeepTickDays);
+      }
+      else if(StringLen(pair) > 0)
+      {
+         EnqueueDeepTicks(pair, InpDeepTickDays);
+      }
+   }
+}
+
+void RemoveTickQueueItem(int pos)
+{
+   int n = ArraySize(g_tickSym);
+   for(int i = pos; i < n - 1; i++)
+   {
+      g_tickSym[i] = g_tickSym[i + 1];
+      g_tickToMsc[i] = g_tickToMsc[i + 1];
+      g_tickFromMsc[i] = g_tickFromMsc[i + 1];
+      g_tickDays[i] = g_tickDays[i + 1];
+      g_tickLoaded[i] = g_tickLoaded[i + 1];
+      g_tickEmptyWindows[i] = g_tickEmptyWindows[i + 1];
+      g_tickRetries[i] = g_tickRetries[i + 1];
+      g_tickNextMs[i] = g_tickNextMs[i + 1];
+   }
+   ArrayResize(g_tickSym, n - 1);
+   ArrayResize(g_tickToMsc, n - 1);
+   ArrayResize(g_tickFromMsc, n - 1);
+   ArrayResize(g_tickDays, n - 1);
+   ArrayResize(g_tickLoaded, n - 1);
+   ArrayResize(g_tickEmptyWindows, n - 1);
+   ArrayResize(g_tickRetries, n - 1);
+   ArrayResize(g_tickNextMs, n - 1);
+}
+
+void ProcessOneDeepTickChunk(ulong nowMs)
+{
+   int n = ArraySize(g_tickSym);
+   if(n == 0) return;
+   if(g_lastTickChunkMs > 0 && (nowMs - g_lastTickChunkMs) < 200) return;
+
+   for(int i = 0; i < n; i++)
+   {
+      if(nowMs < g_tickNextMs[i]) continue;
+      string sym = g_tickSym[i];
+      int idx = EnsureActiveSymbol(sym);
+      if(idx < 0)
+      {
+         RemoveTickQueueItem(i);
+         return;
+      }
+
+      long winTo = g_tickToMsc[i];
+      long winStep = 3600 * 1000; // 1 hour window walking backward
+      long winFrom = MathMax(g_tickFromMsc[i], winTo - winStep);
+      long serverOffsetMs = GetServerToUtcOffsetSec(false) * 1000;
+      int digits = g_digits[idx];
+      double pointSize = g_pointSize[idx];
+      double contractSize = g_contractSize[idx];
+      int maxChunk = MathMax(250, MathMin(3000, InpDeepTickChunk));
+      int maxTotal = MathMax(5000, InpDeepTickMax);
+
+      MqlTick ticks[];
+      ResetLastError();
+      g_lastTickChunkMs = nowMs;
+      int copied = CopyTicksRange(sym, ticks, COPY_TICKS_INFO, (ulong)winFrom, (ulong)winTo);
+      int err = GetLastError();
+
+      if(copied < 0)
+      {
+         if((err == 4401 || err == 4403) && g_tickRetries[i] < 6)
+         {
+            g_tickRetries[i]++;
+            g_tickNextMs[i] = nowMs + 800;
+            return;
+         }
+         string doneJson = "{\"symbol\":\"" + JsonEscape(sym) + "\",\"targetDays\":" + IntegerToString(g_tickDays[i]) + ",\"done\":true,\"ticks\":[]}";
+         ulong rttD = 0; string respD = "";
+         HttpPostJson("/api/live-quotes/ticks/seed", doneJson, rttD, respD, 2500);
+         RemoveTickQueueItem(i);
+         return;
+      }
+
+      g_tickRetries[i] = 0;
+      if(copied == 0)
+      {
+         g_tickEmptyWindows[i]++;
+         bool reachedEnd = (winFrom <= g_tickFromMsc[i]) || (g_tickEmptyWindows[i] >= 48); // allow weekends (~48h)
+         if(reachedEnd)
+         {
+            string doneJson = "{\"symbol\":\"" + JsonEscape(sym) + "\",\"targetDays\":" + IntegerToString(g_tickDays[i]) + ",\"done\":true,\"ticks\":[]}";
+            ulong rttD = 0; string respD = "";
+            HttpPostJson("/api/live-quotes/ticks/seed", doneJson, rttD, respD, 2500);
+            Print("[ReplayFX LiveFeed] Deep ticks selesai: ", sym, " loaded=", g_tickLoaded[i]);
+            RemoveTickQueueItem(i);
+         }
+         else
+         {
+            g_tickToMsc[i] = winFrom - 1;
+            g_tickNextMs[i] = nowMs + 100;
+         }
+         return;
+      }
+
+      g_tickEmptyWindows[i] = 0;
+      // Stride if a single busy hour exceeds maxChunk so we keep fast uniform Bid/Ask coverage without overloading HTTP
+      int step = (copied > maxChunk) ? (int)MathCeil((double)copied / (double)maxChunk) : 1;
+      int remaining = MathMax(0, maxTotal - g_tickLoaded[i]);
+      int sentCount = 0;
+      string json = "{\"symbol\":\"" + JsonEscape(sym) + "\""
+                  + ",\"digits\":" + IntegerToString(digits)
+                  + ",\"pointSize\":" + DoubleToString(pointSize, 8)
+                  + ",\"contractSize\":" + DoubleToString(contractSize, 6)
+                  + ",\"targetDays\":" + IntegerToString(g_tickDays[i]);
+
+      string arr = "";
+      for(int k = copied - 1; k >= 0 && sentCount < maxChunk && sentCount < remaining; k -= step)
+      {
+         if(ticks[k].bid <= 0.0 || ticks[k].ask <= 0.0) continue;
+         long utcMs = (long)ticks[k].time_msc - serverOffsetMs;
+         long spreadPts = (pointSize > 0) ? (long)MathRound((ticks[k].ask - ticks[k].bid) / pointSize) : 0;
+         if(sentCount > 0) arr += ",";
+         arr += "{\"timeMs\":" + IntegerToString(utcMs)
+              + ",\"bid\":" + DoubleToString(ticks[k].bid, digits)
+              + ",\"ask\":" + DoubleToString(ticks[k].ask, digits)
+              + ",\"spreadPoints\":" + IntegerToString(spreadPts) + "}";
+         sentCount++;
+      }
+
+      g_tickLoaded[i] += sentCount;
+      bool isDone = (winFrom <= g_tickFromMsc[i]) || (g_tickLoaded[i] >= maxTotal);
+      json += ",\"done\":" + (isDone ? "true" : "false") + ",\"ticks\":[" + arr + "]}";
+
+      ulong rtt = 0; string resp = "";
+      int stTick = HttpPostJson("/api/live-quotes/ticks/seed", json, rtt, resp, 3500);
+      if(stTick >= 200 && stTick < 300)
+      {
+         Print("[ReplayFX LiveFeed] Deep ticks ", sym, " sent=", sentCount, " total=", g_tickLoaded[i], " done=", (isDone ? "true" : "false"), " (", rtt, " ms)");
+         if(isDone)
+         {
+            RemoveTickQueueItem(i);
+         }
+         else
+         {
+            g_tickToMsc[i] = winFrom - 1;
+            g_tickNextMs[i] = nowMs + 180;
+         }
+      }
+      else
+      {
+         g_tickRetries[i]++;
+         if(g_tickRetries[i] >= 5) RemoveTickQueueItem(i);
+         else g_tickNextMs[i] = nowMs + 900;
+      }
+      return;
+   }
 }
 
 bool PostDeepBarsChunk(int idx, ENUM_TIMEFRAMES tf, string tfLabel, int offset, int count, int targetBars, long serverOffsetSec, bool &isDoneOut, int &copiedOut)
@@ -996,6 +1225,9 @@ void PushQuotesIfNeeded(bool forceHeartbeat)
          string deepCsv = JsonGetString(resp, "deepSeed");
          if(StringLen(deepCsv) > 0)
             EnqueueDeepSeedFromCsv(deepCsv);
+         string deepTicksCsv = JsonGetString(resp, "deepTicks");
+         if(StringLen(deepTicksCsv) > 0)
+            EnqueueDeepTicksFromCsv(deepTicksCsv);
       }
    }
 }
@@ -1012,6 +1244,14 @@ int OnInit()
    ArrayResize(g_deepTarget, 0);
    ArrayResize(g_deepRetries, 0);
    ArrayResize(g_deepNextMs, 0);
+   ArrayResize(g_tickSym, 0);
+   ArrayResize(g_tickToMsc, 0);
+   ArrayResize(g_tickFromMsc, 0);
+   ArrayResize(g_tickDays, 0);
+   ArrayResize(g_tickLoaded, 0);
+   ArrayResize(g_tickEmptyWindows, 0);
+   ArrayResize(g_tickRetries, 0);
+   ArrayResize(g_tickNextMs, 0);
 
    string rawList = InpSymbols;
    StringTrimLeft(rawList);
@@ -1051,7 +1291,7 @@ int OnInit()
 
    int interval = MathMax(50, InpIntervalMs);
    EventSetMillisecondTimer(interval);
-   Print("[ReplayFX LiveFeed] v2.11 Started UNIVERSAL READ-ONLY hub (", n, " initial, ", SymbolsTotal(false), " broker symbols, seed=", InpSeedBars, ", deepM1=", InpDeepM1Bars, ", ", interval, " ms) -> ", InpApiUrl);
+   Print("[ReplayFX LiveFeed] v2.12 Started UNIVERSAL READ-ONLY hub (", n, " initial, ", SymbolsTotal(false), " broker symbols, seed=", InpSeedBars, ", deepM1=", InpDeepM1Bars, ", deepTickDays=", InpDeepTickDays, ", ", interval, " ms) -> ", InpApiUrl);
    return(INIT_SUCCEEDED);
 }
 
@@ -1078,6 +1318,10 @@ void OnTimer()
    if(ArraySize(g_deepSym) > 0)
    {
       ProcessOneDeepSeedChunk(nowMs);
+   }
+   if(ArraySize(g_tickSym) > 0)
+   {
+      ProcessOneDeepTickChunk(nowMs);
    }
 }
 //+------------------------------------------------------------------+

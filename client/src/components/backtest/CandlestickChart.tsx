@@ -1122,9 +1122,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           ctx.fillStyle = '#94A3B8'; ctx.font = '9px monospace';
           ctx.fillText(`${dBars} bars • ${pPips} pips`, (x1 + x2) / 2, (y1 + y2) / 2 + 10);
         } else {
-          // TradingView-Style Fibonacci Retracement
+          // TradingView-Style Fibonacci Retracement (0 at endPrice, 1 at startPrice)
           const levels: FibLevelConfig[] = d.fibLevels && d.fibLevels.length > 0 ? d.fibLevels : DEFAULT_FIBONACCI_LEVELS;
-          const diff = d.endPrice - d.startPrice;
           const lx = Math.min(x1, x2);
           const rx = Math.max(x1, x2);
           const rightExtent = Math.min(chartW - 4, Math.max(rx + 40, rx + (rx - lx) * 0.25));
@@ -1145,8 +1144,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           for (let bi = 0; bi < visLevels.length - 1; bi++) {
             const lA = visLevels[bi];
             const lB = visLevels[bi + 1];
-            const pA = d.startPrice + diff * lA.value;
-            const pB = d.startPrice + diff * lB.value;
+            const pA = d.endPrice! + (d.startPrice! - d.endPrice!) * lA.value;
+            const pB = d.endPrice! + (d.startPrice! - d.endPrice!) * lB.value;
             const yA = getY(pA);
             const yB = getY(pB);
             const topY = Math.min(yA, yB);
@@ -1165,7 +1164,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
           // 3. Level lines & Ratio/Price labels
           visLevels.forEach((fl) => {
-            const price = d.startPrice! + diff * fl.value;
+            const price = d.endPrice! + (d.startPrice! - d.endPrice!) * fl.value;
             const fy = getY(price);
             const color = fl.color || '#F59E0B';
 
@@ -2074,14 +2073,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         if (Math.hypot(x - x1, y - y1) < THRESH_PX) return { drawing: d, handleType: 'P1' };
         if (Math.hypot(x - x2, y - y2) < THRESH_PX) return { drawing: d, handleType: 'P2' };
         const levels = d.fibLevels && d.fibLevels.length > 0 ? d.fibLevels : DEFAULT_FIBONACCI_LEVELS;
-        const diff = d.endPrice - d.startPrice;
         const lx = Math.min(x1, x2);
         const rx = Math.max(x1, x2);
         const rightExtent = Math.min(vp.chartW - 4, Math.max(rx + 40, rx + (rx - lx) * 0.25));
         if (x >= lx - 10 && x <= rightExtent + 10) {
           for (const fl of levels) {
             if (!fl.visible) continue;
-            const fy = vp.getY(d.startPrice + diff * fl.value);
+            const fy = vp.getY(d.endPrice + (d.startPrice - d.endPrice) * fl.value);
             if (Math.abs(y - fy) < THRESH_PX) {
               return { drawing: d, handleType: 'MOVE_ALL' };
             }

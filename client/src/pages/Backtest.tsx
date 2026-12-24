@@ -3219,22 +3219,50 @@ export default function Backtest() {
         )}
       </div>
 
+      {/* Dedicated Pinned Mobile Equity Strip — always visible, never pushed off-screen right */}
+      <div
+        className={`relative z-30 shrink-0 border-t-2 border-[#121212] px-2.5 py-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono tabular-nums transition-colors ${
+          liveFloatingPnl > 0.005 ? 'bg-[#E7F9F0]' : liveFloatingPnl < -0.005 ? 'bg-[#FDECEC]' : 'bg-[#FAF9F5]'
+        }`}
+      >
+        <div className="flex items-center gap-1.5">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              liveFloatingPnl > 0.005
+                ? 'bg-[#059669] animate-pulse'
+                : liveFloatingPnl < -0.005
+                  ? 'bg-[#DC2626] animate-pulse'
+                  : 'bg-[#94A3B8]'
+            }`}
+          />
+          <span className="text-[9px] font-black uppercase tracking-wider text-[#525252]">EQ</span>
+          <strong
+            className={`text-xs font-black ${
+              liveFloatingPnl > 0.005 ? 'text-[#065F46]' : liveFloatingPnl < -0.005 ? 'text-[#991B1B]' : 'text-[#121212]'
+            }`}
+          >
+            ${(balance + liveFloatingPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </strong>
+        </div>
+        <div className="flex items-center gap-2 text-[9.5px]">
+          <span className="text-[#525252]">
+            Bal <strong className="text-[#121212]">${balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+          </span>
+          <span
+            className={`font-black ${
+              liveFloatingPnl > 0.005 ? 'text-[#059669]' : liveFloatingPnl < -0.005 ? 'text-[#DC2626]' : 'text-[#64748B]'
+            }`}
+          >
+            {liveFloatingPnl > 0 ? '+' : liveFloatingPnl < 0 ? '-' : ''}${Math.abs(liveFloatingPnl).toFixed(2)}
+          </span>
+        </div>
+      </div>
+
       {/* Context line: compact price + session trades + active trade info. */}
       <div className="mobile-terminal-context relative z-30">
         <div className="flex items-center gap-1.5 bg-[#FFFDEB] border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0">
           <span className="text-[9px] font-black uppercase tracking-wider text-[#B45309]">Price</span>
           <span className="text-xs font-number font-black text-[#121212]">{currentPrice > 0 ? currentPrice.toFixed(2) : '--.--'}</span>
-        </div>
-
-        <div className={`flex items-center gap-1 border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0 tabular-nums ${
-          liveFloatingPnl > 0.005 ? 'bg-[#E7F9F0]' : liveFloatingPnl < -0.005 ? 'bg-[#FDECEC]' : 'bg-white'
-        }`}>
-          <span className="text-[9px] font-black uppercase tracking-wider text-[#525252]">EQ</span>
-          <span className={`text-xs font-mono font-black ${
-            liveFloatingPnl > 0.005 ? 'text-[#065F46]' : liveFloatingPnl < -0.005 ? 'text-[#991B1B]' : 'text-[#121212]'
-          }`}>
-            ${(balance + liveFloatingPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-          </span>
         </div>
 
         <div className="flex items-center gap-1 bg-white border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0">
@@ -3438,7 +3466,7 @@ export default function Backtest() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.18 }}
-              className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm"
+              className={`fixed inset-0 z-50 ${mobileSheetKind === 'ORDER' ? 'bg-black/10' : 'bg-black/55 backdrop-blur-[1px]'}`}
               onClick={() => setMobileSheetOpen(false)}
               aria-hidden="true"
             />

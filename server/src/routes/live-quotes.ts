@@ -180,7 +180,10 @@ router.get('/stream', (req: Request, res: Response) => {
       return;
     }
     if (evt.timeframe !== tf) return;
-    sendEvent('snapshot', liveQuoteHub.getSnapshot(requestedSymbol, tf, 1500));
+    sendEvent('snapshot', {
+      ...liveQuoteHub.getSnapshot(requestedSymbol, tf, 1500),
+      reason: 'seeded',
+    });
   };
 
   const onProgress = (prog: any) => {
@@ -277,6 +280,42 @@ router.get('/history/replay', (req: Request, res: Response) => {
   }
   const data = liveQuoteHub.getReplayData(symbol, timeframe);
   return res.json({ ok: true, ...data });
+});
+
+// POST /api/live-quotes/ticks/pull — Queue chunked real historical tick pull (CopyTicksRange) from MT5 EA v2.12
+router.post('/ticks/pull', (req: Request, res: Response) => {
+  const symbol = String(req.body?.symbol || '').trim();
+  const days = Math.max(1, Math.min(365, Math.round(Number(req.body?.days || 7))));
+  if (!symbol) {
+    return res.status(400).json({ ok: false, error: 'symbol is required.' });
+  }
+  const result = liveQuoteHub.requestDeepTicks(symbol, days);
+  return res.json({ ok: true, ...result });
+});
+
+// GET /api/live-quotes/ticks/status?symbol=BTCUSDc — Check real historical tick download progress
+router.get('/ticks/status', (req: Request, res: Response) => {
+  const symbol = String(req.query.symbol || '').trim();
+  if (!symbol) {
+    return res.status(400).json({ ok: false, error: 'symbol query parameter is required.' });
+  }
+  return res.json({ ok: true, progress: liveQuoteHub.getTickDownloadProgress(symbol) });
+});
+
+// POST /api/live-quotes/ticks/seed — Chunked historical Bid/Ask ticks pushed by MT5 EA via CopyTicksRange
+router.post('/ticks/seed', (req: Request, res: Response) => {
+  const { symbol, ticks, digits, pointSize, contractSize, targetDays, done } = req.body || {};
+  if (!symbol || !Array.isArray(ticks)) {
+    return res.status(400).json({ ok: false, error: 'symbol and ticks[] are required.' });
+  }
+  const accepted = liveQuoteHub.ingestHistoricalTicks(String(symbol), ticks, {
+    digits,
+    pointSize,
+    contractSize,
+    targetDays: Number.isFinite(Number(targetDays)) ? Number(targetDays) : undefined,
+    done: Boolean(done),
+  });
+  return res.json({ ok: true, accepted, progress: liveQuoteHub.getTickDownloadProgress(String(symbol)) });
 });
 
 // POST /api/live-quotes/simulator — Safe mock live tick generator for testing without MT5

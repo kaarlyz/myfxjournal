@@ -229,7 +229,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
 
       {isEaCapped && (
         <div className={`text-[9px] leading-snug ${isFloating ? 'text-[#FDE68A]' : 'text-[#92400E]'}`}>
-          Tersisa <strong>{((focus.brokerTotalBars || 0) - focus.loadedBars).toLocaleString()}</strong> bar di broker MT5 — compile <code>ReplayFX_LiveQuoteFeed.mq5</code> v2.11 (<strong>F7</strong>) di MetaEditor agar menarik penuh.
+          Tersisa <strong>{((focus.brokerTotalBars || 0) - focus.loadedBars).toLocaleString()}</strong> bar di broker MT5 — timpa file <code>ReplayFX_LiveQuoteFeed.mq5</code> v2.12 di <code>MQL5/Experts/</code>, compile (<strong>F7</strong>), lalu <strong>hapus &amp; pasang ulang EA</strong> (atau klik Reset di Inputs) agar target 250k/chunk 2000 aktif.
         </div>
       )}
 
@@ -280,7 +280,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
             <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
             <span>
               {isStalledQueued
-                ? 'Belum ada respons chunk dari MT5 EA. Buka ReplayFX_LiveQuoteFeed.mq5 v2.11 di MetaEditor → tekan F7 (Compile) lalu pastikan EA aktif.'
+                ? 'Belum ada respons chunk dari MT5 EA. Buka ReplayFX_LiveQuoteFeed.mq5 v2.12 di MetaEditor → tekan F7 (Compile) lalu pastikan EA aktif.'
                 : `Tidak ada chunk baru selama ${Math.round(idleSinceUpdateSec)}d — MT5 mungkin sedang sinkronisasi history broker.`}
             </span>
           </span>

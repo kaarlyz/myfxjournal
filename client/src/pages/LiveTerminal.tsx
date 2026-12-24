@@ -343,7 +343,7 @@ export default function LiveTerminal() {
   const [followLive, setFollowLive] = useState<boolean>(true);
 
   // Reused Chart Replay UI state (TradingViewChart + DrawingToolbar + OrderPanel + AiReplayCopilot)
-  const [mobileTab, setMobileTab] = useState<'chart' | 'panel'>('chart');
+  const [mobileTab, setMobileTab] = useState<'split' | 'chart' | 'panel'>('split');
   const [showDrawingTools, setShowDrawingTools] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
   );
@@ -402,6 +402,12 @@ export default function LiveTerminal() {
   const [totalBrokerBars, setTotalBrokerBars] = useState<number>(0);
   const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(false);
   const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+  const [edgeReachedNotice, setEdgeReachedNotice] = useState<{
+    oldestTime: number;
+    loadedBars: number;
+    brokerTotalBars: number | null;
+    remaining: number;
+  } | null>(null);
   const [historyProgress, setHistoryProgress] = useState<HistoryProgressSnapshot | null>(null);
   const [allHistoryProgress, setAllHistoryProgress] = useState<Record<string, HistoryProgressSnapshot>>({});
   const [hideDownloadCard, setHideDownloadCard] = useState<boolean>(false);
@@ -486,6 +492,9 @@ export default function LiveTerminal() {
   const lastQuoteSourceRef = useRef<'mt5' | 'simulator' | null>(null);
   const loadingOlderRef = useRef<boolean>(false);
   const lastPullReqRef = useRef<number>(0);
+  const autoPulledEdgeRef = useRef<Record<string, boolean>>({});
+  const allHistoryProgressRef = useRef<Record<string, HistoryProgressSnapshot>>({});
+  allHistoryProgressRef.current = allHistoryProgress;
   const hasMoreOlderRef = useRef<boolean>(false);
   hasMoreOlderRef.current = hasMoreOlder;
   const isReplayActiveRef = useRef<boolean>(false);
@@ -1065,7 +1074,7 @@ export default function LiveTerminal() {
       const last = list.length > 0 ? list[list.length - 1] : null;
       if (!last || bar.time > last.time) {
         list.push({ ...bar });
-        if (list.length > 25000) list.shift();
+        if (list.length > 250000) list.shift();
         return true;
       }
       if (bar.time === last.time) {
@@ -1125,6 +1134,31 @@ export default function LiveTerminal() {
         if (fullReplace || barsRef.current.length === 0) {
           barsRef.current = [...bars];
           setCandles(bars.map(toChartCandle));
+        } else if (data?.reason === 'seeded') {
+          // Never wipe older loaded candles when EA finishes a seed/deep-pull chunk
+          const existing = barsRef.current;
+          const mergedMap = new Map<number, LiveBar>();
+          let changed = false;
+          for (const b of existing) mergedMap.set(b.time, b);
+          for (const b of bars) {
+            const prev = mergedMap.get(b.time);
+            if (
+              !prev ||
+              prev.open !== b.open ||
+              prev.high !== b.high ||
+              prev.low !== b.low ||
+              prev.close !== b.close ||
+              prev.volume !== b.volume
+            ) {
+              mergedMap.set(b.time, b);
+              changed = true;
+            }
+          }
+          if (changed) {
+            const merged = Array.from(mergedMap.values()).sort((a, b) => a.time - b.time).slice(-250000);
+            barsRef.current = merged;
+            setCandles(merged.map(toChartCandle));
+          }
         } else {
           let changed = false;
           for (const b of bars) {
@@ -1465,7 +1499,8 @@ export default function LiveTerminal() {
               if (typeof data.updatedAt === 'number') setCatalogUpdatedAt(data.updatedAt);
               setCatalogSyncSignal((n) => n + 1);
             } else if (eventName === 'snapshot') {
-              applySnapshot(data, true);
+              // Seed completion SSE snapshots must merge without resetting the user's loaded history or pan position
+              applySnapshot(data, data?.reason !== 'seeded');
             } else if (eventName === 'progress') {
               const prog: HistoryProgressSnapshot = data;
               if (prog.timeframe) {
@@ -2073,7 +2108,7 @@ export default function LiveTerminal() {
       setControlledTpPrice(tradeParams.tpPrice);
       isVisualOrderActiveRef.current = true;
       setIsVisualOrderActive(true);
-      setMobileTab('chart');
+      setMobileTab((prev) => (prev === 'panel' ? 'split' : prev));
     },
     [candles, selectedSymbol],
   );
@@ -3802,6 +3837,7 @@ export default function LiveTerminal() {
     if (!sym) return;
     lastPullReqRef.current = Date.now();
     setHideDownloadCard(false);
+    setEdgeReachedNotice(null);
     setHistoryProgress((prev) => ({
       symbol: sym,
       timeframe,
@@ -3850,12 +3886,27 @@ export default function LiveTerminal() {
     if (current.length === 0) return;
     const oldest = current[0].time;
     if (!hasMoreOlderRef.current) {
-      // Server reached oldest bar in RAM/disk — ask MT5 EA once (20s cooldown) to pull deeper history
-      if (Date.now() - lastPullReqRef.current > 20000) {
+      // Server reached oldest bar in RAM/disk — auto-pull at most once per symbol/TF to avoid wiping pan position / looping at broker limit
+      const edgeKey = `${selectedSymbol}:${timeframe}`;
+      const tfProg = allHistoryProgressRef.current[timeframe];
+      const alreadyComplete = tfProg?.symbol === selectedSymbol && tfProg.state === 'complete' && (tfProg.chunksReceived ?? 0) > 0;
+      const alreadyActive = tfProg?.symbol === selectedSymbol && (tfProg.state === 'queued' || tfProg.state === 'downloading');
+      const brokerTotal = tfProg?.symbol === selectedSymbol && tfProg.brokerTotalBars ? tfProg.brokerTotalBars : null;
+      const loadedNow = Math.max(current.length, tfProg?.symbol === selectedSymbol ? (tfProg.loadedBars || 0) : 0);
+      const remaining = brokerTotal && brokerTotal > loadedNow ? brokerTotal - loadedNow : 0;
+      setEdgeReachedNotice({
+        oldestTime: oldest,
+        loadedBars: current.length,
+        brokerTotalBars: brokerTotal,
+        remaining,
+      });
+      if (!alreadyComplete && !alreadyActive && !autoPulledEdgeRef.current[edgeKey] && Date.now() - lastPullReqRef.current > 20000) {
+        autoPulledEdgeRef.current[edgeKey] = true;
         void handlePullFullHistory(false);
       }
       return;
     }
+    setEdgeReachedNotice(null);
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
@@ -3886,6 +3937,7 @@ export default function LiveTerminal() {
   // Clear stale download state when changing symbol/tf
   useEffect(() => {
     setHasMoreOlder(false);
+    setEdgeReachedNotice(null);
     setHistoryProgress(null);
     setAllHistoryProgress({});
     setHideDownloadCard(false);
@@ -4154,23 +4206,23 @@ export default function LiveTerminal() {
 
       {/* Isolated Live Backtest Control Bar */}
       {isReplayActive && (
-        <div className="shrink-0 bg-[#121212] text-white border-b-2 border-[#FFD000] px-2 sm:px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[10px] font-mono">
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span className="px-1.5 py-0.5 bg-[#FFD000] text-[#121212] font-black uppercase text-[9px]">
+        <div className="shrink-0 bg-[#121212] text-white border-b-2 border-[#FFD000] px-2 sm:px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] font-mono overflow-hidden">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0 max-w-full">
+            <span className="px-1.5 py-0.5 bg-[#FFD000] text-[#121212] font-black uppercase text-[9px] shrink-0">
               BACKTEST ({replaySource === 'mt5' ? 'MT5' : 'SIM'} {replayMode === 'tick' ? 'TICK' : 'BAR'})
             </span>
-            <strong className="text-[11px]">{replaySymbol}</strong>
-            <span className="text-[#93C5FD] inline-flex items-center gap-1">
+            <strong className="text-[11px] shrink-0">{replaySymbol}</strong>
+            <span className="text-[#93C5FD] inline-flex items-center gap-1 shrink-0">
               {replayTimeframe}
               {replaySwitchingTf && (
                 <span className="inline-block w-2.5 h-2.5 border border-[#93C5FD] border-t-transparent rounded-full animate-spin" />
               )}
             </span>
-            <span className="text-[#34D399] font-bold">
+            <span className="text-[#34D399] font-bold shrink-0">
               {formatReplayTs(replayCurrentTimeMs)}
             </span>
-            <span className="text-white/70">
-              ({replayCursor + 1}/{replayTotal} → {formatReplayTs(replayEndTimeMs)})
+            <span className="text-white/70 shrink-0">
+              ({replayCursor + 1}/{replayTotal}<span className="hidden sm:inline"> → {formatReplayTs(replayEndTimeMs)}</span>)
             </span>
           </div>
 
@@ -4187,7 +4239,7 @@ export default function LiveTerminal() {
             className="flex-1 min-w-[110px] accent-[#FFD000] cursor-pointer"
           />
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex flex-wrap items-center gap-1 w-full sm:w-auto">
             <button
               type="button"
               onClick={() => {
@@ -4294,29 +4346,12 @@ export default function LiveTerminal() {
         </div>
       )}
 
-      {/* Dedicated Telemetry Bar (single slim scrollable line on mobile) */}
+      {/* Dedicated Telemetry Bar (Bid/Ask/Ping/Stream) */}
       {(selectedSymbol || isReplayActive) && (
-        <div className="shrink-0 bg-white border-b-2 border-[#121212] px-2 sm:px-3 py-0.5 sm:py-1 flex flex-nowrap overflow-x-auto scrollbar-none whitespace-nowrap items-center gap-x-2.5 text-[9.5px] sm:text-[10px] font-mono tabular-nums">
+        <div className="shrink-0 bg-white border-b border-[#121212]/25 px-2 sm:px-3 py-0.5 sm:py-1 flex flex-nowrap overflow-x-auto scrollbar-none whitespace-nowrap items-center gap-x-2.5 text-[9.5px] sm:text-[10px] font-mono tabular-nums">
           <strong className="text-[10px] sm:text-[11px] shrink-0">{displaySymbol}</strong>
           <span className="text-[#DC2626] font-bold shrink-0">Bid {metrics.bid > 0 ? metrics.bid.toFixed(liveQuote?.digits ?? 2) : '--'}</span>
           <span className="text-[#2563EB] font-bold shrink-0">Ask {metrics.ask > 0 ? metrics.ask.toFixed(liveQuote?.digits ?? 2) : '--'}</span>
-          <span
-            className={`px-1.5 py-0.5 border font-black shrink-0 inline-flex items-center gap-1 ${
-              combinedFloatAccount > 0.01
-                ? 'bg-[#E7F9F0] border-[#059669] text-[#065F46]'
-                : combinedFloatAccount < -0.01
-                  ? 'bg-[#FDECEC] border-[#DC2626] text-[#991B1B]'
-                  : 'bg-[#F4F4F0] border-[#121212]/40 text-[#121212]'
-            }`}
-          >
-            {Math.abs(combinedFloatAccount) > 0.01 && (
-              <span className={`w-1.5 h-1.5 rounded-full animate-pulse ${combinedFloatAccount > 0 ? 'bg-[#059669]' : 'bg-[#DC2626]'}`} />
-            )}
-            <span>EQ {formatAccountNumber(combinedEquity, 0)} {metrics.unit}</span>
-            {Math.abs(combinedFloatAccount) > 0.01 && (
-              <span>({combinedFloatAccount > 0 ? '+' : ''}{formatAccountNumber(combinedFloatAccount, 0)})</span>
-            )}
-          </span>
           {isReplayActive ? (
             <span className="text-[#059669] font-bold shrink-0">ISOLATED REPLAY • Spread {config.spreadPoints}pt</span>
           ) : (
@@ -4351,32 +4386,116 @@ export default function LiveTerminal() {
         </div>
       )}
 
-      {/* Mobile Tab Switcher */}
-      <div className="md:hidden shrink-0 grid grid-cols-2 border-b-2 border-[#121212] bg-white">
+      {/* Dedicated Pinned Equity Strip — Always visible in its own spot on BOTH Mobile & Desktop (never pushed right or scrolled away!) */}
+      {(selectedSymbol || isReplayActive) && (
+        <div
+          className={`shrink-0 border-b-2 border-[#121212] px-2 sm:px-3 py-1 font-mono tabular-nums flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 transition-colors ${
+            combinedFloatAccount > 0.01
+              ? 'bg-[#E7F9F0]'
+              : combinedFloatAccount < -0.01
+                ? 'bg-[#FDECEC]'
+                : 'bg-[#FAF9F5]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                combinedFloatAccount > 0.01
+                  ? 'bg-[#059669] animate-pulse'
+                  : combinedFloatAccount < -0.01
+                    ? 'bg-[#DC2626] animate-pulse'
+                    : 'bg-[#94A3B8]'
+              }`}
+            />
+            <span className="text-[9px] sm:text-[9.5px] font-black uppercase tracking-wider text-[#525252]">Equity</span>
+            <strong
+              className={`text-xs sm:text-sm font-black ${
+                combinedFloatAccount > 0.01
+                  ? 'text-[#065F46]'
+                  : combinedFloatAccount < -0.01
+                    ? 'text-[#991B1B]'
+                    : 'text-[#121212]'
+              }`}
+            >
+              {formatAccountNumber(combinedEquity, 0)} {metrics.unit}
+            </strong>
+            <span className="text-[9.5px] font-bold text-[#525252]">(~${usdEquity.toFixed(2)})</span>
+            <span
+              className={`text-[8.5px] font-black uppercase px-1.5 py-0.5 border border-[#121212] ${
+                isReplayActive ? 'bg-[#FEF3C7] text-[#B45309]' : 'bg-[#D1FAE5] text-[#065F46]'
+              }`}
+            >
+              {isReplayActive ? 'Isolated' : 'Live DB'}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[9.5px] sm:text-[10.5px]">
+            <span className="text-[#525252]">
+              Saldo: <strong className="text-[#121212]">{formatAccountNumber(combinedBalance, 0)} {metrics.unit}</strong>
+            </span>
+            <span
+              className={`font-black ${
+                combinedFloatAccount > 0.01
+                  ? 'text-[#059669]'
+                  : combinedFloatAccount < -0.01
+                    ? 'text-[#DC2626]'
+                    : 'text-[#64748B]'
+              }`}
+            >
+              Float: {combinedFloatAccount > 0 ? '+' : ''}
+              {formatAccountNumber(combinedFloatAccount, 0)} {metrics.unit}
+            </span>
+            {Math.abs(polaNMetrics.netPnlAccount) > 0.01 && (
+              <span className={`px-1.5 py-0.5 border border-[#121212]/30 bg-white font-black text-[9px] sm:text-[9.5px] ${polaNMetrics.netPnlAccount >= 0 ? 'text-[#059669]' : 'text-[#DC2626]'}`}>
+                Pola N: {polaNMetrics.netPnlAccount >= 0 ? '+' : ''}{formatAccountNumber(polaNMetrics.netPnlAccount, 0)}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Mobile View Mode Switcher: SPLIT (default — Chart + Grid/Bot/Order simultaneously!) | CHART | PANEL */}
+      <div className="md:hidden shrink-0 grid grid-cols-3 border-b-2 border-[#121212] bg-white">
+        <button
+          type="button"
+          onClick={() => setMobileTab('split')}
+          className={`py-1.5 text-[10px] font-mono font-black uppercase border-r border-[#121212] cursor-pointer ${
+            mobileTab === 'split' ? 'bg-[#FFD000] text-[#121212]' : 'bg-[#FAF9F5] text-[#121212]'
+          }`}
+        >
+          Split ({simState.positions.length + polaNState.positions.length})
+        </button>
         <button
           type="button"
           onClick={() => setMobileTab('chart')}
-          className={`py-1.5 text-[10.5px] font-mono font-black uppercase border-r border-[#121212] cursor-pointer ${
+          className={`py-1.5 text-[10px] font-mono font-black uppercase border-r border-[#121212] cursor-pointer ${
             mobileTab === 'chart' ? 'bg-[#121212] text-white' : 'bg-[#FAF9F5] text-[#121212]'
           }`}
         >
-          Chart ({selectedSymbol || '—'})
+          Chart Full
         </button>
         <button
           type="button"
           onClick={() => setMobileTab('panel')}
-          className={`py-1.5 text-[10.5px] font-mono font-black uppercase cursor-pointer ${
+          className={`py-1.5 text-[10px] font-mono font-black uppercase cursor-pointer ${
             mobileTab === 'panel' ? 'bg-[#121212] text-white' : 'bg-[#FAF9F5] text-[#121212]'
           }`}
         >
-          Order / Bot ({simState.positions.length})
+          Panel Full
         </button>
       </div>
 
       {/* Main Split Workspace — Directly Reusing Chart Replay's Components */}
       <div className="flex-1 flex flex-col md:flex-row min-h-0 min-w-0 overflow-hidden">
-        {/* Chart Area: EXACT DrawingToolbar + TradingViewChart + AiReplayCopilot */}
-        <div className={`relative flex-1 min-w-0 min-h-0 bg-white ${mobileTab === 'chart' ? 'flex flex-col' : 'hidden md:flex md:flex-col'}`}>
+        {/* Chart Area: visible in 'split' (top ~42dvh so Grid/Bot settings stay visible underneath!) and 'chart' (full) */}
+        <div
+          className={`relative min-w-0 min-h-0 bg-white ${
+            mobileTab === 'split'
+              ? 'flex flex-col shrink-0 h-[40dvh] min-h-[210px] max-h-[45dvh] border-b-2 border-[#121212] md:flex-1 md:h-auto md:min-h-0 md:max-h-none md:border-b-0'
+              : mobileTab === 'chart'
+                ? 'flex flex-col flex-1'
+                : 'hidden md:flex md:flex-col md:flex-1'
+          }`}
+        >
           <div className="relative flex-1 min-h-0 w-full flex overflow-hidden">
             {showDrawingTools && (
               <div className="hidden md:block shrink-0 p-1 bg-[#FAF9F5] border-r-2 border-[#121212] overflow-y-auto z-20">
@@ -4443,8 +4562,8 @@ export default function LiveTerminal() {
                 polaNVisual={polaNVisual}
               />
 
-              {/* Non-blocking Loading / Detailed Deep History Download Progress Card */}
-              {(loadingOlder || (historyProgress && !hideDownloadCard && (historyProgress.state === 'queued' || historyProgress.state === 'downloading' || historyProgress.state === 'complete'))) && (
+              {/* Non-blocking Loading / Detailed Deep History Download Progress Card / Edge Reached Notice */}
+              {(loadingOlder || (historyProgress && !hideDownloadCard && (historyProgress.state === 'queued' || historyProgress.state === 'downloading' || historyProgress.state === 'complete')) || (edgeReachedNotice && !isReplayActive)) && (
                 <div className="absolute bottom-14 md:bottom-9 left-1/2 -translate-x-1/2 z-30 pointer-events-auto max-w-[calc(100%-16px)]">
                   {historyProgress && !hideDownloadCard && (historyProgress.state === 'queued' || historyProgress.state === 'downloading' || historyProgress.state === 'complete') ? (
                     <DownloadProgressCard
@@ -4455,12 +4574,48 @@ export default function LiveTerminal() {
                       onRetry={() => void handlePullFullHistory(Object.keys(allHistoryProgress).length > 1)}
                       onDismiss={() => setHideDownloadCard(true)}
                     />
-                  ) : (
+                  ) : loadingOlder ? (
                     <div className="flex items-center gap-2 bg-[#121212]/95 text-white border-2 border-[#FFD000] px-3 py-1.5 shadow-[2px_2px_0px_0px_#121212] font-mono text-[10px] font-bold">
                       <div className="w-3 h-3 border-2 border-[#FFD000] border-t-transparent animate-spin rounded-full shrink-0" />
                       <span className="truncate">Memuat candle lama dari server...</span>
                     </div>
-                  )}
+                  ) : edgeReachedNotice ? (
+                    <div
+                      className={`flex flex-wrap items-center gap-2 border-2 px-2.5 py-1.5 shadow-[2px_2px_0px_0px_#121212] font-mono text-[9.5px] font-bold ${
+                        edgeReachedNotice.remaining > 50
+                          ? 'bg-[#FFFBEB] text-[#92400E] border-[#D97706]'
+                          : 'bg-[#121212]/95 text-white border-[#FFD000]'
+                      }`}
+                    >
+                      <span>
+                        Ujung data{' '}
+                        {new Date(edgeReachedNotice.oldestTime * 1000).toLocaleDateString('id-ID', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          year: 'numeric',
+                        })}{' '}
+                        ({edgeReachedNotice.loadedBars.toLocaleString()} bar)
+                        {edgeReachedNotice.remaining > 50
+                          ? ` • Tersisa ${edgeReachedNotice.remaining.toLocaleString()} bar di MT5 (pasang ulang EA v2.12 + Reset Inputs)`
+                          : ' • Batas data tersimpan tercapai'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handlePullFullHistory(false)}
+                        className="px-1.5 py-0.5 bg-[#059669] hover:bg-[#047857] text-white font-black uppercase border border-[#121212] cursor-pointer"
+                      >
+                        Tarik Ulang
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Tutup pemberitahuan ujung data"
+                        onClick={() => setEdgeReachedNotice(null)}
+                        className="px-1 opacity-75 hover:opacity-100 cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               )}
 
@@ -4598,77 +4753,15 @@ export default function LiveTerminal() {
         </div>
 
         {/* Unified Right Sidebar: Account strip + Compact Collapsible Bot Grid + OrderPanel (ZERO duplicate modes!) */}
-        <aside className={`w-full md:w-72 lg:w-80 shrink-0 md:border-l-2 border-[#121212] bg-[#F4F4F0] flex-1 md:flex-none min-h-0 h-full overflow-hidden flex flex-col ${mobileTab === 'panel' ? 'flex' : 'hidden md:flex'}`}>
-          <div
-            className={`shrink-0 px-2.5 py-2 border-b-2 border-[#121212] font-mono space-y-1 transition-colors ${
-              combinedFloatAccount > 0.01
-                ? 'bg-[#E7F9F0]'
-                : combinedFloatAccount < -0.01
-                  ? 'bg-[#FDECEC]'
-                  : 'bg-white'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[8.5px] font-black uppercase tracking-wider text-[#525252] flex items-center gap-1">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      combinedFloatAccount > 0.01
-                        ? 'bg-[#059669] animate-pulse'
-                        : combinedFloatAccount < -0.01
-                          ? 'bg-[#DC2626] animate-pulse'
-                          : 'bg-[#94A3B8]'
-                    }`}
-                  />
-                  <span>Equity Realtime</span>
-                </div>
-                <div
-                  className={`text-[15px] leading-tight font-black tabular-nums truncate ${
-                    combinedFloatAccount > 0.01
-                      ? 'text-[#065F46]'
-                      : combinedFloatAccount < -0.01
-                        ? 'text-[#991B1B]'
-                        : 'text-[#121212]'
-                  }`}
-                >
-                  {formatAccountNumber(combinedEquity, 0)}{' '}
-                  <span className="text-[10px] font-bold">{metrics.unit}</span>
-                </div>
-              </div>
-              <div className="text-right shrink-0 space-y-0.5">
-                <span
-                  className={`inline-block text-[8.5px] font-black uppercase px-1.5 py-0.5 border border-[#121212] ${
-                    isReplayActive ? 'bg-[#FEF3C7] text-[#B45309]' : 'bg-[#D1FAE5] text-[#065F46]'
-                  }`}
-                >
-                  {isReplayActive ? 'Isolated' : 'Live DB'}
-                </span>
-                <div className="text-[9px] font-bold text-[#525252] tabular-nums">
-                  ~${usdEquity.toFixed(2)}
-                </div>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-[#121212]/15 text-[9.5px] tabular-nums">
-              <div className="truncate text-[#525252]">
-                Saldo: <strong className="text-[#121212]">{formatAccountNumber(combinedBalance, 0)}</strong>
-              </div>
-              <div
-                className={`text-right font-black truncate ${
-                  combinedFloatAccount > 0.01
-                    ? 'text-[#059669]'
-                    : combinedFloatAccount < -0.01
-                      ? 'text-[#DC2626]'
-                      : 'text-[#64748B]'
-                }`}
-              >
-                Float: {combinedFloatAccount > 0 ? '+' : ''}
-                {formatAccountNumber(combinedFloatAccount, 0)}
-                {Math.abs(polaNMetrics.netPnlAccount) > 0.01
-                  ? ` · N${polaNMetrics.netPnlAccount >= 0 ? '+' : ''}${formatAccountNumber(polaNMetrics.netPnlAccount, 0)}`
-                  : ''}
-              </div>
-            </div>
-          </div>
+        <aside
+          className={`w-full md:w-72 lg:w-80 shrink-0 md:border-l-2 border-[#121212] bg-[#F4F4F0] min-h-0 overflow-hidden flex-col ${
+            mobileTab === 'split'
+              ? 'flex flex-1 md:flex-none md:h-full'
+              : mobileTab === 'panel'
+                ? 'flex flex-1 h-full md:flex-none'
+                : 'hidden md:flex md:flex-none md:h-full'
+          }`}
+        >
           <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
             <BotStrategyPanel
               activeStrategy={activeBotStrategy}
@@ -4931,14 +5024,14 @@ export default function LiveTerminal() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-4 py-2.5 bg-[#121212] text-white flex items-center justify-between">
-              <h2 id="setup-mt5-title" className="font-mono text-xs font-black uppercase">Setup MT5 Universal Hub (v2.11)</h2>
+              <h2 id="setup-mt5-title" className="font-mono text-xs font-black uppercase">Setup MT5 Universal Hub (v2.12)</h2>
               <button type="button" aria-label="Tutup modal Setup MT5" onClick={() => setShowSetupModal(false)} className="cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-4 space-y-3 text-xs">
               <div className="p-2.5 bg-[#E7F9F0] border border-[#059669] text-[11px] font-bold text-[#065F46]">
-                EA v2.11 cukup dipasang <strong>1 KALI di 1 chart</strong> — otomatis memindai semua pair broker &amp; streaming riwayat dalam (hingga 250.000 bar M1) ke UI Chart Replay ini secara read-only (tanpa OrderSend).
+                EA v2.12 cukup dipasang <strong>1 KALI di 1 chart</strong> — otomatis memindai semua pair broker, menarik riwayat candle dalam (hingga 250.000 bar M1), dan mengunduh <strong>tick Bid/Ask historis (CopyTicksRange)</strong> secara read-only (tanpa OrderSend).
               </div>
               <div className="space-y-1">
                 <div className="font-black uppercase text-[10px]">File EA (salin ke MT5 Data Folder → MQL5/Experts/ lalu tekan F7 Compile)</div>

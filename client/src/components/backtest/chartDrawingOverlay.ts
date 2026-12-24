@@ -46,6 +46,27 @@ export function formatFibRatio(value: number): string {
   return Number(value.toFixed(4)).toString();
 }
 
+/**
+ * TradingView-standard Fibonacci Retracement price formula.
+ * - Default (reverse=false):
+ *     0   = endPrice (P2, where impulse ends / 0% retracement)
+ *     1   = startPrice (P1, where impulse starts / 100% retracement)
+ *     0.618 retraces 61.8% back from P2 toward P1:
+ *       - Bottom->Top (bullish): 0 at top, 0.618 lower (buy pullback zone), 1 at bottom
+ *       - Top->Bottom (bearish): 0 at bottom, 0.618 higher (sell pullback zone), 1 at top
+ * - Reverse (reverse=true): swaps 0 <-> 1 (0 at startPrice, 1 at endPrice).
+ */
+export function calcFibLevelPrice(
+  startPrice: number,
+  endPrice: number,
+  level: number,
+  reverse = false,
+): number {
+  return reverse
+    ? startPrice + (endPrice - startPrice) * level
+    : endPrice + (startPrice - endPrice) * level;
+}
+
 export function loadSavedFibTemplate(): FibTemplateConfig {
   try {
     if (typeof window !== 'undefined') {
@@ -106,6 +127,7 @@ export interface OverlayDrawingItem {
   showBackground?: boolean;
   showPrice?: boolean;
   showFibBg?: boolean;
+  reverse?: boolean;
   fibLevels?: FibLevelConfig[];
 }
 
@@ -662,8 +684,9 @@ export function renderDrawingsOnCanvas(
         ctx.fillText(`${dBars} bars`, cx, cy + 9);
       } else {
         // TradingView-Style Fibonacci Retracement (default: NO background fill, crisp lines ONLY, right-side labels!)
+        // 0% sits at P2 (endPrice) and 100% at P1 (startPrice) — retraces back toward origin in BOTH drag directions.
         const levels = d.fibLevels && d.fibLevels.length > 0 ? d.fibLevels : DEFAULT_FIBONACCI_LEVELS;
-        const diff = d.endPrice - d.startPrice;
+        const reverse = Boolean(d.reverse);
         const lx = Math.min(x1, x2);
         const rx = Math.max(x1, x2);
         const showPrice = d.showPrice !== false;
@@ -674,7 +697,7 @@ export function renderDrawingsOnCanvas(
         ctx.font = 'bold 10px "JetBrains Mono", monospace';
         let maxLabelW = 48;
         for (const fl of visLevels) {
-          const price = d.startPrice! + diff * fl.value;
+          const price = calcFibLevelPrice(d.startPrice!, d.endPrice!, fl.value, reverse);
           const txt = showPrice ? `${formatFibRatio(fl.value)} (${formatPrice(price)})` : formatFibRatio(fl.value);
           const tw = ctx.measureText(txt).width;
           if (tw > maxLabelW) maxLabelW = tw;
@@ -700,8 +723,8 @@ export function renderDrawingsOnCanvas(
           for (let bi = 0; bi < visLevels.length - 1; bi++) {
             const lA = visLevels[bi];
             const lB = visLevels[bi + 1];
-            const yA = mapper.priceToY(d.startPrice + diff * lA.value);
-            const yB = mapper.priceToY(d.startPrice + diff * lB.value);
+            const yA = mapper.priceToY(calcFibLevelPrice(d.startPrice!, d.endPrice!, lA.value, reverse));
+            const yB = mapper.priceToY(calcFibLevelPrice(d.startPrice!, d.endPrice!, lB.value, reverse));
             if (yA === null || yB === null) continue;
             const topY = Math.min(yA, yB);
             const bandH = Math.abs(yA - yB);
@@ -715,7 +738,7 @@ export function renderDrawingsOnCanvas(
         }
 
         visLevels.forEach((fl) => {
-          const price = d.startPrice! + diff * fl.value;
+          const price = calcFibLevelPrice(d.startPrice!, d.endPrice!, fl.value, reverse);
           const fy = mapper.priceToY(price);
           if (fy === null) return;
           const color = fl.color || '#64748B';
@@ -1142,11 +1165,11 @@ export function hitTestDrawings(
         const rx = Math.max(x1, x2);
         const rightExtent = Math.min(mapper.plotWidth - 4, Math.max(rx + 96, rx + (rx - lx) * 0.25 + 64));
         const levels = d.fibLevels && d.fibLevels.length > 0 ? d.fibLevels : DEFAULT_FIBONACCI_LEVELS;
-        const diff = d.endPrice - d.startPrice;
+        const reverse = Boolean(d.reverse);
         if (x >= lx - 10 && x <= Math.max(lx + 40, rightExtent) + 10) {
           for (const fl of levels) {
             if (!fl.visible) continue;
-            const fy = mapper.priceToY(d.startPrice + diff * fl.value);
+            const fy = mapper.priceToY(calcFibLevelPrice(d.startPrice, d.endPrice, fl.value, reverse));
             if (fy !== null && Math.abs(y - fy) <= THRESH) {
               return { drawing: d, handleType: 'MOVE_ALL' };
             }

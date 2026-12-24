@@ -5,6 +5,7 @@ import { getOrderTypeLabel, validateOrderPrices } from './OrderTypes';
 import { calculateAdaptiveSlDistance } from '../../shared/backtestEngine';
 import {
   applyDrawingHandleDrag,
+  calcFibLevelPrice,
   CLASSIC_FIBONACCI_LEVELS,
   createChartCoordMapper,
   DEFAULT_FIBONACCI_LEVELS,
@@ -465,6 +466,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     firstTs: number;
     lastTs: number;
     count: number;
+    indSig?: string;
     sortedTimes: number[];
   } | null>(null);
   const sortedCandlesRef = useRef<OverlayCandlePoint[]>([]);
@@ -1143,9 +1145,58 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     };
   }, [abortOverlayInteractions, isOverlayInteractionActive, redrawDragCanvas]);
 
-  // Feed Data into Series (Deduplicated, Sorted & Scroll-Preserving)
+  // Feed Data into Series (Deduplicated, Sorted, O(1) Live-Tick Fast-Path & Scroll-Preserving)
   useEffect(() => {
     if (!candleSeriesRef.current || !volumeSeriesRef.current || candles.length === 0) return;
+
+    const prevMeta = prevSeriesMetaRef.current;
+    const sameContext = Boolean(prevMeta && prevMeta.symbol === symbol && prevMeta.timeframe === timeframe);
+    const indSig = `${indicators.sma20 ? 1 : 0}${indicators.sma50 ? 1 : 0}${indicators.sma200 ? 1 : 0}`;
+
+    // O(1) fast-path for live intra-candle tick or single new candle roll (avoids sorting 20k-250k bars per tick!)
+    if (sameContext && prevMeta && prevMeta.indSig === indSig && prevMeta.count > 0) {
+      const lastIdx = candles.length - 1;
+      const fastFirstTs = toUtcTimestamp(candles[0].time);
+      const fastLastTs = toUtcTimestamp(candles[lastIdx].time);
+      const isIntraTick = candles.length === prevMeta.count && fastFirstTs === prevMeta.firstTs && fastLastTs === prevMeta.lastTs;
+      const isSingleRoll = candles.length === prevMeta.count + 1 && fastFirstTs === prevMeta.firstTs && fastLastTs > prevMeta.lastTs;
+      if (isIntraTick || isSingleRoll) {
+        const lc = candles[lastIdx];
+        const isUp = lc.close >= lc.open;
+        candleSeriesRef.current.update({
+          time: fastLastTs as UTCTimestamp,
+          open: lc.open,
+          high: lc.high,
+          low: lc.low,
+          close: lc.close,
+        });
+        volumeSeriesRef.current.update({
+          time: fastLastTs as UTCTimestamp,
+          value: lc.tickVolume || Math.round(Math.abs(lc.close - lc.open) * 100) || 10,
+          color: isUp ? 'rgba(8, 153, 129, 0.35)' : 'rgba(242, 54, 69, 0.35)',
+        });
+        const updateTailSma = (series: ISeriesApi<'Line'> | null, enabled: boolean, period: number) => {
+          if (!series || !enabled || candles.length < period) return;
+          let sum = 0;
+          for (let i = candles.length - period; i < candles.length; i++) sum += candles[i].close;
+          series.update({ time: fastLastTs as UTCTimestamp, value: sum / period });
+        };
+        updateTailSma(sma20SeriesRef.current, indicators.sma20, 20);
+        updateTailSma(sma50SeriesRef.current, indicators.sma50, 50);
+        updateTailSma(sma200SeriesRef.current, indicators.sma200, 200);
+        const fastItem = { timeMs: fastLastTs * 1000, high: lc.high, low: lc.low, close: lc.close };
+        if (isSingleRoll) {
+          prevMeta.lastTs = fastLastTs;
+          prevMeta.count = candles.length;
+          prevMeta.sortedTimes.push(fastLastTs);
+          sortedCandlesRef.current.push(fastItem);
+        } else if (sortedCandlesRef.current.length === candles.length) {
+          sortedCandlesRef.current[lastIdx] = fastItem;
+        }
+        requestAnimationFrame(() => redrawDragCanvas());
+        return;
+      }
+    }
 
     const timeMap = new Map<number, ChartCandle>();
     for (const c of candles) {
@@ -1157,8 +1208,6 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     const firstTs = sortedTimestamps[0];
     const lastTs = sortedTimestamps[sortedTimestamps.length - 1];
-    const prevMeta = prevSeriesMetaRef.current;
-    const sameContext = Boolean(prevMeta && prevMeta.symbol === symbol && prevMeta.timeframe === timeframe);
 
     const buildCandle = (ts: number) => {
       const c = timeMap.get(ts)!;
@@ -1221,16 +1270,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         }
         updateSmaSeries();
       } else {
+        const prevLogical = chartRef.current?.timeScale().getVisibleLogicalRange();
+        const isScrolledBack = Boolean(prevLogical && prevLogical.to < prevMeta.count - 5);
         const formattedVolume = sortedTimestamps.map(buildVolume);
         candleSeriesRef.current.setData(formattedCandles);
         volumeSeriesRef.current.setData(formattedVolume);
         updateSmaSeries();
+        if (isScrolledBack && prevLogical) {
+          chartRef.current?.timeScale().setVisibleLogicalRange(prevLogical);
+        }
       }
     } else if (
       sameContext &&
       prevMeta &&
       firstTs < prevMeta.firstTs &&
-      lastTs === prevMeta.lastTs
+      lastTs >= prevMeta.lastTs
     ) {
       // Older candles prepended on left pan: preserve user's visible logical range
       const prevLogical = chartRef.current?.timeScale().getVisibleLogicalRange();
@@ -1275,6 +1329,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       firstTs,
       lastTs,
       count: sortedTimestamps.length,
+      indSig,
       sortedTimes: sortedTimestamps,
     };
     sortedCandlesRef.current = sortedTimestamps.map((ts) => {
@@ -2470,6 +2525,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                       />
                       <span>Background</span>
                     </label>
+                    <label className="inline-flex items-center gap-1 font-bold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={selDrawing.reverse === true}
+                        onChange={(e) => updateSelectedDrawing({ reverse: e.target.checked }, false)}
+                        className="accent-[#1040C0]"
+                      />
+                      <span>Balik 0↔1</span>
+                    </label>
                   </div>
                   <div className="grid grid-cols-2 gap-1">
                     <button
@@ -2525,7 +2589,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                         />
                         <span className="flex-1 text-[9px] text-[#525252] truncate tabular-nums">
                           {selDrawing.startPrice != null && selDrawing.endPrice != null
-                            ? formatPriceDisplay(selDrawing.startPrice + (selDrawing.endPrice - selDrawing.startPrice) * lvl.value, symbol)
+                            ? formatPriceDisplay(
+                                calcFibLevelPrice(selDrawing.startPrice, selDrawing.endPrice, lvl.value, selDrawing.reverse === true),
+                                symbol,
+                              )
                             : ''}
                         </span>
                         <button
