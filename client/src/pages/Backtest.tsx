@@ -44,7 +44,8 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { format } from 'date-fns';
-import { CandlestickChart, ChartCandle, ChartIndicators, ChartOverlayLine, DrawingItem, PlannedOrderPreview } from '../components/backtest/TradingViewChart';
+import { CandlestickChart, CandlestickChartHandle, ChartCandle, ChartIndicators, ChartOverlayLine, DrawingItem, PlannedOrderPreview } from '../components/backtest/TradingViewChart';
+import { SHEET_SPRING, MICRO_SPRING } from '../utils/motionPresets';
 import { DrawingToolbar, DrawingTool } from '../components/backtest/DrawingToolbar';
 import { ReplayControls, ReplaySpeed, ReplayPlaybackStyle, ChartTimeframe, AppMode } from '../components/backtest/ReplayControls';
 import { QuickTradePill } from '../components/backtest/QuickTradePill';
@@ -118,6 +119,12 @@ export default function Backtest() {
   // ── Mode State Machine ──
   const [searchParams] = useSearchParams();
   const urlSessionId = searchParams.get('sessionId');
+  const urlSymbol = (searchParams.get('symbol') || '').trim();
+  const rawUrlTf = (searchParams.get('timeframe') || '').trim().toUpperCase();
+  const validUrlTfs: ChartTimeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
+  const urlTimeframe: ChartTimeframe | null = validUrlTfs.includes(rawUrlTf as ChartTimeframe)
+    ? (rawUrlTf as ChartTimeframe)
+    : null;
   const SESSION_STORAGE_KEY = 'kafx_active_backtest_session';
   const [showAnalysisGuideModal, setShowAnalysisGuideModal] = useState<boolean>(false);
   const [resumePromptSession, setResumePromptSession] = useState<{
@@ -138,7 +145,7 @@ export default function Backtest() {
   const [initialBalance, setInitialBalance] = useState<number>(10000);
   const [balance, setBalance] = useState<number>(10000);
   const [riskPercent, setRiskPercent] = useState<number>(1.0);
-  const [timeframe, setTimeframe] = useState<ChartTimeframe>('M1');
+  const [timeframe, setTimeframe] = useState<ChartTimeframe>(urlTimeframe || 'M1');
   const [replayTime, setReplayTime] = useState<Date | null>(null);
   const [timelineBounds, setTimelineBounds] = useState<{ dateFrom: Date; dateTo: Date }>({
     dateFrom: new Date('2021-08-23T01:00:00Z'),
@@ -159,6 +166,9 @@ export default function Backtest() {
   const smoothBarRef = useRef<ChartCandle | null>(null);
   const smoothPathRef = useRef<number[]>([]);
   const smoothIdxRef = useRef<number>(0);
+  const mobileChartHandleRef = useRef<CandlestickChartHandle | null>(null);
+  const desktopChartHandleRef = useRef<CandlestickChartHandle | null>(null);
+  const [showMobileDrawingRail, setShowMobileDrawingRail] = useState<boolean>(true);
   const [followReplay, setFollowReplay] = useState<boolean>(true);
 
   // ── Single Source of Truth for Trades ──
@@ -245,7 +255,7 @@ export default function Backtest() {
   });
   const pillDragHasMovedRef = useRef<boolean>(false);
   const pillRef = useRef<HTMLDivElement | null>(null);
-  const [symbol, setSymbol] = useState<string>('XAUUSD');
+  const [symbol, setSymbol] = useState<string>(urlSymbol || 'XAUUSD');
   const [availableSymbols, setAvailableSymbols] = useState<SymbolOption[]>([]);
   const availableSymbolsRef = useRef<SymbolOption[]>([]);
   const currentBoundsSymbolRef = useRef<string>(symbol);
@@ -255,7 +265,7 @@ export default function Backtest() {
     return getCanonicalProvider(sym, availableSymbolsRef.current);
   }, []);
 
-  const hasUserSelectedSymbolRef = useRef<boolean>(Boolean(urlSessionId));
+  const hasUserSelectedSymbolRef = useRef<boolean>(Boolean(urlSessionId || urlSymbol));
   const candlesAbortControllerRef = useRef<AbortController | null>(null);
   const candleRequestSeqRef = useRef<number>(0);
   const navigate = useNavigate();
@@ -996,7 +1006,7 @@ export default function Backtest() {
       // Sesi dari URL akan dimuat oleh resumeSession, skip mount analysis load default
       return;
     }
-    loadAnalysisCandles('M1', symbol);
+    loadAnalysisCandles(urlTimeframe || 'M1', symbol);
   }, [urlSessionId]);
 
   // ── 2b. Load Older Candles (Pan Left — Analysis & Replay) ──
@@ -1079,6 +1089,7 @@ export default function Backtest() {
 
   // ── 2d. Timeframe Switch Handler ──
   const handleTimeframeChange = async (newTF: ChartTimeframe) => {
+    const prevTF = timeframe;
     clearCandleBuffer();
     if (timeframeAbortControllerRef.current) {
       timeframeAbortControllerRef.current.abort();
@@ -1098,41 +1109,57 @@ export default function Backtest() {
         );
         const json = await res.json();
         if (timeframeAbortControllerRef.current !== controller) return;
-        if (json.ok && json.data && json.data.candles) {
+        if (json.ok && json.data && Array.isArray(json.data.candles) && json.data.candles.length > 0) {
           setCandles(json.data.candles);
-          if (json.data.candles.length > 0) {
-            setReplayTime(new Date(json.data.candles[json.data.candles.length - 1].time));
-          }
+          setReplayTime(new Date(json.data.candles[json.data.candles.length - 1].time));
+        } else {
+          setTimeframe(prevTF);
+          showToast({
+            kind: 'INFO',
+            symbol,
+            title: `DATA ${newTF} KOSONG`,
+            message: `Tidak ada candle ${symbol} ${newTF} tersedia. Tetap di ${prevTF}.`,
+          });
         }
       } else if (appMode === 'replay') {
         // Keep replay session, trades, and position intact!
         stopPlayback();
         const currentTargetTime = replayTime || (candles.length > 0 ? new Date(candles[candles.length - 1].time) : replayStartTime);
-        if (!currentTargetTime) return;
-
-        // 1. Update session timeframe in DB
-        if (sessionId) {
-          apiFetch(apiUrl(`/backtest/sessions/${sessionId}`), {
-            method: 'PUT',
-            headers: defaultHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ timeframe: newTF }),
-            signal: controller.signal,
-          }).catch(() => {});
+        if (!currentTargetTime) {
+          setTimeframe(prevTF);
+          return;
         }
 
-        // 2. Fetch candles for newTF up to currentTargetTime (strict cutoff with backend adaptive limit)
+        // 1. Fetch candles for newTF up to currentTargetTime FIRST before mutating session DB timeframe
         const resCandles = await fetch(
           apiUrl(`/backtest/candles?symbol=${symbol}&timeframe=${newTF}&provider=${prov}&replayTime=${encodeURIComponent(currentTargetTime.toISOString())}`),
           { signal: controller.signal, headers: defaultHeaders() }
         );
         const candlesJson = await resCandles.json();
         if (timeframeAbortControllerRef.current !== controller) return;
-        if (candlesJson.ok && candlesJson.data && candlesJson.data.candles) {
+        if (candlesJson.ok && candlesJson.data && Array.isArray(candlesJson.data.candles) && candlesJson.data.candles.length > 0) {
           setCandles(candlesJson.data.candles);
+          if (sessionId) {
+            apiFetch(apiUrl(`/backtest/sessions/${sessionId}`), {
+              method: 'PUT',
+              headers: defaultHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ timeframe: newTF }),
+              signal: controller.signal,
+            }).catch(() => {});
+          }
+        } else {
+          setTimeframe(prevTF);
+          showToast({
+            kind: 'INFO',
+            symbol,
+            title: `${newTF} BELUM TERSEDIA`,
+            message: `Tidak ada candle ${symbol} ${newTF} sampai posisi replay saat ini. Tetap di ${prevTF}.`,
+          });
         }
       }
     } catch (err: any) {
       if (err.name !== 'AbortError') {
+        setTimeframe(prevTF);
         console.error('Error switching timeframe:', err);
       }
     } finally {
@@ -1411,6 +1438,9 @@ export default function Backtest() {
       }
       return;
     }
+
+    // Don't interrupt explicit ?symbol=... navigation (e.g. from MarketData or LiveBacktestModal) with an unrelated session prompt
+    if (urlSymbol) return;
 
     try {
       const raw = localStorage.getItem(SESSION_STORAGE_KEY);
@@ -1791,11 +1821,13 @@ export default function Backtest() {
     setIsPlaying(true);
   }, [appMode, loading, stopPlayback, showToast, symbol]);
 
-  // ── 11. Replay Loop (Smooth TICK or Fast BAR like TradingView) ──
+  // ── 11. Replay Loop (Silky 60fps rAF Smooth TICK or Fast BAR like TradingView) ──
   useEffect(() => {
     if (!isPlaying || appMode !== 'replay') return;
-    let timer: NodeJS.Timeout | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let rafId = 0;
     let isCancelled = false;
+    let finalizing = false;
 
     const finalizeSmoothBar = async () => {
       const doneBar = smoothBarRef.current;
@@ -1808,18 +1840,40 @@ export default function Backtest() {
       if (cur.length > 0 && new Date(cur[cur.length - 1].time).getTime() === doneT) {
         candlesRef.current = cur.slice(0, cur.length - 1);
       }
-      // Re-inject at front of buffer so existing stepForward evaluates pending orders, SL/TP & DB sync identically
       candleBufferRef.current.unshift(doneBar);
       return stepForward();
     };
 
-    const tick = () => {
-      if (isCancelled || !isPlayingRef.current || appMode !== 'replay') return;
+    const ratePerSecTable: Record<ReplaySpeed, number> = {
+      1: 14,
+      2: 28,
+      5: 64,
+      10: 128,
+      25: 320,
+    };
 
-      if (playbackStyleRef.current === 'tick') {
+    if (playbackStyleRef.current === 'tick') {
+      let lastFrameMs = performance.now();
+      let accumulator = 0;
+      let lastUiMs = 0;
+
+      const rafTick = (nowMs: number) => {
+        if (isCancelled || !isPlayingRef.current || appMode !== 'replay') return;
+        if (finalizing) {
+          lastFrameMs = nowMs;
+          rafId = requestAnimationFrame(rafTick);
+          return;
+        }
+
+        const dtSec = Math.min(0.1, Math.max(0, (nowMs - lastFrameMs) / 1000));
+        lastFrameMs = nowMs;
+
         if (!smoothBarRef.current) {
           const currentCandles = candlesRef.current;
-          if (currentCandles.length === 0) return;
+          if (currentCandles.length === 0) {
+            rafId = requestAnimationFrame(rafTick);
+            return;
+          }
           const lastCandle = currentCandles[currentCandles.length - 1];
           const lastT = new Date(lastCandle.time).getTime();
           while (candleBufferRef.current.length > 0) {
@@ -1830,38 +1884,56 @@ export default function Backtest() {
           if (candleBufferRef.current.length > 0) {
             const nextBar = candleBufferRef.current.shift()!;
             smoothBarRef.current = nextBar;
-            smoothPathRef.current = buildSyntheticCandlePath(nextBar, 12, symbol.includes('JPY') ? 3 : 2);
+            smoothPathRef.current = buildSyntheticCandlePath(nextBar, 16, symbol.includes('JPY') ? 3 : 2);
             smoothIdxRef.current = 0;
           } else {
-            // Buffer empty: fetch one bar cleanly via stepForward (which also prefetches ahead)
+            finalizing = true;
             void stepForward().then((status) => {
+              finalizing = false;
               if (isCancelled || !isPlayingRef.current || appMode !== 'replay' || status === 'END' || status === 'ERROR' || hasReachedDatasetEndRef.current) return;
-              const curSpeed = speedRef.current;
-              const intervalMs = curSpeed >= 25 ? 25 : curSpeed === 10 ? 50 : Math.max(80, 420 / curSpeed);
-              timer = setTimeout(tick, intervalMs);
+              lastFrameMs = performance.now();
+              rafId = requestAnimationFrame(rafTick);
             });
             return;
           }
         }
 
+        const curSpeed = speedRef.current as ReplaySpeed;
+        accumulator += dtSec * (ratePerSecTable[curSpeed] ?? 14);
+        const steps = Math.min(8, Math.floor(accumulator));
+        if (steps <= 0) {
+          rafId = requestAnimationFrame(rafTick);
+          return;
+        }
+        accumulator -= steps;
+
         const bar = smoothBarRef.current;
         const path = smoothPathRef.current;
-        const idx = smoothIdxRef.current;
-        const px = path[idx];
-        if (bar && px !== undefined) {
-          let hi = bar.open;
-          let lo = bar.open;
-          for (let i = 0; i <= idx; i++) {
-            if (path[i] > hi) hi = path[i];
-            if (path[i] < lo) lo = path[i];
-          }
-          const forming: ChartCandle = {
-            time: bar.time,
-            open: bar.open,
-            high: hi,
-            low: lo,
-            close: px,
-          };
+        if (!bar || path.length === 0) {
+          rafId = requestAnimationFrame(rafTick);
+          return;
+        }
+
+        const nextIdx = Math.min(path.length - 1, smoothIdxRef.current + steps - 1);
+        const px = path[nextIdx];
+        let hi = bar.open;
+        let lo = bar.open;
+        for (let i = 0; i <= nextIdx; i++) {
+          if (path[i] > hi) hi = path[i];
+          if (path[i] < lo) lo = path[i];
+        }
+        const forming: ChartCandle = {
+          time: bar.time,
+          open: bar.open,
+          high: hi,
+          low: lo,
+          close: px,
+        };
+        mobileChartHandleRef.current?.updateTailCandle(forming);
+        desktopChartHandleRef.current?.updateTailCandle(forming);
+
+        if (nowMs - lastUiMs >= 90) {
+          lastUiMs = nowMs;
           const bt = new Date(bar.time).getTime();
           setCandles((prev) => {
             if (prev.length === 0) return [forming];
@@ -1874,21 +1946,34 @@ export default function Backtest() {
             return [...prev, forming];
           });
           setReplayTime(new Date(bar.time));
-          const curSpeed = speedRef.current;
-          const microMs = curSpeed >= 25 ? 12 : curSpeed === 10 ? 22 : curSpeed === 5 ? 42 : curSpeed === 2 ? 85 : 165;
-          if (idx + 1 >= path.length) {
-            void finalizeSmoothBar().then((status) => {
-              if (isCancelled || !isPlayingRef.current || appMode !== 'replay' || status === 'END' || status === 'ERROR' || hasReachedDatasetEndRef.current) return;
-              timer = setTimeout(tick, microMs);
-            });
-          } else {
-            smoothIdxRef.current = idx + 1;
-            timer = setTimeout(tick, microMs);
-          }
+        }
+
+        if (nextIdx + 1 >= path.length) {
+          finalizing = true;
+          void finalizeSmoothBar().then((status) => {
+            finalizing = false;
+            if (isCancelled || !isPlayingRef.current || appMode !== 'replay' || status === 'END' || status === 'ERROR' || hasReachedDatasetEndRef.current) return;
+            lastFrameMs = performance.now();
+            rafId = requestAnimationFrame(rafTick);
+          });
           return;
         }
-      }
+        smoothIdxRef.current = nextIdx + 1;
+        rafId = requestAnimationFrame(rafTick);
+      };
 
+      rafId = requestAnimationFrame(rafTick);
+      return () => {
+        isCancelled = true;
+        cancelAnimationFrame(rafId);
+        if (timer) clearTimeout(timer);
+      };
+    }
+
+    const barLoop = () => {
+      if (isCancelled || !isPlayingRef.current || appMode !== 'replay') return;
+      const curSpeed = speedRef.current;
+      const intervalMs = curSpeed >= 25 ? 20 : curSpeed === 10 ? 45 : curSpeed === 5 ? 95 : Math.max(100, 900 / curSpeed);
       void stepForward().then((status) => {
         if (
           isCancelled ||
@@ -1900,16 +1985,15 @@ export default function Backtest() {
         ) {
           return;
         }
-        const curSpeed = speedRef.current;
-        const intervalMs = curSpeed >= 25 ? 25 : curSpeed === 10 ? 45 : curSpeed === 5 ? 90 : Math.max(100, 900 / curSpeed);
-        timer = setTimeout(tick, intervalMs);
+        timer = setTimeout(barLoop, intervalMs);
       });
     };
 
-    timer = setTimeout(tick, 40);
+    timer = setTimeout(barLoop, speedRef.current >= 25 ? 20 : speedRef.current === 10 ? 45 : speedRef.current === 5 ? 95 : Math.max(100, 900 / speedRef.current));
 
     return () => {
       isCancelled = true;
+      cancelAnimationFrame(rafId);
       if (timer) clearTimeout(timer);
     };
   }, [isPlaying, speed, playbackStyle, stepForward, appMode, symbol]);
@@ -3042,7 +3126,7 @@ export default function Backtest() {
   // Chart is the hero. Strip = symbol/TF/mode. Context = position info.
   // Actions = primary buy/sell (or replay controls), secondary in a sheet.
   const mobileTerminal = (
-    <div className="mobile-terminal block md:hidden w-full h-full flex flex-col overflow-hidden bg-slate-50 overscroll-none select-none">
+    <div className="mobile-terminal md:hidden w-full h-full flex flex-col overflow-hidden bg-slate-50 overscroll-none select-none">
 
       {/* Top strip: compact app-like header for pair / timeframe / mode. */}
       <div className="mobile-terminal-strip flex items-center justify-between gap-1.5 px-2 py-1.5 border-b-2 border-[#121212] bg-[#F0F0F0] w-full max-w-full overflow-x-hidden box-border">
@@ -3146,10 +3230,81 @@ export default function Backtest() {
         </div>
       )}
 
-      {/* Chart: edge-to-edge, the largest element on the viewport. */}
-      <div className="mobile-terminal-chart relative w-full flex-1 min-h-0 overflow-hidden touch-none overscroll-none select-none">
-        
+      {/* Chart: horizontal tool strip + chart surface */}
+      <div className="mobile-terminal-chart relative w-full flex-1 min-h-0 flex flex-col overflow-hidden touch-none overscroll-none select-none">
+        {/* Horizontal scrollable tool strip — icon + label, touch-friendly */}
+        {showMobileDrawingRail && (
+          <div className="shrink-0 flex items-center gap-0.5 px-1.5 py-1 bg-[#FAF7EE]/95 border-b-2 border-[#121212] overflow-x-auto overscroll-contain scrollbar-none z-10">
+            {([
+            { id: 'cursor', label: 'Pan', icon: <MousePointer2 className="w-4 h-4" /> },
+            { id: 'crosshair', label: 'Cross', icon: <Crosshair className="w-4 h-4" /> },
+            { id: 'hline', label: 'H-Line', icon: <Minus className="w-4 h-4" /> },
+            { id: 'vline', label: 'V-Line', icon: <SplitSquareVertical className="w-4 h-4" /> },
+            { id: 'trendline', label: 'Trend', icon: <TrendingUp className="w-4 h-4" /> },
+            { id: 'rect', label: 'Zone', icon: <Square className="w-4 h-4" /> },
+            { id: 'text', label: 'Text', icon: <Type className="w-4 h-4" /> },
+            { id: 'fibonacci', label: 'Fib', icon: <Binary className="w-4 h-4" /> },
+            { id: 'measure', label: 'Ruler', icon: <Ruler className="w-4 h-4" /> },
+            { id: 'long_position', label: 'Long', icon: <ArrowUpRight className="w-4 h-4 text-[#059669]" /> },
+            { id: 'short_position', label: 'Short', icon: <ArrowDownRight className="w-4 h-4 text-[#DC2626]" /> },
+          ]).map((t) => {
+            const isActive = activeTool === t.id;
+            const activeBg =
+              t.id === 'long_position'
+                ? 'bg-[#E7F9F0] border-[#121212]'
+                : t.id === 'short_position'
+                  ? 'bg-[#FDECEC] border-[#121212]'
+                  : 'bg-[#EBF2FF] border-[#121212]';
+            const activeText =
+              t.id === 'long_position'
+                ? 'text-[#059669]'
+                : t.id === 'short_position'
+                  ? 'text-[#DC2626]'
+                  : 'text-[#1040C0]';
+            return (
+              <motion.button
+                key={t.id}
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                transition={MICRO_SPRING}
+                onClick={() => setActiveTool(t.id as DrawingTool)}
+                className={`relative flex items-center gap-1 px-2 py-1.5 rounded-md border-2 border-transparent whitespace-nowrap shrink-0 cursor-pointer transition-colors min-h-[36px] ${
+                  isActive
+                    ? activeText
+                    : 'bg-white text-[#121212] hover:border-[#121212] hover:bg-[#FFFDEB]'
+                }`}
+                aria-label={t.label}
+                aria-pressed={isActive}
+              >
+                {isActive && (
+                  <motion.span
+                    layoutId="bt-mob-draw-active-bg"
+                    transition={MICRO_SPRING}
+                    className={`absolute -inset-[2px] rounded-md border-2 shadow-[1px_1px_0px_0px_#121212] ${activeBg}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="relative z-10 flex items-center gap-1">
+                  {t.icon}
+                  <span className="text-[10px] font-black uppercase tracking-tight">{t.label}</span>
+                </span>
+              </motion.button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => openMobileSheet('TOOLS')}
+            className="flex items-center gap-1 px-2 py-1.5 rounded-md border-2 border-dashed border-[#717182] text-[#717182] shrink-0 cursor-pointer min-h-[36px]"
+            aria-label="More drawing tools"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            <span className="text-[10px] font-black uppercase tracking-tight">More</span>
+          </button>
+        </div>
+        )}
+        <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden touch-none overscroll-none">
         <CandlestickChart
+          ref={mobileChartHandleRef}
           candles={candles}
           timeframe={timeframe}
           symbol={symbol}
@@ -3184,6 +3339,8 @@ export default function Backtest() {
           onDisableFollowReplay={() => setFollowReplay(false)}
           lockRR={lockRR}
           isFullscreen={isFullscreen}
+          isMobile={true}
+          isPlaying={isPlaying}
           pendingOrders={pendingOrders}
           onCancelPendingOrder={handleCancelPendingOrder}
           onEditPendingOrder={handleEditPendingOrder}
@@ -3204,19 +3361,8 @@ export default function Backtest() {
           overlayLines={martingaleOverlayLines}
           polaNVisual={polaNVisual}
         />
-        {activeTool !== 'cursor' && (
-          <div className="md:hidden absolute top-2 left-2 z-30 flex items-center gap-1.5 bg-[#121212] text-white px-2.5 py-1 border border-white/20 shadow-[2px_2px_0px_0px_#FFD000] text-[10px] font-mono font-bold">
-            <span className="uppercase">{activeTool.replace('_', ' ')}</span>
-            <span className="text-white/70">• tarik di chart</span>
-            <button
-              type="button"
-              onClick={() => setActiveTool('cursor')}
-              className="ml-1 px-1.5 py-0.5 bg-[#DC2626] text-white font-black uppercase text-[9px] cursor-pointer"
-            >
-              Batal
-            </button>
-          </div>
-        )}
+        {/* Active tool is shown in the horizontal strip above */}
+        </div>
       </div>
 
       {/* Dedicated Pinned Mobile Equity Strip — always visible, never pushed off-screen right */}
@@ -3294,7 +3440,7 @@ export default function Backtest() {
       </div>
 
       {/* Primary actions. Bounded bottom shell dock, thumb-reachable. */}
-      <div className="relative z-30 w-full box-border border-t-2 border-[#121212] bg-white px-3 py-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] flex items-center justify-between gap-1.5 overflow-x-auto scrollbar-none shrink-0 select-none">
+      <div className="relative z-30 w-full box-border border-t-2 border-[#121212] bg-white px-2 py-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] flex items-center justify-between gap-1 overflow-x-auto scrollbar-none shrink-0 select-none">
         {/* Analysis: drawing tools & order panel on left, Replay CTA on right */}
         {appMode === 'analysis' && (
           <>
@@ -3310,11 +3456,11 @@ export default function Backtest() {
               </button>
               <button
                 type="button"
-                onClick={() => openMobileSheet('TOOLS')}
+                onClick={() => setShowMobileDrawingRail((v) => !v)}
                 className="mobile-icon-btn"
-                data-active={activeTool !== 'cursor'}
-                aria-label="Drawing tools"
-                title="Drawing tools"
+                data-active={showMobileDrawingRail || activeTool !== 'cursor'}
+                aria-label="Toggle left drawing rail"
+                title="Tampilkan / Sembunyikan Panel Drawing Kiri"
               >
                 <MousePointer2 className="w-4 h-4" />
               </button>
@@ -3355,12 +3501,12 @@ export default function Backtest() {
         {/* Replay: Playback controls on left, shortcuts on right - distributed symmetrically */}
         {appMode === 'replay' && (
           <>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 onClick={stepBack}
                 disabled={loading || candles.length <= 1}
-                className="mobile-icon-btn"
+                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
                 aria-label="Step back"
                 title="Step back"
               >
@@ -3370,8 +3516,8 @@ export default function Backtest() {
                 type="button"
                 onClick={togglePlayback}
                 disabled={loading}
-                className="mobile-icon-btn"
-                style={{ minWidth: 44, background: isPlaying ? '#fef3c7' : '#e2e8f0' }}
+                className="mobile-icon-btn !min-w-[40px] !px-1 shrink-0"
+                style={{ background: isPlaying ? '#fef3c7' : '#e2e8f0' }}
                 aria-label={isPlaying ? 'Pause' : 'Play'}
               >
                 {isPlaying ? <Pause className="w-4 h-4 text-amber-700" /> : <Play className="w-4 h-4 text-slate-700" />}
@@ -3380,7 +3526,7 @@ export default function Backtest() {
                 type="button"
                 onClick={stepForward}
                 disabled={loading}
-                className="mobile-icon-btn"
+                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
                 aria-label="Step forward"
                 title="Step forward"
               >
@@ -3391,7 +3537,7 @@ export default function Backtest() {
               <button
                 type="button"
                 onClick={() => setPlaybackStyle((st) => (st === 'tick' ? 'bar' : 'tick'))}
-                className={`mobile-icon-btn font-mono font-black text-[10px] min-w-[36px] border-2 border-[#121212] cursor-pointer ${
+                className={`mobile-icon-btn !min-w-[38px] !px-1 shrink-0 font-mono font-black text-[10px] border-2 border-[#121212] cursor-pointer ${
                   playbackStyle === 'tick' ? 'bg-[#059669] text-white' : 'bg-[#1040C0] text-white'
                 }`}
                 aria-label={`Mode replay: ${playbackStyle}`}
@@ -3406,7 +3552,7 @@ export default function Backtest() {
                   const next = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
                   setSpeed(next);
                 }}
-                className="mobile-icon-btn font-mono font-black text-xs min-w-[36px] bg-white border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
+                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0 font-mono font-black text-[11px] bg-white border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
                 aria-label={`Kecepatan replay: ${speed}x`}
                 title="Ganti Kecepatan Replay (1x, 2x, 5x, 10x, 25x)"
               >
@@ -3414,11 +3560,11 @@ export default function Backtest() {
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => openMobileSheet('AI')}
-                className="mobile-icon-btn shrink-0 bg-[#FFD000] border-2 border-[#121212] text-[#121212]"
+                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0 bg-[#FFD000] border-2 border-[#121212] text-[#121212]"
                 aria-label="AI Copilot"
                 title="AI Copilot"
               >
@@ -3427,7 +3573,7 @@ export default function Backtest() {
               <button
                 type="button"
                 onClick={() => openMobileSheet('ORDER')}
-                className="mobile-icon-btn shrink-0"
+                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
                 aria-label="Order panel"
                 title="Order panel"
               >
@@ -3435,18 +3581,18 @@ export default function Backtest() {
               </button>
               <button
                 type="button"
-                onClick={() => openMobileSheet('TOOLS')}
-                className="mobile-icon-btn shrink-0"
-                data-active={activeTool !== 'cursor'}
-                aria-label="Drawing tools"
-                title="Drawing tools"
+                onClick={() => setShowMobileDrawingRail((v) => !v)}
+                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
+                data-active={showMobileDrawingRail || activeTool !== 'cursor'}
+                aria-label="Toggle left drawing rail"
+                title="Tampilkan / Sembunyikan Panel Drawing Kiri"
               >
                 <MousePointer2 className="w-4 h-4" />
               </button>
               <button
                 type="button"
                 onClick={() => openMobileSheet('STATS')}
-                className="mobile-icon-btn shrink-0"
+                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
                 aria-label="Session stats"
                 title="Session stats"
               >
@@ -3474,7 +3620,7 @@ export default function Backtest() {
               initial={{ y: '100%' }}
               animate={{ y: 0 }}
               exit={{ y: '100%' }}
-              transition={{ type: 'spring', damping: 30, stiffness: 320 }}
+              transition={SHEET_SPRING}
               className="mobile-sheet"
               role="dialog"
               aria-modal="true"
@@ -4151,6 +4297,7 @@ export default function Backtest() {
 
         <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
           <DrawingToolbar
+            layoutIdPrefix="bt-desk-draw"
             activeTool={activeTool}
             onToolChange={setActiveTool}
             onDeleteSelected={handleDeleteSelectedDrawing}
@@ -4166,6 +4313,7 @@ export default function Backtest() {
           <div className="relative flex-1 min-w-0 h-full overflow-hidden touch-none overscroll-none select-none">
             
             <CandlestickChart
+              ref={desktopChartHandleRef}
               candles={candles}
               timeframe={timeframe}
               symbol={symbol}
@@ -4200,6 +4348,7 @@ export default function Backtest() {
               onDisableFollowReplay={() => setFollowReplay(false)}
               lockRR={lockRR}
               isFullscreen={isFullscreen}
+              isPlaying={isPlaying}
               pendingOrders={pendingOrders}
               onCancelPendingOrder={handleCancelPendingOrder}
               onEditPendingOrder={handleEditPendingOrder}

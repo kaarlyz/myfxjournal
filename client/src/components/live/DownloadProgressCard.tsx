@@ -51,6 +51,12 @@ interface DownloadProgressCardProps {
   onDismiss?: () => void;
 }
 
+function pctLabel(isComplete: boolean, isUnlimitedTarget: boolean, pct: number): string {
+  if (isComplete) return '100%';
+  if (isUnlimitedTarget) return 'MAX';
+  return `${pct}%`;
+}
+
 export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
   symbol,
   active,
@@ -78,17 +84,26 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
     return () => clearInterval(t);
   }, [isActive]);
 
+  const hasKnownBrokerTotal = Boolean(focus.brokerTotalBars && focus.brokerTotalBars > 0);
+  const isUnlimitedTarget = !hasKnownBrokerTotal && focus.targetBars >= 1_000_000;
   const effectiveTarget =
-    focus.brokerTotalBars && focus.brokerTotalBars > 0 && focus.brokerTotalBars < focus.targetBars
-      ? focus.brokerTotalBars
+    hasKnownBrokerTotal && focus.brokerTotalBars! < focus.targetBars
+      ? focus.brokerTotalBars!
       : Math.max(focus.loadedBars, focus.targetBars || 1);
 
   const pct =
     focus.state === 'complete'
       ? 100
-      : Math.max(0, Math.min(99, Math.round((focus.loadedBars / Math.max(1, effectiveTarget)) * 100)));
+      : isUnlimitedTarget
+        ? 0
+        : Math.max(0, Math.min(99, Math.round((focus.loadedBars / Math.max(1, effectiveTarget)) * 100)));
 
-  const barWidth = focus.state === 'complete' ? 100 : Math.max(focus.state === 'queued' ? 6 : 4, pct);
+  const barWidth =
+    focus.state === 'complete'
+      ? 100
+      : isUnlimitedTarget
+        ? focus.state === 'downloading' ? 65 : 20
+        : Math.max(focus.state === 'queued' ? 6 : 4, pct);
   const elapsedSec = focus.startedAt ? Math.max(0, (now - focus.startedAt) / 1000) : 0;
   const idleSinceUpdateSec = focus.updatedAt ? Math.max(0, (now - focus.updatedAt) / 1000) : elapsedSec;
   const gained = focus.startBars !== undefined ? Math.max(0, focus.loadedBars - focus.startBars) : 0;
@@ -143,7 +158,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
                   : 'bg-[#1040C0] text-white'
             }`}
           >
-            {pct}%
+            {pctLabel(isComplete, isUnlimitedTarget, pct)}
           </span>
           {onDismiss && (
             <button
@@ -181,7 +196,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
               : isComplete
                 ? 'bg-[#059669]'
                 : 'bg-[#1040C0]'
-          } ${focus.state === 'queued' ? 'animate-pulse' : ''}`}
+          } ${focus.state === 'queued' || (isUnlimitedTarget && !isComplete) ? 'animate-pulse' : ''}`}
           style={{ width: `${barWidth}%` }}
         />
       </div>
@@ -190,7 +205,8 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[9.5px] tabular-nums">
         <span className="font-bold">
           {focus.loadedBars.toLocaleString()}
-          {!isComplete ? ` / ${effectiveTarget.toLocaleString()}` : ''} bar
+          {!isComplete && !isUnlimitedTarget ? ` / ${effectiveTarget.toLocaleString()}` : ''} bar
+          {!isComplete && isUnlimitedTarget && <span className="opacity-75"> (tarik maks broker)</span>}
           {gained > 0 && (
             <span className={isFloating ? 'text-[#6EE7B7]' : 'text-[#059669]'}> (+{gained.toLocaleString()})</span>
           )}
@@ -199,7 +215,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
           {(focus.barsPerSec ?? 0) > 0 && !isComplete && (
             <span>{fmtBarsRate(focus.barsPerSec)}</span>
           )}
-          {(focus.etaSeconds ?? 0) > 0 && !isComplete && (
+          {(focus.etaSeconds ?? 0) > 0 && !isComplete && !isUnlimitedTarget && (
             <span>ETA ~{fmtDurationSec(focus.etaSeconds!)}</span>
           )}
           {elapsedSec >= 1 && !isComplete && (
@@ -229,7 +245,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
 
       {isEaCapped && (
         <div className={`text-[9px] leading-snug ${isFloating ? 'text-[#FDE68A]' : 'text-[#92400E]'}`}>
-          Tersisa <strong>{((focus.brokerTotalBars || 0) - focus.loadedBars).toLocaleString()}</strong> bar di broker MT5 — timpa file <code>ReplayFX_LiveQuoteFeed.mq5</code> v2.12 di <code>MQL5/Experts/</code>, compile (<strong>F7</strong>), lalu <strong>hapus &amp; pasang ulang EA</strong> (atau klik Reset di Inputs) agar target 250k/chunk 2000 aktif.
+          Tersisa <strong>{((focus.brokerTotalBars || 0) - focus.loadedBars).toLocaleString()}</strong> bar di broker MT5 — timpa file <code>ReplayFX_RealTradeHub.mq5</code> (atau <code>ReplayFX_LiveQuoteFeed.mq5</code>) terbaru di <code>MQL5/Experts/</code>, compile (<strong>F7</strong>), lalu <strong>pasang ulang EA</strong> &amp; klik Reset di Inputs agar <code>InpDeep*Bars = 0</code> (tanpa batas).
         </div>
       )}
 
@@ -237,9 +253,11 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
       {visibleQueue.length > 1 && (
         <div className="pt-1 flex flex-wrap gap-1">
           {visibleQueue.map((item) => {
+            const itHasBroker = Boolean(item.brokerTotalBars && item.brokerTotalBars > 0);
+            const itUnlimited = !itHasBroker && item.targetBars >= 1_000_000;
             const itTarget =
-              item.brokerTotalBars && item.brokerTotalBars > 0 && item.brokerTotalBars < item.targetBars
-                ? item.brokerTotalBars
+              itHasBroker && item.brokerTotalBars! < item.targetBars
+                ? item.brokerTotalBars!
                 : Math.max(item.loadedBars, item.targetBars || 1);
             const itPct =
               item.state === 'complete'
@@ -262,7 +280,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
                         : 'bg-white border-[#93C5FD] text-[#1E3A8A]'
                 }`}
               >
-                {item.timeframe} {item.state === 'complete' ? '✓' : item.state === 'downloading' ? `${itPct}%` : 'antri'}
+                {item.timeframe} {item.state === 'complete' ? '✓' : item.state === 'downloading' ? (itUnlimited ? 'MAX…' : `${itPct}%`) : 'antri'}
               </span>
             );
           })}
@@ -280,7 +298,7 @@ export const DownloadProgressCard: React.FC<DownloadProgressCardProps> = ({
             <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
             <span>
               {isStalledQueued
-                ? 'Belum ada respons chunk dari MT5 EA. Buka ReplayFX_LiveQuoteFeed.mq5 v2.12 di MetaEditor → tekan F7 (Compile) lalu pastikan EA aktif.'
+                ? 'Belum ada respons chunk dari MT5 EA. Compile ulang EA terbaru (F7) di MetaEditor lalu pastikan EA aktif & AutoTrading / WebRequest diizinkan.'
                 : `Tidak ada chunk baru selama ${Math.round(idleSinceUpdateSec)}d — MT5 mungkin sedang sinkronisasi history broker.`}
             </span>
           </span>

@@ -282,10 +282,11 @@ router.get('/history/replay', (req: Request, res: Response) => {
   return res.json({ ok: true, ...data });
 });
 
-// POST /api/live-quotes/ticks/pull — Queue chunked real historical tick pull (CopyTicksRange) from MT5 EA v2.12
+// POST /api/live-quotes/ticks/pull — Queue chunked real historical tick pull (CopyTicksRange) from MT5 EA (days=0 => full broker archive)
 router.post('/ticks/pull', (req: Request, res: Response) => {
   const symbol = String(req.body?.symbol || '').trim();
-  const days = Math.max(1, Math.min(365, Math.round(Number(req.body?.days || 7))));
+  const rawDays = req.body?.days;
+  const days = rawDays === undefined || rawDays === null || rawDays === '' ? 0 : Math.max(0, Math.round(Number(rawDays) || 0));
   if (!symbol) {
     return res.status(400).json({ ok: false, error: 'symbol is required.' });
   }

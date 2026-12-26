@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { 
   Database, 
   Download, 
@@ -49,11 +49,40 @@ interface SyncJob {
   createdAt: string;
 }
 
+interface ArchiveImportStatus {
+  id: string | null;
+  state: 'idle' | 'running' | 'complete' | 'cancelled' | 'error';
+  symbol: string;
+  outSymbol: string;
+  dateFrom: string;
+  dateTo: string;
+  doneMonths: number;
+  totalMonths: number;
+  currentMonth: string | null;
+  downloadedNew: number;
+  skippedCached: number;
+  notFound: number;
+  totalRows: number;
+  sizeMb: number;
+  actualDateFrom: string | null;
+  actualDateTo: string | null;
+  message: string;
+  errors: string[];
+}
+
 export default function MarketData() {
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [jobs, setJobs] = useState<SyncJob[]>([]);
   const [loading, setLoading] = useState(false);
+
+  // Exness Public Archive -> M1 Parquet Importer State
+  const [archSymbol, setArchSymbol] = useState(() => searchParams.get('symbol') || 'XAUUSDc');
+  const [archFrom, setArchFrom] = useState('2016-01');
+  const [archTo, setArchTo] = useState(() => new Date().toISOString().slice(0, 7));
+  const [archStatus, setArchStatus] = useState<ArchiveImportStatus | null>(null);
+  const [archBusy, setArchBusy] = useState(false);
   
   // Download Form State — pre-filled from URL params if coming from RR Lab
   const [symbol, setSymbol] = useState(() => searchParams.get('symbol') || 'XAUUSD');
@@ -79,10 +108,11 @@ export default function MarketData() {
   const fetchData = async () => {
     setLoading(true);
     try {
-      const [catRes, jobsRes, pqRes] = await Promise.all([
+      const [catRes, jobsRes, pqRes, archRes] = await Promise.all([
         apiFetch(apiUrl('/mt5/catalog'), { headers: defaultHeaders() }),
         apiFetch(apiUrl('/mt5/jobs'), { headers: defaultHeaders() }),
-        apiFetch(apiUrl('/backtest/symbols'), { headers: defaultHeaders() }),
+        apiFetch(apiUrl('/backtest/symbols?refresh=true'), { headers: defaultHeaders() }),
+        apiFetch(apiUrl('/mt5/archive/status'), { headers: defaultHeaders() }),
       ]);
 
       const mergedCatalog: CatalogItem[] = [];
@@ -120,6 +150,10 @@ export default function MarketData() {
         const data = await jobsRes.json();
         setJobs(data.jobs || []);
       }
+      if (archRes.ok) {
+        const archData = await archRes.json();
+        if (archData?.status) setArchStatus(archData.status);
+      }
     } catch (err) {
       console.error('Failed to fetch market data catalog:', err);
     } finally {
@@ -132,6 +166,42 @@ export default function MarketData() {
     const interval = setInterval(fetchData, 4000);
     return () => clearInterval(interval);
   }, []);
+
+  const handleStartArchiveImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setArchBusy(true);
+    try {
+      const res = await apiFetch(apiUrl('/mt5/archive/import'), {
+        method: 'POST',
+        headers: defaultHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          symbol: archSymbol.trim(),
+          from: archFrom,
+          to: archTo,
+        }),
+      });
+      const json = await res.json();
+      if (json?.status) setArchStatus(json.status);
+      if (!res.ok) alert(`Gagal mulai import arsip: ${json?.error || res.status}`);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setArchBusy(false);
+    }
+  };
+
+  const handleCancelArchiveImport = async () => {
+    try {
+      const res = await apiFetch(apiUrl('/mt5/archive/cancel'), {
+        method: 'POST',
+        headers: defaultHeaders(),
+      });
+      const json = await res.json();
+      if (json?.status) setArchStatus(json.status);
+    } catch (err) {
+      console.error(err);
+    }
+  };
 
   const handleCreateJob = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -197,6 +267,121 @@ export default function MarketData() {
           Form di bawah sudah diisi otomatis sesuai kebutuhan RR Lab kamu. Pilih timeframe lalu klik <strong>Start Download</strong>.
         </div>
       )}
+
+      {/* Exness Public Archive -> M1 Parquet (Hybrid 2016–Live) */}
+      <Card className="border-2 border-[#121212] bg-[#FAF9F5]">
+        <CardBody className="p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <Database className="w-5 h-5 text-[#059669]" />
+                <h3 className="font-extrabold text-lg text-[#121212]">Exness Public Archive → Parquet (2016–Live)</h3>
+              </div>
+              <p className="text-xs text-[#525252] mt-0.5">
+                Tarik arsip resmi tick Exness (<code>ticks.ex2archive.com</code>) lalu rangkum otomatis ke M1 Parquet (DuckDB). <strong>Chart Replay</strong> otomatis menyambungkan Parquet ini dengan data terbaru dari <strong>EA MT5</strong> menjadi dataset <strong>HYBRID</strong>.
+              </p>
+            </div>
+            {archStatus && archStatus.state !== 'idle' && (
+              <Badge variant={archStatus.state === 'complete' ? 'profit' : archStatus.state === 'running' ? 'blue' : archStatus.state === 'error' ? 'loss' : 'warning'}>
+                {archStatus.state.toUpperCase()}
+              </Badge>
+            )}
+          </div>
+
+          <form onSubmit={handleStartArchiveImport} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+            <div>
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-[#717182] mb-1">
+                Symbol Exness
+              </label>
+              <Input
+                type="text"
+                value={archSymbol}
+                onChange={(e) => setArchSymbol(e.target.value)}
+                placeholder="XAUUSDc"
+                list="exness-symbol-presets"
+                required
+              />
+              <datalist id="exness-symbol-presets">
+                <option value="XAUUSDc" />
+                <option value="XAUUSD" />
+                <option value="BTCUSDc" />
+                <option value="USTECc" />
+                <option value="EURUSD" />
+              </datalist>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-[#717182] mb-1">
+                Dari Bulan (YYYY-MM)
+              </label>
+              <Input
+                type="month"
+                value={archFrom}
+                onChange={(e) => setArchFrom(e.target.value)}
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-[#717182] mb-1">
+                Sampai Bulan (YYYY-MM)
+              </label>
+              <Input
+                type="month"
+                value={archTo}
+                onChange={(e) => setArchTo(e.target.value)}
+                required
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              {archStatus?.state === 'running' ? (
+                <Button variant="secondary" type="button" onClick={handleCancelArchiveImport} className="w-full">
+                  <XCircle className="w-4 h-4 mr-1.5 text-red-600" />
+                  Batalkan
+                </Button>
+              ) : (
+                <Button variant="primary" type="submit" disabled={archBusy} className="w-full">
+                  <Download className="w-4 h-4 mr-1.5" />
+                  {archBusy ? 'Memulai...' : 'Import → Parquet'}
+                </Button>
+              )}
+            </div>
+          </form>
+
+          {archStatus && archStatus.state !== 'idle' && (
+            <div className="p-3 bg-white border-2 border-[#121212] space-y-2 text-xs font-mono">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-[#121212]">
+                  {archStatus.symbol} ({archStatus.dateFrom} → {archStatus.dateTo})
+                </span>
+                <span className="font-black tabular-nums">
+                  {archStatus.doneMonths}/{archStatus.totalMonths || '?'} bulan
+                  {archStatus.totalRows > 0 ? ` • ${archStatus.totalRows.toLocaleString()} M1 bar` : ''}
+                  {archStatus.sizeMb > 0 ? ` (${archStatus.sizeMb} MB)` : ''}
+                </span>
+              </div>
+              <div className="w-full h-2 bg-[#E5E5E5] border border-[#121212] overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${archStatus.state === 'complete' ? 'bg-[#059669]' : archStatus.state === 'error' ? 'bg-[#DC2626]' : 'bg-[#1040C0]'}`}
+                  style={{
+                    width: `${archStatus.totalMonths > 0 ? Math.min(100, Math.round((archStatus.doneMonths / archStatus.totalMonths) * 100)) : 5}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[#525252] flex flex-wrap items-center justify-between gap-2">
+                <span>{archStatus.message}</span>
+                {archStatus.state === 'complete' && archStatus.outSymbol && (
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/backtest?symbol=${encodeURIComponent(archStatus.outSymbol)}&timeframe=M5`)}
+                    className="px-2 py-0.5 bg-[#1040C0] text-white border border-[#121212] font-black uppercase text-[10px] cursor-pointer"
+                  >
+                    Buka di Chart Replay →
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </CardBody>
+      </Card>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         
@@ -396,7 +581,7 @@ export default function MarketData() {
           </div>
 
           <div className="overflow-x-auto border-2 border-[#121212]">
-            <table className="w-full text-left text-xs font-semibold">
+            <table className="w-full text-left text-xs font-semibold text-[#121212]">
               <thead className="bg-[#121212] text-white font-extrabold uppercase text-[10px] tracking-wider">
                 <tr>
                   <th className="px-4 py-3">Provider</th>
@@ -406,34 +591,56 @@ export default function MarketData() {
                   <th className="px-4 py-3">Coverage Range</th>
                   <th className="px-4 py-3">Record Count</th>
                   <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#121212]/10 bg-white">
                 {catalog.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-[#717182] italic">
+                    <td colSpan={8} className="px-4 py-8 text-center text-[#717182] italic">
                       No market data cached in catalog yet. Start a download job above.
                     </td>
                   </tr>
                 ) : (
                   catalog.map((c) => (
                     <tr key={c.id} className="hover:bg-[#F8F9FA]">
-                      <td className="px-4 py-3 font-mono font-bold">{c.provider}</td>
+                      <td className="px-4 py-3 font-mono font-bold">
+                        <Badge
+                          variant={
+                            c.provider === 'HYBRID'
+                              ? 'profit'
+                              : c.provider === 'MT5_LIVE'
+                                ? 'yellow'
+                                : 'blue'
+                          }
+                        >
+                          {c.provider}
+                        </Badge>
+                      </td>
                       <td className="px-4 py-3 font-black text-[#121212]">{c.symbol}</td>
                       <td className="px-4 py-3">
                         <Badge variant={c.dataType === 'TICK' ? 'warning' : 'blue'}>{c.dataType}</Badge>
                       </td>
-                      <td className="px-4 py-3">{c.timeframe || '—'}</td>
-                      <td className="px-4 py-3 text-[11px] font-mono text-[#717182]">
+                      <td className="px-4 py-3 text-[#121212] whitespace-nowrap">{c.timeframe || '—'}</td>
+                      <td className="px-4 py-3 text-[11px] font-mono text-[#525252] whitespace-nowrap">
                         {new Date(c.dateFrom).toISOString().slice(0, 10)} &rarr; {new Date(c.dateTo).toISOString().slice(0, 10)}
                       </td>
-                      <td className="px-4 py-3 font-bold font-mono">
+                      <td className="px-4 py-3 font-bold font-mono text-[#121212] tabular-nums whitespace-nowrap">
                         {(c.dataType === 'TICK' ? c.tickCount : c.candleCount).toLocaleString()}
                       </td>
                       <td className="px-4 py-3">
                         <Badge variant={c.downloadStatus === 'COMPLETE' ? 'profit' : 'warning'}>
                           {c.downloadStatus}
                         </Badge>
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/backtest?symbol=${encodeURIComponent(c.symbol)}&timeframe=M5`)}
+                          className="px-2.5 py-1 bg-[#1040C0] hover:bg-[#0D3399] text-white border border-[#121212] text-[10px] font-mono font-black uppercase cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
+                        >
+                          Replay →
+                        </button>
                       </td>
                     </tr>
                   ))

@@ -9,6 +9,7 @@ import { jobOrchestrator } from '../integrations/mt5-sync/jobOrchestrator';
 import { defaultStorage } from '../integrations/mt5-sync/sqliteStorage';
 import { cacheManager } from '../integrations/mt5-sync/cacheManager';
 import { getSettings } from './settings';
+import { exnessArchiveService } from '../services/exnessArchiveService';
 
 const router = Router();
 
@@ -491,6 +492,31 @@ router.get('/catalog', async (req: Request, res: Response, next: NextFunction) =
   } catch (error) {
     next(error);
   }
+});
+
+// GET /api/mt5/archive/status — Exness public archive -> Parquet importer status
+router.get('/archive/status', (_req: Request, res: Response) => {
+  return res.json({ ok: true, status: exnessArchiveService.getStatus() });
+});
+
+// POST /api/mt5/archive/import — Start background Exness tick ZIP -> M1 Parquet import
+router.post('/archive/import', (req: Request, res: Response) => {
+  try {
+    const symbol = String(req.body?.symbol || '').trim();
+    const dateFrom = String(req.body?.from || req.body?.dateFrom || '2016-01').trim();
+    const dateTo = String(req.body?.to || req.body?.dateTo || new Date().toISOString().slice(0, 7)).trim();
+    const force = Boolean(req.body?.force);
+    const status = exnessArchiveService.startImport({ symbol, dateFrom, dateTo, force });
+    return res.json({ ok: true, status });
+  } catch (error: any) {
+    const code = Number(error?.statusCode) || 500;
+    return res.status(code).json({ ok: false, error: error?.message || 'Failed to start archive import.' });
+  }
+});
+
+// POST /api/mt5/archive/cancel — Stop active archive import (cached months stay resumable)
+router.post('/archive/cancel', (_req: Request, res: Response) => {
+  return res.json({ ok: true, status: exnessArchiveService.cancelImport() });
 });
 
 // GET /api/mt5/download-ea (1-Click Direct EA File Download)

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   X,
   History,
@@ -12,8 +13,10 @@ import {
   Activity,
   Download,
   SlidersHorizontal,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiFetch, apiUrl } from '../../utils/api';
+import { BACKDROP_VARIANTS, MODAL_VARIANTS } from '../../utils/motionPresets';
 import { DownloadProgressCard, HistoryProgressSnapshot } from './DownloadProgressCard';
 
 export type LiveReplayTimeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
@@ -135,7 +138,7 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
   const [pullProgress, setPullProgress] = useState<HistoryProgressSnapshot | null>(null);
   const [allPullProgress, setAllPullProgress] = useState<HistoryProgressSnapshot[]>([]);
   const [pulling, setPulling] = useState(false);
-  const [tickDays, setTickDays] = useState<number>(7);
+  const [tickDays, setTickDays] = useState<number>(0);
   const [tickPulling, setTickPulling] = useState(false);
   const [tickProgress, setTickProgress] = useState<{
     state: 'idle' | 'queued' | 'downloading' | 'complete';
@@ -368,7 +371,7 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
           timeframe: tf,
           state: 'queued',
           loadedBars: bars.length,
-          targetBars: 250000,
+          targetBars: 10000000,
           startedAt: Date.now(),
           startBars: bars.length,
           updatedAt: Date.now(),
@@ -418,11 +421,11 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
     Boolean(summary) &&
     ((mode === 'tick' && ticks.length >= 2) || (mode === 'bar' && bars.length >= 2));
 
-  if (!open) return null;
-
   const setPreset = (target: number) => {
     setStartIdx(Math.max(0, Math.min(Math.max(0, totalCount - 2), target)));
   };
+
+  const isHitMt5MaxBars = bars.length >= 99_500 && summary?.source === 'mt5';
 
   const handleLaunch = () => {
     if (!canStart || !summary) return;
@@ -453,23 +456,35 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-4"
-      onClick={onClose}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="live-backtest-title"
-        className="w-full max-w-xl max-h-[92dvh] flex flex-col bg-white border-2 border-[#121212] shadow-[6px_6px_0px_0px_#121212] overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="live-backtest-backdrop"
+          variants={BACKDROP_VARIANTS}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2.5 sm:p-4"
+          onClick={onClose}
+        >
+          <motion.div
+            key="live-backtest-dialog"
+            variants={MODAL_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="live-backtest-title"
+            className="w-full max-w-xl max-h-[92dvh] flex flex-col bg-white border-2 border-[#121212] shadow-[6px_6px_0px_0px_#121212] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
         {/* Header */}
         <div className="px-3.5 py-2.5 bg-[#121212] text-white flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <History className="w-4 h-4 text-[#FFD000] shrink-0" />
             <h2 id="live-backtest-title" className="font-mono text-xs font-black uppercase truncate">
-              Backtest Data Tick / Bar Live
+              Simulasi MT5 Live (Grid / Pola N / Tick Real)
             </h2>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -495,12 +510,29 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3 text-xs">
-          {/* Isolation badge */}
-          <div className="p-2 bg-[#E7F9F0] border border-[#059669] text-[#065F46] flex items-start gap-2 text-[11px] font-bold">
-            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#059669]" />
-            <span>
-              Mode Backtest berjalan <strong>terisolasi</strong> — saldo, posisi terbuka, dan riwayat di SQLite Live Journal kamu tidak berubah.
-            </span>
+          {/* Isolation badge + Role clarity + 1-click link to unified Chart Replay */}
+          <div className="p-2 bg-[#E7F9F0] border border-[#059669] text-[#065F46] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[10.5px] font-bold">
+            <div className="flex items-start gap-2">
+              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#059669]" />
+              <span>
+                Mode <strong>Simulasi MT5</strong> berjalan terisolasi (tidak mengubah saldo Live Journal). Untuk backtest histori panjang (2016–Live), pakai <strong>Chart Replay</strong>.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <a
+                href={`/backtest?symbol=${encodeURIComponent(selectedSym || defaultSymbol || 'XAUUSDc')}&timeframe=${encodeURIComponent(tf)}`}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#1040C0] hover:bg-[#0D3399] text-white border border-[#121212] text-[9.5px] font-mono font-black uppercase whitespace-nowrap"
+              >
+                <span>Chart Replay</span>
+                <ArrowRight className="w-3 h-3 shrink-0" />
+              </a>
+              <a
+                href={`/market-data?symbol=${encodeURIComponent(selectedSym || defaultSymbol || 'XAUUSDc')}`}
+                className="inline-flex items-center px-2 py-1 bg-white hover:bg-[#FFFDEB] text-[#121212] border border-[#121212] text-[9.5px] font-mono font-black uppercase whitespace-nowrap"
+              >
+                Arsip
+              </a>
+            </div>
           </div>
 
           {error && (
@@ -638,10 +670,13 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
                         aria-label="Rentang hari tick historis"
                         className="bg-white border border-[#059669]/50 text-[9.5px] font-black px-1 py-0.5 text-[#065F46] cursor-pointer"
                       >
+                        <option value={0}>Maks (Semua)</option>
                         <option value={3}>3 Hari</option>
                         <option value={7}>7 Hari</option>
                         <option value={14}>14 Hari</option>
                         <option value={30}>30 Hari</option>
+                        <option value={90}>90 Hari</option>
+                        <option value={365}>365 Hari</option>
                       </select>
                       <button
                         type="button"
@@ -655,7 +690,17 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
                     </div>
                   </div>
 
-                  {tickProgress && tickProgress.state !== 'idle' && (
+                      {isHitMt5MaxBars && (
+                        <div className="p-2 bg-[#FFFBEB] border border-[#D97706] text-[#92400E] text-[9.5px] font-bold flex items-start gap-1.5 leading-snug">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706]" />
+                          <span>
+                            Tersimpan <strong>{bars.length.toLocaleString()} bar</strong> dari MT5 (mulai{' '}
+                            <strong>{bars.length > 0 ? fmtTs(bars[0].time * 1000, false) : '—'}</strong>). Jika <em>Max bars in chart</em> di MT5 sudah <strong>Unlimited</strong>, berarti batasnya berasal dari cache/server akun MT5 ini — gunakan <strong>Parquet Archive</strong> di menu <strong>Market Data</strong> untuk histori bertahun-tahun penuh.
+                          </span>
+                        </div>
+                      )}
+
+                      {tickProgress && tickProgress.state !== 'idle' && (
                     <div
                       className={`p-2 border-2 text-[9.5px] font-mono space-y-0.5 ${
                         tickProgress.state === 'complete'
@@ -665,7 +710,7 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2 font-black uppercase">
                         <span>
-                          Tick Real ({tickProgress.targetDays}h) • {tickProgress.state === 'complete' ? 'Selesai' : tickProgress.state === 'downloading' ? 'Mengunduh...' : 'Antre EA v2.12'}
+                          Tick Real ({tickProgress.targetDays === 0 ? 'Maks' : `${tickProgress.targetDays}h`}) • {tickProgress.state === 'complete' ? 'Selesai' : tickProgress.state === 'downloading' ? 'Mengunduh...' : 'Antre EA v3.10'}
                         </span>
                         <span className="tabular-nums">{tickProgress.loadedTicks.toLocaleString()} tick</span>
                       </div>
@@ -677,7 +722,7 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
                       </div>
                       {tickProgress.state === 'queued' && tickProgress.startedAt && Date.now() - tickProgress.startedAt >= 8000 && (
                         <div className="text-[9px] text-[#B45309] font-bold">
-                          Pastikan <code>ReplayFX_LiveQuoteFeed.mq5 v2.12</code> sudah di-compile (F7) &amp; terpasang ulang di chart MT5.
+                          Pastikan <code>ReplayFX_RealTradeHub.mq5 v3.10</code> (atau <code>LiveQuoteFeed v2.12</code>) sudah di-compile (F7) &amp; aktif di chart MT5.
                         </div>
                       )}
                     </div>
@@ -1000,7 +1045,9 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
             <span>Mulai Backtest</span>
           </button>
         </div>
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

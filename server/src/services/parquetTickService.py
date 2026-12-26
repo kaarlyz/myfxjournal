@@ -704,6 +704,9 @@ def run_daemon():
                 fp = n_params.get('filepath') or n_params.get('file_path')
                 res = validate_parquet_schema(fp)
                 print(json.dumps({'id': req_id, 'ok': True, 'result': res, 'data': res}), flush=True)
+            elif method == 'invalidateCache':
+                _bounds_cache.clear()
+                print(json.dumps({'id': req_id, 'ok': True, 'result': {'cleared': True}}), flush=True)
             elif method == 'ping':
                 print(json.dumps({'id': req_id, 'ok': True, 'result': {'status': 'pong'}}), flush=True)
             else:

@@ -409,9 +409,9 @@ export default function Sidebar({ mobileOpen: externalMobileOpen, setMobileOpen:
           <span>Sign Out</span>
         </button>
 
-        <div className="flex items-center justify-between pt-1">
+        <div className="flex items-center justify-between gap-2 pt-1 min-w-0">
           <LanguageSwitcher compact />
-          <p style={{ fontFamily: 'Outfit, sans-serif', fontSize: '10px', fontWeight: 600, color: '#717182' }}>
+          <p className="whitespace-nowrap truncate" style={{ fontFamily: 'Outfit, sans-serif', fontSize: '9.5px', fontWeight: 600, color: '#717182' }}>
             {t('version')}
           </p>
         </div>

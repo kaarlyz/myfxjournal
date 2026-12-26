@@ -293,6 +293,10 @@ export async function validateData(filepath: string): Promise<{ valid: boolean; 
   };
 }
 
+export async function invalidateCache(): Promise<void> {
+  await query('invalidateCache');
+}
+
 export async function isParquetAvailable(): Promise<boolean> {
   try {
     await daemon.ensureRunning();

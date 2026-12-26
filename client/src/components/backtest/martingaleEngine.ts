@@ -73,7 +73,7 @@ export interface MartingalePosition {
   openPrice: number;
   openTime: string;
   marginAccount: number;
-  entryKind?: 'SEED' | 'GRID' | 'STOP';
+  entryKind?: 'SEED' | 'GRID' | 'STOP' | 'MANUAL';
 }
 
 export interface MartingaleCycleRecord {
@@ -572,8 +572,12 @@ function closeBasketInternal(
   closeTime: string,
   config: MartingaleConfig,
   reason: CycleCloseReason,
+  excludeBasketIds?: ReadonlySet<string>,
+  onlyBasket = false,
 ): MartingaleState {
-  const sidePos = state.positions.filter((p) => p.side === side);
+  const isTarget = (p: MartingalePosition) =>
+    p.side === side && (!onlyBasket || (p.entryKind !== 'MANUAL' && !excludeBasketIds?.has(p.id)));
+  const sidePos = state.positions.filter(isTarget);
   if (sidePos.length === 0) return state;
 
   let totalLot = 0;
@@ -609,7 +613,7 @@ function closeBasketInternal(
     reason,
   };
 
-  const remaining = state.positions.filter((p) => p.side !== side);
+  const remaining = state.positions.filter((p) => !isTarget(p));
   const nextBalance = state.balance + totalPnlAccount;
   const unit = getAccountSpec(config).unit;
   const sign = totalPnlAccount >= 0 ? '+' : '';
@@ -786,6 +790,7 @@ export function stepMartingaleTick(
   ask: number,
   timeMs: number,
   config: MartingaleConfig,
+  excludeBasketIds?: ReadonlySet<string>,
 ): MartingaleState {
   if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0) {
     return prevState;
@@ -800,6 +805,7 @@ export function stepMartingaleTick(
     prevState,
     { time: timeMs, open: bid, high: bid, low: bid, close: bid },
     tickConfig,
+    excludeBasketIds,
   );
 }
 
@@ -810,6 +816,7 @@ export function stepMartingaleCandle(
   prevState: MartingaleState,
   candle: MartingaleCandle,
   config: MartingaleConfig,
+  excludeBasketIds?: ReadonlySet<string>,
 ): MartingaleState {
   const spreadPrice = computeSpreadPrice(config);
   const bidClose = candle.close;
@@ -830,12 +837,15 @@ export function stepMartingaleCandle(
   const activeSides: MartingaleSide[] =
     config.direction === 'BOTH' ? ['BUY', 'SELL'] : [config.direction];
 
-  // Evaluate existing baskets even when bot is paused so manual positions keep live SL/TP/Stop-Out protection
-  for (const side of ['BUY', 'SELL'] as MartingaleSide[]) {
-    const hasSide = state.positions.some((p) => p.side === side);
-    if (!hasSide) continue;
+  const isBasketPos = (p: MartingalePosition) =>
+    p.entryKind !== 'MANUAL' && !excludeBasketIds?.has(p.id);
 
-    let basket = buildBasketSummary(side, state.positions, bidClose, askClose, config);
+  // Evaluate existing Grid/Martingale baskets even when bot is paused (excludes MANUAL / custom per-position SL/TP trades!)
+  for (const side of ['BUY', 'SELL'] as MartingaleSide[]) {
+    const basketPositions = state.positions.filter((p) => p.side === side && isBasketPos(p));
+    if (basketPositions.length === 0) continue;
+
+    let basket = buildBasketSummary(side, basketPositions, bidClose, askClose, config);
     if (!basket) continue;
 
     // 1. Check Basket SL first (conservative intrabar ordering)
@@ -843,7 +853,7 @@ export function stepMartingaleCandle(
       const hitSl = side === 'BUY' ? bidLow <= basket.slPrice : askHigh >= basket.slPrice;
       if (hitSl) {
         const slExit = applySlippage(side, false, basket.slPrice, config.slippagePoints, config.pointSize);
-        state = closeBasketInternal(state, side, slExit, candleIso, config, 'SL');
+        state = closeBasketInternal(state, side, slExit, candleIso, config, 'SL', excludeBasketIds, true);
         if (!config.autoRestartAfterTp) state = { ...state, isRunning: false };
         continue;
       }
@@ -854,7 +864,8 @@ export function stepMartingaleCandle(
       let guard = 0;
       while (guard < config.maxLayers) {
         guard++;
-        const curBasket = buildBasketSummary(side, state.positions, bidClose, askClose, config);
+        const curBasketPos = state.positions.filter((p) => p.side === side && isBasketPos(p));
+        const curBasket = buildBasketSummary(side, curBasketPos, bidClose, askClose, config);
         if (!curBasket || curBasket.nextGridPrice === null) break;
         const triggered = side === 'BUY'
           ? askLow <= curBasket.nextGridPrice
@@ -870,7 +881,8 @@ export function stepMartingaleCandle(
         let pGuard = 0;
         while (pGuard < maxStop) {
           pGuard++;
-          const curBasket = buildBasketSummary(side, state.positions, bidClose, askClose, config);
+          const curBasketPos = state.positions.filter((p) => p.side === side && isBasketPos(p));
+          const curBasket = buildBasketSummary(side, curBasketPos, bidClose, askClose, config);
           if (!curBasket || curBasket.nextStopPrice === null) break;
           const stopTriggered = side === 'BUY'
             ? askHigh >= curBasket.nextStopPrice
@@ -885,11 +897,12 @@ export function stepMartingaleCandle(
     }
 
     // 3. Recompute Basket TP after potential grid additions and check TP hit
-    basket = buildBasketSummary(side, state.positions, bidClose, askClose, config);
+    const finalBasketPos = state.positions.filter((p) => p.side === side && isBasketPos(p));
+    basket = buildBasketSummary(side, finalBasketPos, bidClose, askClose, config);
     if (basket && basket.tpPrice !== null) {
       const hitTp = side === 'BUY' ? bidHigh >= basket.tpPrice : askLow <= basket.tpPrice;
       if (hitTp) {
-        state = closeBasketInternal(state, side, basket.tpPrice, candleIso, config, 'TP');
+        state = closeBasketInternal(state, side, basket.tpPrice, candleIso, config, 'TP', excludeBasketIds, true);
         if (!config.autoRestartAfterTp) {
           state = { ...state, isRunning: false };
         }

@@ -58,7 +58,7 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
       { label: '1 Minggu Lalu', date: clampDate(subWeeks(anchor, 1)) },
       { label: '1 Bulan Lalu', date: clampDate(subMonths(anchor, 1)) },
       { label: '1 Tahun Lalu', date: clampDate(subYears(anchor, 1)) },
-      { label: `Pertengahan (${format(new Date(midMs), 'yyyy-MM-dd')})`, date: new Date(midMs) },
+      { label: `Tengah (${format(new Date(midMs), 'yyyy-MM-dd')})`, date: new Date(midMs) },
       { label: `Awal (${format(safeStartDate, 'yyyy-MM-dd')})`, date: safeStartDate },
     ];
     return items;
@@ -145,7 +145,7 @@ export const JumpToDateDialog: React.FC<JumpToDateDialogProps> = ({
                 key={p.label}
                 type="button"
                 onClick={() => handlePreset(p.date)}
-                className="text-left px-3 py-2 bg-white hover:bg-[#EAF2FF] hover:text-[#1040C0] text-[#121212] rounded-lg border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] text-xs font-mono font-bold transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
+                className="text-left px-3 py-2 bg-white hover:bg-[#EAF2FF] hover:text-[#1040C0] text-[#121212] rounded-lg border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] text-[11px] font-mono font-bold whitespace-nowrap transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
               >
                 {p.label}
               </button>

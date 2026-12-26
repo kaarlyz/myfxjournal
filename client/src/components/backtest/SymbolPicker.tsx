@@ -266,7 +266,7 @@ export const SymbolPicker: React.FC<SymbolPickerProps> = ({
         <div className="flex items-center gap-1 min-w-0 truncate">
           <span className="text-[#1040C0] font-black truncate">{value}</span>
           {selectedItem?.provider && (
-            <span className="hidden sm:inline text-[10px] font-mono text-[#717182] font-semibold shrink-0">
+            <span className="hidden 2xl:inline text-[10px] font-mono text-[#717182] font-semibold shrink-0">
               ({selectedItem.provider})
             </span>
           )}
@@ -294,7 +294,7 @@ export const SymbolPicker: React.FC<SymbolPickerProps> = ({
 
           {/* Popover (Desktop absolute) / Sheet (Mobile fixed) */}
           <div
-            className={`fixed inset-x-4 top-20 max-h-[60vh] overflow-y-auto border-4 border-[#121212] shadow-[8px_8px_0px_0px_#121212] z-[100] rounded-xl p-4 bg-white md:absolute md:top-full md:mt-2 md:inset-x-auto md:w-64 md:max-h-[360px] md:border-2 md:shadow-[4px_4px_0px_0px_#121212] md:rounded-lg md:z-50 md:p-0 md:overflow-hidden ${
+            className={`fixed inset-x-4 top-20 max-h-[60vh] overflow-y-auto border-4 border-[#121212] shadow-[8px_8px_0px_0px_#121212] z-[100] rounded-xl p-4 bg-white md:absolute md:top-full md:mt-2 md:inset-x-auto md:w-64 md:max-h-[420px] md:border-2 md:shadow-[4px_4px_0px_0px_#121212] md:rounded-lg md:z-50 md:p-0 md:overflow-hidden ${
               align === 'right' ? 'md:right-0 md:left-auto' : 'md:left-0 md:right-auto'
             } animate-in fade-in zoom-in-95 duration-100`}
           >
@@ -321,7 +321,7 @@ export const SymbolPicker: React.FC<SymbolPickerProps> = ({
             {/* List of symbols with 44px+ tap targets & keyboard accessibility */}
             <div
               id="symbol-picker-listbox"
-              className="flex flex-col gap-1.5 md:gap-1 md:p-1.5 md:max-h-[280px] md:overflow-y-auto overscroll-contain"
+              className="flex flex-col gap-1.5 md:gap-1 md:p-1.5 md:pb-2 md:max-h-[360px] md:overflow-y-auto overscroll-contain"
               role="listbox"
               tabIndex={-1}
               aria-label="Daftar Instrumen Trading"
@@ -363,7 +363,7 @@ export const SymbolPicker: React.FC<SymbolPickerProps> = ({
                         </span>
                       </div>
                       <span className="text-[11px] font-mono text-slate-600 truncate mt-0.5">
-                        {countText} {item.provider === 'PARQUET' ? 'ticks' : 'candles'} • {rangeText}
+                        {countText} bars • {rangeText}
                       </span>
                     </div>
 

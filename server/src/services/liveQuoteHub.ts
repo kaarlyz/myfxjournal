@@ -17,21 +17,21 @@ export const TIMEFRAME_SECONDS: Record<LiveTimeframe, number> = {
   D1: 86400,
 };
 
-const MAX_BARS_PER_TF = 250_000;
-const MAX_RECORDED_TICKS = 300_000;
+const MAX_BARS_PER_TF = 10_000_000;
+const MAX_RECORDED_TICKS = 10_000_000;
 const FLUSH_INTERVAL_MS = 10_000;
 const CONNECTED_THRESHOLD_MS = 6000;
-const MAX_ACTIVE_SUBSCRIPTIONS = 8;
+const MAX_ACTIVE_SUBSCRIPTIONS = 50;
 const LIVE_HISTORY_DIR = path.resolve(__dirname, '..', '..', 'data', 'live-history');
 
 export const DEEP_SEED_TARGETS: Record<LiveTimeframe, number> = {
-  M1: 250_000,
-  M5: 100_000,
-  M15: 50_000,
-  M30: 30_000,
-  H1: 20_000,
-  H4: 10_000,
-  D1: 5_000,
+  M1: 10_000_000,
+  M5: 5_000_000,
+  M15: 2_000_000,
+  M30: 1_000_000,
+  H1: 500_000,
+  H4: 250_000,
+  D1: 100_000,
 };
 
 export interface HistoryDownloadProgress {
@@ -397,6 +397,11 @@ class LiveQuoteHub extends EventEmitter {
             ? Number(parsed.contractSize)
             : defaultContractSizeForSymbol(symbol);
           const store = this.getOrCreateStore(symbol, digits, pointSize, contractSize, source);
+          // Meta files are sorted with __mt5 last so real MT5 history cleanly supersedes simulator state
+          store.quote.source = source;
+          store.quote.digits = digits;
+          store.quote.pointSize = pointSize;
+          store.quote.contractSize = contractSize;
           store.quote.spreadPoints = Number.isFinite(Number(parsed.spreadPoints)) ? Number(parsed.spreadPoints) : store.quote.spreadPoints;
           store.quote.receivedAt = 0;
 
@@ -445,6 +450,10 @@ class LiveQuoteHub extends EventEmitter {
             ? Number(parsed.contractSize)
             : defaultContractSizeForSymbol(symbol);
           const store = this.getOrCreateStore(symbol, digits, pointSize, contractSize, source);
+          store.quote.source = source;
+          store.quote.digits = digits;
+          store.quote.pointSize = pointSize;
+          store.quote.contractSize = contractSize;
           store.quote.spreadPoints = Number.isFinite(Number(parsed.spreadPoints)) ? Number(parsed.spreadPoints) : store.quote.spreadPoints;
           // Mark persisted bars as stale (receivedAt = 0) so UI never mistakes disk history for live streaming
           store.quote.receivedAt = 0;
@@ -940,9 +949,10 @@ class LiveQuoteHub extends EventEmitter {
         Number.isFinite(Number(meta.targetBars)) && Number(meta.targetBars) > 0
           ? Number(meta.targetBars)
           : DEEP_SEED_TARGETS[tf];
+      const hasRealTarget = Boolean(brokerTotal && brokerTotal > 0) || rawTarget < 1_000_000;
       const effectiveTarget = brokerTotal && brokerTotal < rawTarget ? brokerTotal : rawTarget;
       const target = Math.max(listNow.length, effectiveTarget);
-      const isDone = Boolean(meta.done) || listNow.length >= target;
+      const isDone = Boolean(meta.done) || (hasRealTarget && listNow.length >= target);
       const startedAt = prevProg?.startedAt && prevProg.state !== 'complete' ? prevProg.startedAt : nowMs;
       const startBars = prevProg?.startedAt && prevProg.state !== 'complete' ? prevProg.startBars : Math.max(0, listNow.length - accepted);
       const chunksReceived = (prevProg && prevProg.state !== 'complete' ? prevProg.chunksReceived : 0) + (barsInput.length > 0 ? 1 : 0);
@@ -950,7 +960,7 @@ class LiveQuoteHub extends EventEmitter {
       const gained = Math.max(0, listNow.length - startBars);
       const barsPerSec = gained > 0 ? Math.round(gained / elapsedSec) : (prevProg?.barsPerSec ?? 0);
       const remaining = Math.max(0, target - listNow.length);
-      const etaSeconds = !isDone && barsPerSec > 0 ? Math.max(1, Math.round(remaining / barsPerSec)) : null;
+      const etaSeconds = !isDone && hasRealTarget && barsPerSec > 0 ? Math.max(1, Math.round(remaining / barsPerSec)) : null;
 
       const nextProg: HistoryDownloadProgress = {
         symbol,
@@ -1084,9 +1094,9 @@ class LiveQuoteHub extends EventEmitter {
     return LIVE_TIMEFRAMES.map((tf) => this.getDownloadProgress(rawSymbol, tf));
   }
 
-  requestDeepTicks(rawSymbol: string, rawDays = 7): { queued: string; progress: TickHistoryDownloadProgress } {
+  requestDeepTicks(rawSymbol: string, rawDays = 0): { queued: string; progress: TickHistoryDownloadProgress } {
     const symbol = rawSymbol.trim();
-    const targetDays = Math.max(1, Math.min(365, Math.round(Number(rawDays) || 7)));
+    const targetDays = Math.max(0, Math.round(Number(rawDays) || 0));
     if (!symbol) {
       return {
         queued: '',
@@ -1159,7 +1169,7 @@ class LiveQuoteHub extends EventEmitter {
       symbol,
       state: 'idle',
       loadedTicks: list.length,
-      targetDays: 7,
+      targetDays: 0,
       oldestTimeMs: list.length > 0 ? list[0].timeMs : null,
       newestTimeMs: list.length > 0 ? list[list.length - 1].timeMs : null,
       startedAt: null,
@@ -1246,7 +1256,7 @@ class LiveQuoteHub extends EventEmitter {
       symbol,
       state: isDone ? 'complete' : 'downloading',
       loadedTicks: listNow.length,
-      targetDays: Number.isFinite(Number(meta?.targetDays)) && Number(meta?.targetDays) > 0 ? Number(meta?.targetDays) : (prev?.targetDays ?? 7),
+      targetDays: Number.isFinite(Number(meta?.targetDays)) && Number(meta?.targetDays) >= 0 ? Number(meta?.targetDays) : (prev?.targetDays ?? 0),
       oldestTimeMs: listNow.length > 0 ? listNow[0].timeMs : null,
       newestTimeMs: listNow.length > 0 ? listNow[listNow.length - 1].timeMs : null,
       startedAt,
@@ -1604,6 +1614,96 @@ class LiveQuoteHub extends EventEmitter {
     return { items };
   }
 
+  private buildBackfilledBars(store: SymbolStore, tf: LiveTimeframe): LiveBar[] {
+    const targetBars = store.bars[tf];
+    const targetSec = TIMEFRAME_SECONDS[tf];
+    // Backfill missing earlier history for higher timeframes from finer stored bars (strictly < first existing bar)
+    // so switching e.g. M5 -> H1 near the start of M5 doesn't collapse to 1 bar or jump the replay clock forward.
+    const tfIdx = LIVE_TIMEFRAMES.indexOf(tf);
+    let prefixBars: LiveBar[] = [];
+    if (tfIdx > 0 && targetBars.length > 0) {
+      let earliestNeeded = targetBars[0].time;
+      const prefixMap = new Map<number, LiveBar>();
+      for (let i = 0; i < tfIdx; i++) {
+        const srcTf = LIVE_TIMEFRAMES[i];
+        const srcBars = store.bars[srcTf];
+        if (!srcBars || srcBars.length === 0) continue;
+        if (srcBars[0].time >= earliestNeeded) continue;
+        const limitSec = earliestNeeded;
+        for (const b of srcBars) {
+          if (b.time >= limitSec) break;
+          const bucket = Math.floor(b.time / targetSec) * targetSec;
+          if (bucket >= targetBars[0].time) break;
+          const ex = prefixMap.get(bucket);
+          if (!ex) {
+            prefixMap.set(bucket, {
+              time: bucket,
+              open: b.open,
+              high: b.high,
+              low: b.low,
+              close: b.close,
+              volume: b.volume,
+            });
+          } else {
+            if (b.high > ex.high) ex.high = b.high;
+            if (b.low < ex.low) ex.low = b.low;
+            ex.close = b.close;
+            ex.volume += b.volume;
+          }
+        }
+        earliestNeeded = Math.min(earliestNeeded, Math.floor(srcBars[0].time / targetSec) * targetSec);
+      }
+      if (prefixMap.size > 0) {
+        prefixBars = Array.from(prefixMap.values()).sort((a, b) => a.time - b.time);
+      }
+    }
+    return prefixBars.length > 0
+      ? [...prefixBars, ...targetBars].slice(-MAX_BARS_PER_TF).map((b) => ({ ...b }))
+      : targetBars.map((b) => ({ ...b }));
+  }
+
+  private findPreferredHistoryStoreCI(rawSymbol: string): SymbolStore | undefined {
+    const clean = rawSymbol.trim().toLowerCase();
+    let fallback: SymbolStore | undefined;
+    for (const s of this.symbols.values()) {
+      if (s.quote.symbol.toLowerCase() !== clean) continue;
+      if (s.quote.source === 'mt5') return s;
+      fallback = s;
+    }
+    return fallback;
+  }
+
+  getBacktestBars(symbol: string, rawTf: string = 'M1'): {
+    symbol: string;
+    source: QuoteSource;
+    bars: LiveBar[];
+  } | null {
+    const store = this.findPreferredHistoryStoreCI(symbol);
+    if (!store) return null;
+    const tf = (LIVE_TIMEFRAMES.includes(rawTf.toUpperCase() as LiveTimeframe) ? rawTf.toUpperCase() : 'M1') as LiveTimeframe;
+    const bars = this.buildBackfilledBars(store, tf);
+    if (bars.length === 0) return null;
+    return { symbol: store.quote.symbol, source: store.quote.source, bars };
+  }
+
+  getBacktestBounds(symbol: string, rawTf: string = 'M1'): {
+    symbol: string;
+    source: QuoteSource;
+    dateFrom: string;
+    dateTo: string;
+    candleCount: number;
+  } | null {
+    const res = this.getBacktestBars(symbol, rawTf);
+    if (!res || res.bars.length === 0) return null;
+    return {
+      symbol: res.symbol,
+      source: res.source,
+      dateFrom: new Date(res.bars[0].time * 1000).toISOString(),
+      dateTo: new Date(res.bars[res.bars.length - 1].time * 1000).toISOString(),
+      candleCount: res.bars.length,
+    };
+  }
+
   getReplayData(symbol: string, rawTf: string = 'M1'): {
     found: boolean;
     summary: LiveHistorySummary | null;
@@ -1612,22 +1712,16 @@ class LiveQuoteHub extends EventEmitter {
     ticks: RecordedLiveTick[];
   } {
     const tf = (LIVE_TIMEFRAMES.includes(rawTf.toUpperCase() as LiveTimeframe) ? rawTf.toUpperCase() : 'M1') as LiveTimeframe;
-    const clean = symbol.trim().toLowerCase();
-    let store: SymbolStore | undefined;
-    for (const s of this.symbols.values()) {
-      if (s.quote.symbol.toLowerCase() === clean) {
-        store = s;
-        break;
-      }
-    }
+    const store = this.findPreferredHistoryStoreCI(symbol);
     if (!store) {
       return { found: false, summary: null, timeframe: tf, bars: [], ticks: [] };
     }
+    const mergedBars = this.buildBackfilledBars(store, tf);
     return {
       found: true,
       summary: this.buildHistorySummary(store, Date.now()),
       timeframe: tf,
-      bars: store.bars[tf].map((b) => ({ ...b })),
+      bars: mergedBars,
       ticks: store.tickLog.slice(-MAX_RECORDED_TICKS),
     };
   }

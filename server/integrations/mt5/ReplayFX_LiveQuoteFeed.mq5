@@ -15,21 +15,21 @@ input string InpSymbols          = "";                           // Kosong = pai
 input int    InpIntervalMs       = 100;                          // Timer push interval (ms, min 50)
 input int    InpSeedBars         = 1500;                         // Jumlah candle awal cepat per timeframe
 input int    InpDeepChunkBars    = 2000;                         // Ukuran batch download riwayat dalam (bars)
-input int    InpDeepM1Bars       = 250000;                       // Target maks riwayat M1 (mentok broker)
-input int    InpDeepM5Bars       = 100000;                       // Target maks riwayat M5
-input int    InpDeepM15Bars      = 50000;                        // Target maks riwayat M15
-input int    InpDeepM30Bars      = 30000;                        // Target maks riwayat M30
-input int    InpDeepH1Bars       = 20000;                        // Target maks riwayat H1
-input int    InpDeepH4Bars       = 10000;                        // Target maks riwayat H4
-input int    InpDeepD1Bars       = 5000;                         // Target maks riwayat D1
-input int    InpDeepTickDays     = 7;                            // Default rentang hari tick historis (CopyTicksRange)
-input int    InpDeepTickChunk    = 1500;                         // Ukuran batch POST tick historis
-input int    InpDeepTickMax      = 250000;                       // Batas maks tick per tarikan agar terminal ringan
+input int    InpDeepM1Bars       = 0;                            // Target maks M1 (0 = tanpa batas / mentok broker)
+input int    InpDeepM5Bars       = 0;                            // Target maks M5 (0 = tanpa batas / mentok broker)
+input int    InpDeepM15Bars      = 0;                            // Target maks M15 (0 = tanpa batas / mentok broker)
+input int    InpDeepM30Bars      = 0;                            // Target maks M30 (0 = tanpa batas / mentok broker)
+input int    InpDeepH1Bars       = 0;                            // Target maks H1 (0 = tanpa batas / mentok broker)
+input int    InpDeepH4Bars       = 0;                            // Target maks H4 (0 = tanpa batas / mentok broker)
+input int    InpDeepD1Bars       = 0;                            // Target maks D1 (0 = tanpa batas / mentok broker)
+input int    InpDeepTickDays     = 0;                            // Default rentang hari tick (0 = semua arsip broker)
+input int    InpDeepTickChunk    = 2000;                         // Ukuran batch POST tick historis
+input int    InpDeepTickMax      = 0;                            // Batas maks tick per tarikan (0 = tanpa batas)
 input int    InpHeartbeatMs      = 2000;                         // Heartbeat walau harga belum berubah (ms)
 input int    InpSpecRefreshMs    = 15000;                        // Refresh spec statis simbol (ms)
 input int    InpValRefreshMs     = 2000;                         // Refresh tickValue/margin dinamis (ms)
 input int    InpCatalogChunkSize = 60;                           // Jumlah simbol per batch POST catalog
-input int    InpMaxActiveSymbols = 10;                           // Maks pair aktif di-stream serentak
+input int    InpMaxActiveSymbols = 50;                           // Maks pair aktif di-stream serentak
 
 string   g_symbols[];
 double   g_lastBid[];
@@ -431,14 +431,16 @@ ENUM_TIMEFRAMES ParseTfLabel(string tfLabel)
 
 int GetDeepTargetForTf(string tfLabel)
 {
-   if(tfLabel == "M1")  return MathMax(1000, InpDeepM1Bars);
-   if(tfLabel == "M5")  return MathMax(1000, InpDeepM5Bars);
-   if(tfLabel == "M15") return MathMax(1000, InpDeepM15Bars);
-   if(tfLabel == "M30") return MathMax(1000, InpDeepM30Bars);
-   if(tfLabel == "H1")  return MathMax(1000, InpDeepH1Bars);
-   if(tfLabel == "H4")  return MathMax(500, InpDeepH4Bars);
-   if(tfLabel == "D1")  return MathMax(200, InpDeepD1Bars);
-   return MathMax(1000, InpSeedBars);
+   int raw = 0;
+   if(tfLabel == "M1")       raw = InpDeepM1Bars;
+   else if(tfLabel == "M5")  raw = InpDeepM5Bars;
+   else if(tfLabel == "M15") raw = InpDeepM15Bars;
+   else if(tfLabel == "M30") raw = InpDeepM30Bars;
+   else if(tfLabel == "H1")  raw = InpDeepH1Bars;
+   else if(tfLabel == "H4")  raw = InpDeepH4Bars;
+   else if(tfLabel == "D1")  raw = InpDeepD1Bars;
+   else                      return MathMax(1000, InpSeedBars);
+   return (raw <= 0) ? 2000000000 : MathMax(200, raw);
 }
 
 void EnqueueDeepSeed(string sym, string tfLabel)
@@ -527,9 +529,10 @@ void EnqueueDeepTicks(string sym, int days)
    StringTrimLeft(sym);
    StringTrimRight(sym);
    if(StringLen(sym) == 0) return;
-   int targetDays = MathMax(1, MathMin(365, days > 0 ? days : InpDeepTickDays));
+   int targetDays = (days >= 0) ? days : InpDeepTickDays;
+   if(targetDays < 0) targetDays = 0;
    long nowSrvMsc = (long)TimeCurrent() * 1000 + 60000;
-   long fromSrvMsc = nowSrvMsc - (long)targetDays * 86400 * 1000;
+   long fromSrvMsc = (targetDays <= 0) ? 0 : (nowSrvMsc - (long)targetDays * 86400 * 1000);
 
    int qLen = ArraySize(g_tickSym);
    for(int i = 0; i < qLen; i++)
@@ -581,7 +584,7 @@ void EnqueueDeepTicksFromCsv(string csv)
       {
          string s = StringSubstr(pair, 0, colon);
          int d = (int)StringToInteger(StringSubstr(pair, colon + 1));
-         EnqueueDeepTicks(s, d > 0 ? d : InpDeepTickDays);
+         EnqueueDeepTicks(s, d >= 0 ? d : InpDeepTickDays);
       }
       else if(StringLen(pair) > 0)
       {
@@ -638,8 +641,10 @@ void ProcessOneDeepTickChunk(ulong nowMs)
       int digits = g_digits[idx];
       double pointSize = g_pointSize[idx];
       double contractSize = g_contractSize[idx];
-      int maxChunk = MathMax(250, MathMin(3000, InpDeepTickChunk));
-      int maxTotal = MathMax(5000, InpDeepTickMax);
+      int maxChunk = MathMax(250, MathMin(5000, InpDeepTickChunk));
+      bool unlimitedTicks = (InpDeepTickMax <= 0);
+      bool unlimitedDays = (g_tickDays[i] <= 0);
+      int emptyStop = unlimitedDays ? 240 : 72;
 
       MqlTick ticks[];
       ResetLastError();
@@ -666,7 +671,7 @@ void ProcessOneDeepTickChunk(ulong nowMs)
       if(copied == 0)
       {
          g_tickEmptyWindows[i]++;
-         bool reachedEnd = (winFrom <= g_tickFromMsc[i]) || (g_tickEmptyWindows[i] >= 48); // allow weekends (~48h)
+         bool reachedEnd = (winFrom <= g_tickFromMsc[i]) || (g_tickEmptyWindows[i] >= emptyStop); // allow long holiday gaps when pulling full archive
          if(reachedEnd)
          {
             string doneJson = "{\"symbol\":\"" + JsonEscape(sym) + "\",\"targetDays\":" + IntegerToString(g_tickDays[i]) + ",\"done\":true,\"ticks\":[]}";
@@ -684,10 +689,10 @@ void ProcessOneDeepTickChunk(ulong nowMs)
       }
 
       g_tickEmptyWindows[i] = 0;
-      // Stride if a single busy hour exceeds maxChunk so we keep fast uniform Bid/Ask coverage without overloading HTTP
-      int step = (copied > maxChunk) ? (int)MathCeil((double)copied / (double)maxChunk) : 1;
-      int remaining = MathMax(0, maxTotal - g_tickLoaded[i]);
+      // Preserve 100% real Bid/Ask ticks (no striding/dropping): resume cursor strictly before oldestSentMsc when hour exceeds batch size
+      int remaining = unlimitedTicks ? maxChunk : MathMax(0, InpDeepTickMax - g_tickLoaded[i]);
       int sentCount = 0;
+      long oldestSentMsc = 0;
       string json = "{\"symbol\":\"" + JsonEscape(sym) + "\""
                   + ",\"digits\":" + IntegerToString(digits)
                   + ",\"pointSize\":" + DoubleToString(pointSize, 8)
@@ -695,21 +700,29 @@ void ProcessOneDeepTickChunk(ulong nowMs)
                   + ",\"targetDays\":" + IntegerToString(g_tickDays[i]);
 
       string arr = "";
-      for(int k = copied - 1; k >= 0 && sentCount < maxChunk && sentCount < remaining; k -= step)
+      int k = copied - 1;
+      for(; k >= 0 && sentCount < maxChunk && sentCount < remaining; k--)
       {
          if(ticks[k].bid <= 0.0 || ticks[k].ask <= 0.0) continue;
-         long utcMs = (long)ticks[k].time_msc - serverOffsetMs;
+         long tMsc = (long)ticks[k].time_msc;
+         long utcMs = tMsc - serverOffsetMs;
          long spreadPts = (pointSize > 0) ? (long)MathRound((ticks[k].ask - ticks[k].bid) / pointSize) : 0;
          if(sentCount > 0) arr += ",";
          arr += "{\"timeMs\":" + IntegerToString(utcMs)
               + ",\"bid\":" + DoubleToString(ticks[k].bid, digits)
               + ",\"ask\":" + DoubleToString(ticks[k].ask, digits)
               + ",\"spreadPoints\":" + IntegerToString(spreadPts) + "}";
+         oldestSentMsc = tMsc;
          sentCount++;
       }
 
       g_tickLoaded[i] += sentCount;
-      bool isDone = (winFrom <= g_tickFromMsc[i]) || (g_tickLoaded[i] >= maxTotal);
+      bool exhaustedHour = (k < 0);
+      bool hitMaxTicks = (!unlimitedTicks && g_tickLoaded[i] >= InpDeepTickMax);
+      bool isDone = (exhaustedHour && winFrom <= g_tickFromMsc[i]) || hitMaxTicks;
+      long nextToMsc = exhaustedHour
+         ? (winFrom - 1)
+         : ((oldestSentMsc > 0 && oldestSentMsc < winTo) ? (oldestSentMsc - 1) : (winTo - 1));
       json += ",\"done\":" + (isDone ? "true" : "false") + ",\"ticks\":[" + arr + "]}";
 
       ulong rtt = 0; string resp = "";
@@ -723,7 +736,7 @@ void ProcessOneDeepTickChunk(ulong nowMs)
          }
          else
          {
-            g_tickToMsc[i] = winFrom - 1;
+            g_tickToMsc[i] = nextToMsc;
             g_tickNextMs[i] = nowMs + 180;
          }
       }
@@ -784,7 +797,7 @@ bool PostDeepBarsChunk(int idx, ENUM_TIMEFRAMES tf, string tfLabel, int offset, 
                + ",\"currencyProfit\":\"" + JsonEscape(currProfit) + "\""
                + ",\"deep\":true"
                + ",\"done\":" + (isDoneOut ? "true" : "false")
-               + ",\"targetBars\":" + IntegerToString(targetBars)
+               + ",\"targetBars\":" + IntegerToString((targetBars >= 2000000000 && brokerTotal > 0) ? brokerTotal : targetBars)
                + ",\"brokerTotalBars\":" + IntegerToString(MathMax(0, brokerTotal))
                + ",\"bars\":[";
 
@@ -833,7 +846,7 @@ void ProcessOneDeepSeedChunk(ulong nowMs)
       }
 
       long offsetSec = GetServerToUtcOffsetSec(false);
-      int chunk = MathMax(250, MathMin(2000, InpDeepChunkBars));
+      int chunk = MathMax(250, MathMin(5000, InpDeepChunkBars));
       int remaining = MathMax(1, g_deepTarget[i] - g_deepOffset[i]);
       int reqCount = MathMin(chunk, remaining);
 

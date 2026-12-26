@@ -99,6 +99,7 @@ server/data/live-history/
 *.bars.csv
 *.bars.json
 *.ticks.jsonl
+server/data/mt5-trade-audit.jsonl
 .agents/
 .venv/
 __pycache__/

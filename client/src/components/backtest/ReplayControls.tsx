@@ -1,4 +1,5 @@
 import React from 'react';
+import { motion } from 'framer-motion';
 import {
   Play,
   Pause,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { SymbolPicker, SymbolOption } from './SymbolPicker';
+import { MICRO_SPRING } from '../../utils/motionPresets';
 
 export type ReplaySpeed = 1 | 2 | 5 | 10 | 25;
 export type ReplayPlaybackStyle = 'tick' | 'bar';
@@ -111,11 +113,11 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
   const TFS: ChartTimeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 
   return (
-    <div className="replay-controls-bar bg-white border-2 border-[#121212] px-3 py-1.5 select-none w-full min-w-0 max-w-full text-[#121212] shadow-[3px_3px_0px_0px_#121212]">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="replay-controls-bar bg-white border-2 border-[#121212] px-2.5 py-1.5 select-none w-full min-w-0 max-w-full text-[#121212] shadow-[3px_3px_0px_0px_#121212]">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
 
         {/* Left: Asset + Timeframe */}
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-1.5 shrink-0">
           {onBack && (
             <button
               onClick={onBack}
@@ -133,25 +135,34 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
           />
 
           <div className="flex items-center gap-0.5 bg-[#F0F0F0] p-0.5 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
-            {TFS.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                disabled={loading}
-                onClick={() => onTimeframeChange?.(tf)}
-                className={`px-2 py-0.5 text-xs font-mono font-bold transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                  timeframe === tf
-                    ? 'bg-[#121212] text-white shadow-[1px_1px_0px_0px_#121212]'
-                    : 'text-[#121212] hover:bg-white'
-                }`}
-              >
-                {tf}
-              </button>
-            ))}
+            {TFS.map((tf) => {
+              const active = timeframe === tf;
+              return (
+                <button
+                  key={tf}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => onTimeframeChange?.(tf)}
+                  className={`relative px-2 py-0.5 text-xs font-mono font-bold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                    active ? 'text-white' : 'text-[#121212] hover:bg-white'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="bt-tf-active-bg"
+                      transition={MICRO_SPRING}
+                      className="absolute inset-0 bg-[#121212] shadow-[1px_1px_0px_0px_#121212]"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="relative z-10">{tf}</span>
+                </button>
+              );
+            })}
           </div>
 
           {appMode === 'analysis' && (
-            <span className="text-[11px] font-black font-mono uppercase px-2 py-0.5 bg-[#E7F9F0] text-[#059669] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
+            <span className="hidden 2xl:inline-flex text-[11px] font-black font-mono uppercase px-2 py-0.5 bg-[#E7F9F0] text-[#059669] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
               Analysis Mode
             </span>
           )}
@@ -161,7 +172,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             </span>
           )}
           {appMode === 'replay' && (
-            <span className="text-[11px] font-black font-mono uppercase px-2 py-0.5 bg-[#EBF2FF] text-[#1040C0] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
+            <span className="hidden 2xl:inline-flex text-[11px] font-black font-mono uppercase px-2 py-0.5 bg-[#EBF2FF] text-[#1040C0] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
               Chart Replay
             </span>
           )}
@@ -170,11 +181,11 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
 
         {/* Center: Mode Controls */}
         {appMode === 'analysis' && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               onClick={onOpenJumpDialog}
               title="Jump ke Tanggal"
-              className="flex items-center gap-1.5 px-3 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase tracking-wider transition-all cursor-pointer"
+              className="flex items-center gap-1 px-2.5 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap"
             >
               <Calendar className="w-3.5 h-3.5 text-[#1040C0]" />
               <span className="hidden sm:inline">Jump</span>
@@ -182,7 +193,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             <button
               onClick={onRandomStart}
               title="Random Start"
-              className="flex items-center gap-1.5 px-3 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase tracking-wider transition-all cursor-pointer"
+              className="flex items-center gap-1 px-2.5 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap"
             >
               <Dices className="w-3.5 h-3.5 text-[#D97706]" />
               <span className="hidden sm:inline">Random</span>
@@ -190,7 +201,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             <button
               onClick={onActivateBarReplay}
               title="Aktifkan Chart Replay"
-              className="flex items-center gap-1.5 px-3.5 h-8 bg-[#1040C0] hover:bg-[#0D3399] text-white border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase tracking-wider transition-all cursor-pointer"
+              className="flex items-center gap-1 px-2.5 h-8 bg-[#1040C0] hover:bg-[#0D3399] text-white border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap"
             >
               <Video className="w-3.5 h-3.5 stroke-[2.5]" />
               <span>Chart Replay</span>
@@ -218,18 +229,18 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
         )}
 
         {appMode === 'replay' && (
-          <div className="flex items-center justify-center gap-1.5">
-            <div className="flex items-center gap-1.5 text-[#121212] text-xs font-mono bg-[#F0F0F0] px-2.5 py-1 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] mr-1">
-              <Clock className="w-3.5 h-3.5 text-[#1040C0]" />
-              <span className="font-bold">{replayTime ? format(replayTime, 'yyyy-MM-dd HH:mm') : '--:--'}</span>
-              <span className="text-[#717182] text-[10px] font-bold">#{candleCount}</span>
+          <div className="flex items-center justify-center gap-1 shrink-0">
+            <div className="flex items-center gap-1 text-[#121212] text-[11px] font-mono bg-[#F0F0F0] px-2 py-1 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
+              <Clock className="w-3 h-3 text-[#1040C0] shrink-0" />
+              <span className="font-bold whitespace-nowrap">{replayTime ? format(replayTime, 'yyyy-MM-dd HH:mm') : '--:--'}</span>
+              <span className="text-[#717182] text-[10px] font-bold hidden 2xl:inline">#{candleCount}</span>
             </div>
 
             <button
               onClick={onStepBack}
               disabled={loading || candleCount <= 1}
               title="Mundur 1 Candle (Left)"
-              className="flex items-center justify-center w-8 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] disabled:opacity-30 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
+              className="flex items-center justify-center w-7 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] disabled:opacity-30 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
             >
               <ChevronLeft className="w-4 h-4 stroke-[2.5]" />
             </button>
@@ -238,7 +249,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
               onClick={onPlayToggle}
               disabled={loading}
               title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-              className={`flex items-center justify-center gap-1.5 px-3.5 h-8 font-black text-xs uppercase tracking-wider border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer ${
+              className={`flex items-center justify-center gap-1 px-2.5 h-8 font-black text-[11px] uppercase tracking-wider border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer ${
                 isPlaying
                   ? 'bg-[#F59E0B] hover:bg-[#D97706] text-[#121212]'
                   : 'bg-[#059669] hover:bg-[#047857] text-white'
@@ -247,12 +258,12 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
               {isPlaying ? (
                 <>
                   <Pause className="w-3.5 h-3.5 fill-current stroke-[2.5]" />
-                  <span>Pause</span>
+                  <span className="hidden 2xl:inline">Pause</span>
                 </>
               ) : (
                 <>
                   <Play className="w-3.5 h-3.5 fill-current stroke-[2.5]" />
-                  <span>Play</span>
+                  <span className="hidden 2xl:inline">Play</span>
                 </>
               )}
             </button>
@@ -261,7 +272,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
               onClick={onStepForward}
               disabled={loading}
               title="Maju 1 Candle (Right)"
-              className="flex items-center justify-center w-8 h-8 bg-[#1040C0] hover:bg-[#0D3399] text-white disabled:opacity-30 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
+              className="flex items-center justify-center w-7 h-8 bg-[#1040C0] hover:bg-[#0D3399] text-white disabled:opacity-30 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
             >
               <ChevronRight className="w-4 h-4 stroke-[2.5]" />
             </button>
@@ -270,60 +281,77 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
               onClick={onReset}
               disabled={loading}
               title="Reset ke Titik Awal"
-              className="flex items-center justify-center w-8 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
+              className="flex items-center justify-center w-7 h-8 bg-white hover:bg-[#FFFDEB] text-[#121212] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5 stroke-[2.5]" />
             </button>
 
             {onPlaybackStyleChange && (
-              <div className="flex items-center gap-0.5 ml-1 bg-[#F0F0F0] p-0.5 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]" title="Mode gerak candle: TICK halus seperti live MT5 atau BAR cepat seperti TradingView">
-                {(['tick', 'bar'] as ReplayPlaybackStyle[]).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => onPlaybackStyleChange(st)}
-                    className={`px-2 py-0.5 text-[10px] font-mono font-black uppercase transition-all cursor-pointer ${
-                      playbackStyle === st
-                        ? st === 'tick'
-                          ? 'bg-[#059669] text-white'
-                          : 'bg-[#1040C0] text-white'
-                        : 'text-[#121212] hover:bg-white'
-                    }`}
-                  >
-                    {st}
-                  </button>
-                ))}
+              <div className="flex items-center gap-0.5 bg-[#F0F0F0] p-0.5 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]" title="Mode gerak candle: TICK halus seperti live MT5 atau BAR cepat seperti TradingView">
+                {(['tick', 'bar'] as ReplayPlaybackStyle[]).map((st) => {
+                  const active = playbackStyle === st;
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => onPlaybackStyleChange(st)}
+                      className={`relative px-1.5 py-0.5 text-[10px] font-mono font-black uppercase transition-colors cursor-pointer ${
+                        active ? 'text-white' : 'text-[#121212] hover:bg-white'
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="bt-style-active-bg"
+                          transition={MICRO_SPRING}
+                          className={`absolute inset-0 ${st === 'tick' ? 'bg-[#059669]' : 'bg-[#1040C0]'}`}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="relative z-10">{st}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
-            <div className="flex items-center gap-0.5 ml-1 bg-[#F0F0F0] p-0.5 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
-              {([1, 2, 5, 10, 25] as ReplaySpeed[]).map((s) => (
-                <button
-                  key={s}
-                  onClick={() => onSpeedChange(s)}
-                  className={`px-2 py-0.5 text-xs font-mono font-bold transition-all cursor-pointer ${
-                    speed === s
-                      ? 'bg-[#121212] text-white shadow-[1px_1px_0px_0px_#121212]'
-                      : 'text-[#121212] hover:bg-white'
-                  }`}
-                >
-                  {s}x
-                </button>
-              ))}
+            <div className="flex items-center gap-0.5 bg-[#F0F0F0] p-0.5 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212]">
+              {([1, 2, 5, 10, 25] as ReplaySpeed[]).map((s) => {
+                const active = speed === s;
+                return (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => onSpeedChange(s)}
+                    className={`relative px-1.5 py-0.5 text-[11px] font-mono font-bold transition-colors cursor-pointer ${
+                      active ? 'text-white' : 'text-[#121212] hover:bg-white'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="bt-speed-active-bg"
+                        transition={MICRO_SPRING}
+                        className="absolute inset-0 bg-[#121212]"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="relative z-10">{s}x</span>
+                  </button>
+                );
+              })}
             </div>
 
             {onToggleFollowReplay && (
               <button
                 onClick={onToggleFollowReplay}
                 title={followReplay ? 'Follow Replay: ON' : 'Follow Replay: OFF'}
-                className={`flex items-center gap-1 px-2.5 h-8 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all ml-1 cursor-pointer ${
+                className={`flex items-center gap-1 px-2 h-8 border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer ${
                   followReplay
                     ? 'bg-[#EBF2FF] text-[#1040C0]'
                     : 'bg-white text-[#717182] hover:text-[#121212] hover:bg-[#FFFDEB]'
                 }`}
               >
                 <LocateFixed className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span className="hidden sm:inline">Follow</span>
+                <span className="hidden 2xl:inline">Follow</span>
               </button>
             )}
 
@@ -331,43 +359,43 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
               <button
                 onClick={onJumpToCurrent}
                 title="Jump to Current Candle (J)"
-                className="flex items-center gap-1 px-2.5 h-8 bg-[#FEF3C7] text-[#D97706] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all animate-pulse cursor-pointer"
+                className="flex items-center gap-1 px-2 h-8 bg-[#FEF3C7] text-[#D97706] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all animate-pulse cursor-pointer"
               >
                 <Navigation className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span className="hidden sm:inline">Live</span>
+                <span className="hidden 2xl:inline">Live</span>
               </button>
             )}
           </div>
         )}
 
         {/* Right: Utility buttons */}
-        <div className="flex items-center gap-1.5 justify-end">
+        <div className="flex items-center gap-1 justify-end shrink-0">
           {onToggleMartingale && (
             <button
               onClick={onToggleMartingale}
               title={isMartingaleOpen ? 'Tutup Martingale Simulator' : 'Buka Martingale Simulator (MT5 IDC)'}
-              className={`flex items-center gap-1.5 px-2.5 h-8 border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2 h-8 border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer ${
                 isMartingaleOpen
                   ? 'bg-[#089981] text-white'
                   : 'bg-white text-[#121212] hover:bg-[#E7F9F0]'
               }`}
             >
               <Layers className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span className="hidden sm:inline">Martingale</span>
+              <span className="hidden 2xl:inline">Martingale</span>
             </button>
           )}
           {onToggleAiCopilot && (
             <button
               onClick={onToggleAiCopilot}
               title={isAiCopilotOpen ? 'Sembunyikan AI Copilot' : 'Tampilkan AI Copilot'}
-              className={`flex items-center gap-1.5 px-2.5 h-8 border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer ${
+              className={`flex items-center gap-1 px-2 h-8 border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer ${
                 isAiCopilotOpen
                   ? 'bg-[#FFD000] text-[#121212]'
                   : 'bg-white text-[#121212] hover:bg-[#FFFDEB]'
               }`}
             >
               <Sparkles className="w-3.5 h-3.5 stroke-[2.5] text-[#1040C0]" />
-              <span className="hidden sm:inline">AI Copilot</span>
+              <span className="hidden 2xl:inline">AI Copilot</span>
               <span className="w-2 h-2 rounded-full bg-[#10B981] animate-pulse" />
             </button>
           )}
@@ -377,20 +405,20 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
               onClick={onOpenDashboard}
               disabled={isSyncingDashboard}
               title="Sinkronkan & Buka di Dashboard"
-              className="flex items-center gap-1 px-2.5 h-8 bg-[#EBF2FF] hover:bg-[#D6E4FF] text-[#1040C0] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all disabled:opacity-50 cursor-pointer"
+              className="flex items-center gap-1 px-2 h-8 bg-[#EBF2FF] hover:bg-[#D6E4FF] text-[#1040C0] border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all disabled:opacity-50 cursor-pointer"
             >
               <LayoutDashboard className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span className="hidden md:inline">{isSyncingDashboard ? 'Syncing...' : 'Dashboard'}</span>
+              <span className="hidden 2xl:inline">{isSyncingDashboard ? 'Syncing...' : 'Dashboard'}</span>
             </button>
           )}
           {appMode === 'replay' && (
             <button
               onClick={onExitReplay}
               title="Keluar dari Chart Replay"
-              className="flex items-center gap-1.5 px-2.5 h-8 bg-[#FDECEC] hover:bg-[#DC2626] text-[#DC2626] hover:text-white border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer"
+              className="flex items-center gap-1 px-2 h-8 bg-[#FDECEC] hover:bg-[#DC2626] text-[#DC2626] hover:text-white border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase transition-all cursor-pointer"
             >
               <X className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span className="hidden sm:inline">Exit</span>
+              <span className="hidden 2xl:inline">Exit</span>
             </button>
           )}
           <button

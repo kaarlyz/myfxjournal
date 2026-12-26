@@ -24,7 +24,7 @@ export default function LanguageSwitcher({ compact = false }: LanguageSwitcherPr
     return (
       <button
         onClick={toggle}
-        className="flex items-center gap-1.5 px-2 py-1.5 w-full text-left hover:bg-slate-100 transition-colors border border-slate-200 bg-slate-50"
+        className="flex items-center gap-1.5 px-2 py-1 shrink-0 text-left hover:bg-slate-100 transition-colors border border-slate-200 bg-slate-50 cursor-pointer"
         style={{ fontFamily: 'Outfit, sans-serif', fontSize: '10px', fontWeight: 800, letterSpacing: '0.1em' }}
         aria-label={`Switch language to ${current === 'id' ? 'English' : 'Indonesia'}`}
         title={`Switch to ${current === 'id' ? 'English' : 'Indonesia'}`}
@@ -32,7 +32,7 @@ export default function LanguageSwitcher({ compact = false }: LanguageSwitcherPr
         <Globe className="w-3 h-3 flex-shrink-0" style={{ color: '#717182' }} aria-hidden="true" />
         <span style={{ color: '#717182' }}>LANG</span>
         <span
-          className="ml-auto font-black"
+          className="font-black"
           style={{ color: '#121212' }}
         >
           {current.toUpperCase()}

@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { prisma } from '../prisma';
 import { csvProvider } from '../integrations/mt5-sync/csvProvider';
 import * as parquetProvider from '../integrations/mt5-sync/parquetDataProvider';
+import { liveQuoteHub } from '../services/liveQuoteHub';
 import {
   advanceReplay,
   stepBackReplay,
@@ -35,6 +36,93 @@ interface SymbolCatalogEntry {
   candleCount: number;
   dateFrom?: string | null;
   dateTo?: string | null;
+}
+
+function countMt5TailAfter(symbol: string, targetTF: string, minTimeIso?: string | null): number {
+  const live = liveQuoteHub.getBacktestBars(symbol, targetTF);
+  if (!live || live.bars.length === 0) return 0;
+  if (!minTimeIso) return live.bars.length;
+  const minMs = new Date(minTimeIso).getTime();
+  if (!Number.isFinite(minMs)) return live.bars.length;
+  let tail = 0;
+  for (let i = live.bars.length - 1; i >= 0; i--) {
+    if (live.bars[i].time * 1000 > minMs) tail++;
+    else break;
+  }
+  return tail;
+}
+
+function queryLiveHistoryWindow(
+  symbol: string,
+  targetTF: string,
+  opts: {
+    limit: number;
+    beforeTime?: Date | null;
+    afterTime?: Date | null;
+    minTimeExclusive?: Date | null;
+    fromTime?: Date | null;
+    replayTime?: Date | null;
+  },
+): BacktestCandle[] {
+  const live = liveQuoteHub.getBacktestBars(symbol, targetTF);
+  if (!live || live.bars.length === 0) return [];
+  const beforeMs = opts.beforeTime ? opts.beforeTime.getTime() : null;
+  const afterMs = opts.afterTime ? opts.afterTime.getTime() : null;
+  const minExclMs = opts.minTimeExclusive ? opts.minTimeExclusive.getTime() : null;
+  const fromMs = opts.fromTime && !isNaN(opts.fromTime.getTime()) ? opts.fromTime.getTime() : null;
+  const replayMs = opts.replayTime ? opts.replayTime.getTime() : null;
+
+  const filtered = live.bars.filter((b) => {
+    const ms = b.time * 1000;
+    if (afterMs !== null && ms <= afterMs) return false;
+    if (minExclMs !== null && ms <= minExclMs) return false;
+    if (beforeMs !== null && ms >= beforeMs) return false;
+    if (replayMs !== null && ms > replayMs) return false;
+    if (fromMs !== null && ms < fromMs) return false;
+    return true;
+  });
+
+  // Only flip slice direction when explicitly scrolling forward (opts.afterTime).
+  // Seam exclusion (minTimeExclusive) must NOT flip backward/replayTime windowing to slice(0, limit)!
+  const sliced = afterMs !== null ? filtered.slice(0, opts.limit) : filtered.slice(-opts.limit);
+  return sliced.map((b) => ({
+    time: new Date(b.time * 1000),
+    open: b.open,
+    high: b.high,
+    low: b.low,
+    close: b.close,
+    tickVolume: b.volume,
+  }));
+}
+
+function stitchHybridCandles(
+  pqCandles: BacktestCandle[],
+  symbol: string,
+  targetTF: string,
+  opts: {
+    limit: number;
+    beforeTime?: Date | null;
+    afterTime?: Date | null;
+    fromTime?: Date | null;
+    replayTime?: Date | null;
+  },
+): { candles: BacktestCandle[]; stitched: boolean } {
+  if (pqCandles.length === 0) return { candles: [], stitched: false };
+  const lastPqMs = new Date(pqCandles[pqCandles.length - 1].time).getTime();
+  // Only append live MT5 tail bars strictly newer than the last Parquet bar (zero duplication, zero lookahead)
+  // Keep opts.afterTime separate from minTimeExclusive so backward/replayTime jumps still take the latest tail bars!
+  const liveTail = queryLiveHistoryWindow(symbol, targetTF, {
+    limit: opts.limit,
+    afterTime: opts.afterTime ?? null,
+    minTimeExclusive: new Date(lastPqMs),
+    beforeTime: opts.beforeTime ?? null,
+    fromTime: opts.fromTime ?? null,
+    replayTime: opts.replayTime ?? null,
+  });
+  if (liveTail.length === 0) return { candles: pqCandles, stitched: false };
+  const combined = [...pqCandles, ...liveTail];
+  const finalCandles = opts.afterTime ? combined.slice(0, opts.limit) : combined.slice(-opts.limit);
+  return { candles: finalCandles, stitched: true };
 }
 
 interface CachedSymbols {
@@ -159,6 +247,49 @@ router.get('/symbols', async (req: Request, res: Response) => {
             dateFrom,
             dateTo,
           });
+        }
+
+        // 4. MT5 Live History (upgrade matching Parquet archive entries to HYBRID seamlessly!)
+        try {
+          const liveItems = liveQuoteHub.listHistory().items.filter((i) => i.source === 'mt5');
+          for (const li of liveItems) {
+            const m1 = li.barsByTf?.M1;
+            const m5 = li.barsByTf?.M5;
+            const primaryFirst = m1?.firstTime ?? m5?.firstTime ?? null;
+            const primaryLast = m1?.lastTime ?? m5?.lastTime ?? null;
+            if (!primaryFirst || !primaryLast) continue;
+            const mt5FromIso = new Date(primaryFirst * 1000).toISOString();
+            const mt5ToIso = new Date(primaryLast * 1000).toISOString();
+            const mt5Count = m1?.count ?? m5?.count ?? 0;
+
+            const existingEntry = Array.from(map.values()).find(
+              (entry) => entry.symbol.toUpperCase() === li.symbol.toUpperCase() && entry.provider === 'PARQUET',
+            );
+            if (existingEntry) {
+              const oldKey = `${existingEntry.symbol}_PARQUET`;
+              const minFrom = existingEntry.dateFrom && existingEntry.dateFrom < mt5FromIso ? existingEntry.dateFrom : mt5FromIso;
+              const maxTo = existingEntry.dateTo && existingEntry.dateTo > mt5ToIso ? existingEntry.dateTo : mt5ToIso;
+              map.delete(oldKey);
+              map.set(`${existingEntry.symbol}_HYBRID`, {
+                symbol: existingEntry.symbol,
+                provider: 'HYBRID',
+                candleCount: existingEntry.candleCount + countMt5TailAfter(li.symbol, m1 ? 'M1' : 'M5', existingEntry.dateTo),
+                dateFrom: minFrom,
+                dateTo: maxTo,
+              });
+            } else {
+              const key = `${li.symbol}_MT5_LIVE`;
+              map.set(key, {
+                symbol: li.symbol,
+                provider: 'MT5_LIVE',
+                candleCount: mt5Count,
+                dateFrom: mt5FromIso,
+                dateTo: mt5ToIso,
+              });
+            }
+          }
+        } catch {
+          // liveQuoteHub unavailable
         }
 
         const result = Array.from(map.values()).sort((a, b) => b.candleCount - a.candleCount);
@@ -302,30 +433,54 @@ router.get('/candles', async (req: Request, res: Response) => {
     }));
 
     if (m1Candles.length === 0) {
-      // ── Parquet-first: query DuckDB tick daemon for symbol ───────────
-      const pqCandles = await parquetProvider.getCandles({
-        symbol,
-        timeframe: targetTF,
+      const windowOpts = {
         limit,
         beforeTime: beforeTimeStr ? new Date(beforeTimeStr) : null,
         afterTime: afterTimeStr ? new Date(afterTimeStr) : null,
         fromTime: fromStr ? new Date(fromStr) : null,
         replayTime: replayTimeStr ? new Date(replayTimeStr) : null,
+      };
+
+      // ── Parquet-first + Hybrid live MT5 tail stitching ─────────────────────
+      const pqCandles = await parquetProvider.getCandles({
+        symbol,
+        timeframe: targetTF,
+        ...windowOpts,
       });
 
       if (pqCandles.length > 0) {
-        const sma20 = calculateSMA(pqCandles, 20);
-        const sma50 = calculateSMA(pqCandles, 50);
-        const sma200 = calculateSMA(pqCandles, 200);
+        const { candles: mergedCandles, stitched } = stitchHybridCandles(pqCandles, symbol, targetTF, windowOpts);
+        const sma20 = calculateSMA(mergedCandles, 20);
+        const sma50 = calculateSMA(mergedCandles, 50);
+        const sma200 = calculateSMA(mergedCandles, 200);
         const responseData = {
           symbol,
           timeframe: targetTF,
-          provider: 'PARQUET',
-          count: pqCandles.length,
-          candles: pqCandles,
+          provider: stitched ? 'HYBRID' : 'PARQUET',
+          count: mergedCandles.length,
+          candles: mergedCandles,
           indicators: { sma20, sma50, sma200 },
         };
-        candlesResponseCache.set(cacheKey, { timestamp: Date.now(), data: responseData });
+        if (!stitched) {
+          candlesResponseCache.set(cacheKey, { timestamp: Date.now(), data: responseData });
+        }
+        return res.json({ ok: true, data: responseData });
+      }
+
+      // ── Direct MT5 Live History fallback (e.g. USTECc, BTCUSDc, or cursor past Parquet end) ─
+      const liveCandles = queryLiveHistoryWindow(symbol, targetTF, windowOpts);
+      if (liveCandles.length > 0) {
+        const sma20 = calculateSMA(liveCandles, 20);
+        const sma50 = calculateSMA(liveCandles, 50);
+        const sma200 = calculateSMA(liveCandles, 200);
+        const responseData = {
+          symbol,
+          timeframe: targetTF,
+          provider: 'MT5_LIVE',
+          count: liveCandles.length,
+          candles: liveCandles,
+          indicators: { sma20, sma50, sma200 },
+        };
         return res.json({ ok: true, data: responseData });
       }
 
@@ -456,6 +611,10 @@ router.get('/next-candle', async (req: Request, res: Response) => {
         const csvCandles = await csvProvider.getCandles(symbol, 'M1', new Date(afterTime.getTime() + 1), new Date());
         const nextCsvCandle = csvCandles[0];
         if (!nextCsvCandle) {
+          const liveNext = queryLiveHistoryWindow(symbol, targetTF, { limit: 1, afterTime });
+          if (liveNext.length > 0) {
+            return res.json({ ok: true, data: liveNext[0] });
+          }
           return res.json({ ok: true, data: null, message: 'End of available market dataset reached.' });
         }
         return res.json({
@@ -523,6 +682,10 @@ router.get('/next-candle', async (req: Request, res: Response) => {
       const csvCandles = await csvProvider.getCandles(symbol, targetTF, nextBucketStartDate, new Date());
       const nextCsvCandle = csvCandles[0];
       if (!nextCsvCandle) {
+        const liveNext = queryLiveHistoryWindow(symbol, targetTF, { limit: 1, afterTime });
+        if (liveNext.length > 0) {
+          return res.json({ ok: true, data: liveNext[0] });
+        }
         return res.json({ ok: true, data: null, message: 'End of available market dataset reached.' });
       }
       return res.json({
@@ -607,17 +770,34 @@ router.get('/timeline-bounds', async (req: Request, res: Response) => {
     const timeframe = (req.query.timeframe as string) || 'M1';
     const provider = (req.query.provider as string) || 'DUKASCOPY';
 
-    // Parquet is the primary source of truth for symbols with Parquet data
+    // Parquet is the primary source of truth, extended seamlessly by MT5 Live History when available
     try {
       const pqBounds = await parquetProvider.getTimelineBounds(symbol);
+      const liveBounds = liveQuoteHub.getBacktestBounds(symbol, timeframe);
       if (pqBounds && pqBounds.dateFrom) {
+        const dateFrom = liveBounds && liveBounds.dateFrom < pqBounds.dateFrom ? liveBounds.dateFrom : pqBounds.dateFrom;
+        const dateTo = liveBounds && liveBounds.dateTo > pqBounds.dateTo ? liveBounds.dateTo : pqBounds.dateTo;
+        const combinedCount = liveBounds
+          ? pqBounds.totalTicks + countMt5TailAfter(symbol, 'M1', pqBounds.dateTo)
+          : pqBounds.totalTicks;
         return res.json({
           ok: true,
           data: {
-            dateFrom: pqBounds.dateFrom,
-            dateTo: pqBounds.dateTo,
-            candleCount: pqBounds.totalTicks,
-            provider: 'PARQUET',
+            dateFrom,
+            dateTo,
+            candleCount: combinedCount,
+            provider: liveBounds ? 'HYBRID' : 'PARQUET',
+          },
+        });
+      }
+      if (liveBounds) {
+        return res.json({
+          ok: true,
+          data: {
+            dateFrom: liveBounds.dateFrom,
+            dateTo: liveBounds.dateTo,
+            candleCount: liveBounds.candleCount,
+            provider: 'MT5_LIVE',
           },
         });
       }
@@ -692,9 +872,13 @@ router.get('/random-start', async (req: Request, res: Response) => {
 
     try {
       const pqBounds = await parquetProvider.getTimelineBounds(symbol);
+      const liveBounds = liveQuoteHub.getBacktestBounds(symbol, timeframe);
       if (pqBounds && pqBounds.dateFrom && pqBounds.dateTo) {
         minTime = new Date(pqBounds.dateFrom);
-        maxTime = new Date(pqBounds.dateTo);
+        maxTime = new Date(liveBounds && liveBounds.dateTo > pqBounds.dateTo ? liveBounds.dateTo : pqBounds.dateTo);
+      } else if (liveBounds) {
+        minTime = new Date(liveBounds.dateFrom);
+        maxTime = new Date(liveBounds.dateTo);
       }
     } catch {
       // Fallback to SQLite

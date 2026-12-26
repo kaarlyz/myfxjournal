@@ -520,12 +520,7 @@ body {
 }
 
 select.input {
-  appearance: none;
   cursor: pointer;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23121212' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  padding-right: 36px;
 }
 
 .input-label {
@@ -1087,6 +1082,11 @@ textarea:focus-visible {
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
   background: #F0F0F0;
   border-top: 2px solid #121212;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.mobile-terminal-actions::-webkit-scrollbar {
+  display: none;
 }
 
 /* Compact pill for sticky symbol / mode tags on mobile */

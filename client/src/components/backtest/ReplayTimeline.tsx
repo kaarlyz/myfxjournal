@@ -106,7 +106,7 @@ export const ReplayTimeline: React.FC<ReplayTimelineProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        className="relative h-6 flex items-center cursor-pointer touch-none group"
+        className="relative h-5 flex items-center cursor-pointer touch-none group"
       >
         {/* Background track line */}
         <div className="w-full h-2 bg-[#F0F0F0] border-2 border-[#121212] overflow-hidden relative">
@@ -117,27 +117,33 @@ export const ReplayTimeline: React.FC<ReplayTimelineProps> = ({
           />
         </div>
 
-        {/* Milestone Tick Marks */}
-        {milestones.map((m) => {
-          const mPct = ((m.time - minTime) / totalRange) * 100;
-          if (mPct < 0 || mPct > 100) return null;
-          return (
-            <div
-              key={m.label}
-              className="absolute top-0 bottom-0 pointer-events-none flex flex-col items-center justify-end"
-              style={{ left: `${mPct}%` }}
-            >
-              <div className="w-[2px] h-2.5 bg-[#121212] mb-0.5" />
-              <span className="text-[9px] text-[#717182] font-mono font-bold -translate-x-1/2">{m.label}</span>
-            </div>
-          );
-        })}
-
         {/* Draggable Replay Cursor Handle */}
         <div
           className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 bg-[#F59E0B] border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] transition-transform group-hover:scale-125 z-10"
           style={{ left: `${currentPercent}%` }}
         />
+      </div>
+
+      {/* Milestone Tick Marks & Year Labels (separate row below track to avoid overlap) */}
+      <div className="relative h-4 mt-0.5 pointer-events-none select-none">
+        {milestones.map((m) => {
+          const mPct = ((m.time - minTime) / totalRange) * 100;
+          if (mPct < 0 || mPct > 100) return null;
+          const alignClass =
+            mPct < 6 ? 'translate-x-0' : mPct > 94 ? '-translate-x-full' : '-translate-x-1/2';
+          return (
+            <div
+              key={m.label}
+              className="absolute top-0 flex flex-col items-center"
+              style={{ left: `${mPct}%` }}
+            >
+              <div className="w-[1.5px] h-1.5 bg-[#121212]/60" />
+              <span className={`text-[9px] leading-none text-[#717182] font-mono font-bold mt-0.5 whitespace-nowrap ${alignClass}`}>
+                {m.label}
+              </span>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

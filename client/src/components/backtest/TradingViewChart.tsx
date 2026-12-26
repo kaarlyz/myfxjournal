@@ -22,7 +22,7 @@ import {
   saveFibTemplate,
 } from './chartDrawingOverlay';
 import { PolaNVisualData, renderPolaNIndicatorOnCanvas } from './polaNCanvasIndicator';
-import React, { useRef, useEffect, useCallback, useState } from 'react';
+import React, { useRef, useEffect, useCallback, useState, useImperativeHandle } from 'react';
 import {
   createChart,
   CandlestickSeries,
@@ -96,6 +96,13 @@ export interface ChartOverlayLine {
   axisLabelVisible?: boolean;
 }
 
+export interface CandlestickChartHandle {
+  /** Imperative O(1) live/replay candle update without triggering React re-renders of 100k+ bars */
+  updateTailCandle: (candle: ChartCandle) => void;
+  /** Imperative ordered batch update for high-speed replay frames (e.g. 10x / 25x) */
+  updateTailCandles: (candles: ChartCandle[]) => void;
+}
+
 export interface CandlestickChartProps {
   candles: ChartCandle[];
   timeframe?: ChartTimeframe;
@@ -140,6 +147,8 @@ export interface CandlestickChartProps {
   hasOpenPositions?: boolean;
   overlayLines?: ChartOverlayLine[];
   polaNVisual?: PolaNVisualData | null;
+  isMobile?: boolean;
+  isPlaying?: boolean;
 }
 
 // Convert any ISO string / Date / timestamp to Unix seconds integer (UTCTimestamp)
@@ -235,6 +244,7 @@ function drawHandle(
   dashed: boolean,
   badgeX: number,
   plotWidth: number,
+  isMobile: boolean,
 ) {
   ctx.save();
   ctx.strokeStyle = color;
@@ -253,11 +263,11 @@ function drawHandle(
 
   const badgeText = priceText ? `${label} ${priceText}` : label;
   ctx.save();
-  ctx.font = 'bold 9.5px "JetBrains Mono", "Fira Code", monospace';
+  ctx.font = isMobile ? 'bold 11px "JetBrains Mono", "Fira Code", monospace' : 'bold 9.5px "JetBrains Mono", "Fira Code", monospace';
   const textW = ctx.measureText(badgeText).width;
-  const padX = 6;
+  const padX = isMobile ? 8 : 6;
   const badgeW = textW + padX * 2;
-  const badgeH = 17;
+  const badgeH = isMobile ? 20 : 17;
   const bx = Math.max(4, Math.min(plotWidth - badgeW - 4, badgeX));
   const by = y - badgeH / 2;
 
@@ -277,7 +287,7 @@ function drawHandle(
   ctx.restore();
 }
 
-export const CandlestickChart: React.FC<CandlestickChartProps> = ({
+export const CandlestickChart = React.forwardRef<CandlestickChartHandle, CandlestickChartProps>(function CandlestickChart({
   candles,
   timeframe = 'M1',
   symbol = 'XAUUSD',
@@ -312,7 +322,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   onModifyActiveTrade,
   overlayLines = [],
   polaNVisual = null,
-}) => {
+  isMobile = false,
+  isPlaying = false,
+}, ref) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const dragCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -382,6 +394,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   // Dragging state tracking ref
   const activeDragTypeRef = useRef<'ENTRY' | 'SL' | 'TP' | null>(null);
   const prevFollowReplayRef = useRef<boolean>(followReplay);
+  const mobileRef = useRef(isMobile);
+  mobileRef.current = isMobile;
 
   // Drawing interaction refs
   const drawingDraftRef = useRef<OverlayDrawingItem | null>(null);
@@ -457,6 +471,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   onLoadOlderCandlesRef.current = onLoadOlderCandles;
   const onLoadNewerCandlesRef = useRef(onLoadNewerCandles);
   onLoadNewerCandlesRef.current = onLoadNewerCandles;
+  const indicatorsRef = useRef<ChartIndicators>(indicators);
+  indicatorsRef.current = indicators;
+  const rafRedrawRef = useRef<number | null>(null);
   const lastEdgeFetchRef = useRef<number>(0);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const lastDblTriggerRef = useRef<number>(0);
@@ -557,6 +574,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           true,
           10,
           plotW,
+          isMobile,
         );
       }
       if (dragPreview?.lineType === 'TP' && tpY !== null) {
@@ -571,6 +589,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           true,
           10,
           plotW,
+          isMobile,
         );
       }
     }
@@ -666,7 +685,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         ctx, slY,
         'SL', formatPriceDisplay(po.slPrice ?? 0, symbol),
         '#DC2626', '#991B1B', '#991B1B',
-        true, 10, plotW,
+        true, 10, plotW, isMobile,
       );
     }
 
@@ -675,7 +694,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         ctx, tpY,
         'TP', formatPriceDisplay(po.tpPrice ?? 0, symbol),
         '#059669', '#065F46', '#065F46',
-        true, 10, plotW,
+        true, 10, plotW, isMobile,
       );
     }
 
@@ -684,7 +703,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         ctx, entryY,
         'ENTRY', formatPriceDisplay(po.entryPrice, symbol),
         '#0284C7', '#0369A1', '#0369A1',
-        false, 10, plotW,
+        false, 10, plotW, isMobile,
       );
     }
   }, [symbol, buildCoordMapper]);
@@ -699,24 +718,24 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       layout: {
         background: { type: ColorType.Solid, color: '#FAF7EE' },
         textColor: '#1E293B',
-        fontSize: 11,
+        fontSize: mobileRef.current ? 13 : 11,
         fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
       },
       grid: {
-        vertLines: { color: 'rgba(0, 0, 0, 0.05)', style: LineStyle.Solid },
-        horzLines: { color: 'rgba(0, 0, 0, 0.05)', style: LineStyle.Solid },
+        vertLines: { color: mobileRef.current ? 'rgba(0,0,0,0.08)' : 'rgba(0,0,0,0.05)', style: LineStyle.Solid },
+        horzLines: { color: mobileRef.current ? 'rgba(0,0,0,0.08)' : 'rgba(0,0,0,0.05)', style: LineStyle.Solid },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: {
           color: '#94A3B8',
-          width: 1,
+          width: mobileRef.current ? 1 : 1,
           style: LineStyle.Dashed,
           labelBackgroundColor: '#1E293B',
         },
         horzLine: {
           color: '#94A3B8',
-          width: 1,
+          width: mobileRef.current ? 1 : 1,
           style: LineStyle.Dashed,
           labelBackgroundColor: '#1E293B',
         },
@@ -724,8 +743,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       rightPriceScale: {
         borderColor: '#CBD5E1',
         scaleMargins: {
-          top: 0.12,
-          bottom: 0.15,
+          top: mobileRef.current ? 0.08 : 0.12,
+          bottom: mobileRef.current ? 0.18 : 0.15,
         },
         autoScale: true,
       },
@@ -733,9 +752,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         borderColor: '#CBD5E1',
         timeVisible: true,
         secondsVisible: timeframe === 'M1',
-        barSpacing: 10,
-        minBarSpacing: 1.5,
-        rightOffset: 18,
+        barSpacing: mobileRef.current ? 8 : 10,
+        minBarSpacing: mobileRef.current ? 2 : 1.5,
+        rightOffset: mobileRef.current ? 12 : 18,
         fixLeftEdge: false,
         fixRightEdge: false,
         shiftVisibleRangeOnNewBar: followReplay,
@@ -776,10 +795,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     chart.priceScale('volume_scale').applyOptions({
       scaleMargins: {
-        top: 0.82,
+        top: mobileRef.current ? 0.80 : 0.82,
         bottom: 0.0,
       },
     });
+
+    // Hide right price scale on mobile — chart is too narrow to display it usefully
+    if (mobileRef.current) {
+      chart.priceScale('right').applyOptions({ visible: false });
+    }
 
     // Add SMA Series
     const sma20 = chart.addSeries(LineSeries, {
@@ -1145,6 +1169,94 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     };
   }, [abortOverlayInteractions, isOverlayInteractionActive, redrawDragCanvas]);
 
+  const scheduleOverlayRedraw = useCallback(() => {
+    if (rafRedrawRef.current !== null) return;
+    rafRedrawRef.current = requestAnimationFrame(() => {
+      rafRedrawRef.current = null;
+      redrawDragCanvas();
+    });
+  }, [redrawDragCanvas]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRedrawRef.current !== null) {
+        cancelAnimationFrame(rafRedrawRef.current);
+        rafRedrawRef.current = null;
+      }
+    };
+  }, []);
+
+  const applyTailCandleImperative = useCallback((lc: ChartCandle, skipRedraw = false) => {
+    const cSeries = candleSeriesRef.current;
+    const vSeries = volumeSeriesRef.current;
+    const prevMeta = prevSeriesMetaRef.current;
+    if (!cSeries || !vSeries || !prevMeta) return;
+    const ts = toUtcTimestamp(lc.time);
+    if (ts < prevMeta.lastTs) return;
+    const isRoll = ts > prevMeta.lastTs;
+    const isUp = lc.close >= lc.open;
+    try {
+      cSeries.update({
+        time: ts as UTCTimestamp,
+        open: lc.open,
+        high: lc.high,
+        low: lc.low,
+        close: lc.close,
+      });
+      vSeries.update({
+        time: ts as UTCTimestamp,
+        value: lc.tickVolume || Math.round(Math.abs(lc.close - lc.open) * 100) || 10,
+        color: isUp ? 'rgba(8, 153, 129, 0.35)' : 'rgba(242, 54, 69, 0.35)',
+      });
+      const fastItem: OverlayCandlePoint = { timeMs: ts * 1000, high: lc.high, low: lc.low, close: lc.close };
+      if (isRoll) {
+        prevMeta.lastTs = ts;
+        prevMeta.count += 1;
+        prevMeta.sortedTimes.push(ts);
+        sortedCandlesRef.current.push(fastItem);
+        const MAX_SORTED = 1000000;
+        if (sortedCandlesRef.current.length > MAX_SORTED) {
+          const trim = sortedCandlesRef.current.length - MAX_SORTED;
+          sortedCandlesRef.current = sortedCandlesRef.current.slice(trim);
+          prevMeta.sortedTimes = prevMeta.sortedTimes.slice(trim);
+        }
+      } else if (sortedCandlesRef.current.length > 0 && sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs === ts * 1000) {
+        sortedCandlesRef.current[sortedCandlesRef.current.length - 1] = fastItem;
+      } else if (sortedCandlesRef.current.length === 0 || sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs < ts * 1000) {
+        sortedCandlesRef.current.push(fastItem);
+      }
+      const ind = indicatorsRef.current;
+      const sc = sortedCandlesRef.current;
+      const updateTailSma = (series: ISeriesApi<'Line'> | null, enabled: boolean, period: number) => {
+        if (!series || !enabled || sc.length < period) return;
+        let sum = 0;
+        for (let i = sc.length - period; i < sc.length; i++) sum += sc[i].close;
+        series.update({ time: ts as UTCTimestamp, value: sum / period });
+      };
+      updateTailSma(sma20SeriesRef.current, ind.sma20, 20);
+      updateTailSma(sma50SeriesRef.current, ind.sma50, 50);
+      updateTailSma(sma200SeriesRef.current, ind.sma200, 200);
+      // Note: shiftVisibleRangeOnNewBar handles advancing the viewport on new bars natively;
+      // manually incrementing logical range here double-shifted (+2 per bar) and pushed all candles off-screen left.
+    } catch {
+      // ignore out-of-order transient updates
+    }
+    if (!skipRedraw) scheduleOverlayRedraw();
+  }, [scheduleOverlayRedraw]);
+
+  useImperativeHandle(ref, () => ({
+    updateTailCandle: (candle: ChartCandle) => {
+      applyTailCandleImperative(candle, false);
+    },
+    updateTailCandles: (items: ChartCandle[]) => {
+      if (!items.length) return;
+      for (let i = 0; i < items.length; i++) {
+        applyTailCandleImperative(items[i], true);
+      }
+      scheduleOverlayRedraw();
+    },
+  }), [applyTailCandleImperative, scheduleOverlayRedraw]);
+
   // Feed Data into Series (Deduplicated, Sorted, O(1) Live-Tick Fast-Path & Scroll-Preserving)
   useEffect(() => {
     if (!candleSeriesRef.current || !volumeSeriesRef.current || candles.length === 0) return;
@@ -1190,10 +1302,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           prevMeta.count = candles.length;
           prevMeta.sortedTimes.push(fastLastTs);
           sortedCandlesRef.current.push(fastItem);
-        } else if (sortedCandlesRef.current.length === candles.length) {
-          sortedCandlesRef.current[lastIdx] = fastItem;
+          const MAX_SORTED = 1000000;
+          if (sortedCandlesRef.current.length > MAX_SORTED) {
+            const trim = sortedCandlesRef.current.length - MAX_SORTED;
+            sortedCandlesRef.current = sortedCandlesRef.current.slice(trim);
+            prevMeta.sortedTimes = prevMeta.sortedTimes.slice(trim);
+          }
+        } else if (sortedCandlesRef.current.length > 0 && sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs === fastItem.timeMs) {
+          sortedCandlesRef.current[sortedCandlesRef.current.length - 1] = fastItem;
+        } else if (sortedCandlesRef.current.length === 0 || sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs < fastItem.timeMs) {
+          sortedCandlesRef.current.push(fastItem);
         }
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
     }
@@ -1305,14 +1425,27 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       firstTs === prevMeta.firstTs &&
       lastTs < prevMeta.lastTs
     ) {
-      // Step back in replay: preserve zoom/pan position
+      // During active replay, React state updates from setCandles can trail behind imperative
+      // applyTailCandleImperative() pushes by 1+ bars. Treating that stale snapshot as a step-back
+      // triggers setData() + restores prevLogical on a shorter series, increasing rightOffset by +1
+      // per bar until all candles drift off the left edge of the chart.
+      if (isPlaying) {
+        return;
+      }
+      // Step back in replay: preserve zoom/pan position without drifting rightOffset
       const prevLogical = chartRef.current?.timeScale().getVisibleLogicalRange();
+      const removedCount = Math.max(0, prevMeta.count - sortedTimestamps.length);
       const formattedVolume = sortedTimestamps.map(buildVolume);
       candleSeriesRef.current.setData(formattedCandles);
       volumeSeriesRef.current.setData(formattedVolume);
       updateSmaSeries();
       if (prevLogical) {
-        chartRef.current?.timeScale().setVisibleLogicalRange(prevLogical);
+        const wasNearRight = prevLogical.to >= prevMeta.count - 5;
+        chartRef.current?.timeScale().setVisibleLogicalRange(
+          wasNearRight && removedCount > 0
+            ? { from: prevLogical.from - removedCount, to: prevLogical.to - removedCount }
+            : prevLogical
+        );
       }
     } else {
       // Initial load, symbol/timeframe switch, or replay jump
@@ -1339,7 +1472,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     // Redraw drag canvas after candles update (wait for TV to compute layout)
     requestAnimationFrame(() => redrawDragCanvas());
-  }, [candles, indicators, symbol, timeframe, redrawDragCanvas]);
+  }, [candles, indicators, symbol, timeframe, isPlaying, redrawDragCanvas]);
 
   // Redraw overlay canvas when drawings, selection, trades, pendingOrders, plannedOrder, or polaNVisual change
   useEffect(() => {
@@ -1631,7 +1764,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       if (activePointersRef.current.size >= 2) {
         suppressNextEndEventRef.current = false;
         abortOverlayInteractions(true);
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
     }
@@ -1692,7 +1825,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         };
         syncChartInteractionLock(true);
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
     }
@@ -1756,7 +1889,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         onDrawingsChangeRef.current?.([...drawingsRef.current, nd]);
         onSelectDrawingRef.current?.(nd.id);
         onToolChangeRef.current?.('cursor');
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
 
@@ -1765,7 +1898,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         onDrawingsChangeRef.current?.([...drawingsRef.current, nd]);
         onSelectDrawingRef.current?.(nd.id);
         onToolChangeRef.current?.('cursor');
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
 
@@ -1787,7 +1920,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         setEditingTextId(nd.id);
         setEditingFibId(null);
         onToolChangeRef.current?.('cursor');
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
 
@@ -1810,7 +1943,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         onDrawingsChangeRef.current?.([...drawingsRef.current, nd]);
         onSelectDrawingRef.current?.(nd.id);
         onToolChangeRef.current?.('cursor');
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
 
@@ -1876,7 +2009,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         };
         syncChartInteractionLock(true);
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
-        requestAnimationFrame(() => redrawDragCanvas());
+        scheduleOverlayRedraw();
         return;
       }
       emptyTapStartRef.current = { x: e.clientX, y: e.clientY };
@@ -3078,4 +3211,4 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       </AnimatePresence>
     </div>
   );
-};
+});
