@@ -41,6 +41,10 @@ import {
   VolumeX,
   Save,
   ShieldAlert,
+  MoreHorizontal,
+  ReceiptText,
+  Bot,
+  CandlestickChart as CandleIcon,
 } from 'lucide-react';
 import { apiFetch, apiUrl } from '../utils/api';
 import {
@@ -63,6 +67,8 @@ import {
   PlannedOrderPreview,
 } from '../components/backtest/TradingViewChart';
 import { DrawingToolbar, DrawingTool } from '../components/backtest/DrawingToolbar';
+import { MobileDrawingRail } from '../components/backtest/MobileDrawingRail';
+import { MobileDockedOrderBar } from '../components/backtest/MobileDockedOrderBar';
 import { loadSavedFibTemplate } from '../components/backtest/chartDrawingOverlay';
 import { OrderPanel, type OrderPanelHandle } from '../components/backtest/OrderPanel';
 import { AiReplayCopilot, type AiCopilotSignal } from '../components/backtest/AiReplayCopilot';
@@ -85,6 +91,18 @@ import {
   stepPolaNTick,
   toTimeMs,
 } from '../components/backtest/polaNEngine';
+import {
+  DEFAULT_TIMED_WINDOW_CONFIG,
+  TimedWindowConfig,
+  TimedWindowState,
+  buildTimedWindowOverlayLines,
+  closeTimedWindowPositionManual,
+  computeTimedEmaSnapshot,
+  computeTimedWindowMetrics,
+  createInitialTimedWindowState,
+  openTimedWindowManual,
+  stepTimedWindowTick,
+} from '../components/backtest/timedWindowEngine';
 import { QuickTradePill } from '../components/backtest/QuickTradePill';
 import { buildSyntheticCandlePath } from '../components/backtest/microTickHelper';
 import { TradeNotificationToast, type TradeToastItem } from '../components/backtest/TradeNotificationToast';
@@ -360,8 +378,13 @@ export default function LiveTerminal() {
   const [followLive, setFollowLive] = useState<boolean>(true);
 
   // Reused Chart Replay UI state (TradingViewChart + DrawingToolbar + OrderPanel + AiReplayCopilot)
-  const [mobileTab, setMobileTab] = useState<'split' | 'chart' | 'panel'>('split');
-  // Persistent LEFT drawing rail defaults OPEN on BOTH desktop and mobile (never hidden in a sheet)
+  const [mobileNav, setMobileNav] = useState<'chart' | 'order' | 'bot' | 'ai'>('chart');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
+  const [mobileLot, setMobileLot] = useState<number>(() => {
+    const base = loadSavedLiveConfig().baseLot;
+    return base && base > 0 ? Math.round(base * 100) / 100 : 0.01;
+  });
+  // Persistent LEFT drawing rail defaults OPEN on desktop; mobile uses collapsible 32px glass MobileDrawingRail
   const [showDrawingTools, setShowDrawingTools] = useState<boolean>(true);
   const [isAiCopilotOpen, setIsAiCopilotOpen] = useState<boolean>(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(isTradeSoundEnabled);
@@ -375,6 +398,7 @@ export default function LiveTerminal() {
   } | null>(null);
   const [isSavingLiveBacktest, setIsSavingLiveBacktest] = useState<boolean>(false);
   const [savedLiveBacktestSessionId, setSavedLiveBacktestSessionId] = useState<string | null>(null);
+  const savedLiveBacktestSessionPromiseRef = useRef<Promise<string | null> | null>(null);
   const savedLiveBacktestSessionNameRef = useRef<string | null>(null);
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
   const [drawings, setDrawings] = useState<DrawingItem[]>([]);
@@ -447,11 +471,28 @@ export default function LiveTerminal() {
   const [activeBotStrategy, setActiveBotStrategy] = useState<ActiveBotStrategy>(() => {
     try {
       const saved = localStorage.getItem('replayfx_bot_strategy_v1');
-      return saved === 'POLA_N' || saved === 'GRID' ? saved : 'GRID';
+      return saved === 'POLA_N' || saved === 'GRID' || saved === 'TIMED' ? saved : 'GRID';
     } catch {
       return 'GRID';
     }
   });
+  const [timedConfig, setTimedConfig] = useState<TimedWindowConfig>(() => {
+    try {
+      const raw = localStorage.getItem('replayfx_timed_cfg_v1');
+      if (raw) return { ...DEFAULT_TIMED_WINDOW_CONFIG, ...JSON.parse(raw) };
+    } catch {}
+    return { ...DEFAULT_TIMED_WINDOW_CONFIG };
+  });
+  const timedConfigRef = useRef<TimedWindowConfig>(timedConfig);
+  timedConfigRef.current = timedConfig;
+  const [timedState, setTimedState] = useState<TimedWindowState>(() => createInitialTimedWindowState());
+  const timedStateRef = useRef<TimedWindowState>(timedState);
+  timedStateRef.current = timedState;
+  useEffect(() => {
+    try {
+      if (!isReplayActive) localStorage.setItem('replayfx_timed_cfg_v1', JSON.stringify(timedConfig));
+    } catch {}
+  }, [timedConfig, isReplayActive]);
   const [aiStrategyHint, setAiStrategyHint] = useState<'ALL' | 'POLA_N' | undefined>(undefined);
   const [polaNConfig, setPolaNConfig] = useState<PolaNConfig>(() => {
     try {
@@ -536,6 +577,7 @@ export default function LiveTerminal() {
   const replayBuiltBarsRef = useRef<LiveBar[]>([]);
   const replayBuiltBarsCursorRef = useRef<number>(-1);
   const replayLastUiFlushRef = useRef<number>(0);
+  const replayLastCandlesFlushMsRef = useRef<number>(0);
   const realPolaNArmedBoxKeyRef = useRef<string>('');
   const realPolaNPlacedAtBarRef = useRef<Record<number, number>>({});
   const realToastedCmdIdsRef = useRef<Set<string>>(new Set());
@@ -573,6 +615,7 @@ export default function LiveTerminal() {
     brokerSpec: MartingaleConfig['brokerSpec'];
     polaNState: PolaNState;
     polaNLastBarMs: number | null;
+    timedState: TimedWindowState;
     activeBotStrategy: ActiveBotStrategy;
     accountMode: MartingaleConfig['accountMode'];
     initialBalanceIdr: number;
@@ -1111,6 +1154,55 @@ export default function LiveTerminal() {
     let controller = new AbortController();
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    let liveUiFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    let liveUiLastFlushMs = 0;
+    let liveUiPendingCandles = false;
+    let liveUiPendingPolaN = false;
+    let liveUiPendingTimed = false;
+    let liveUiPendingSimState = false;
+    const isNarrowViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+    const liveUiThrottleMs = isNarrowViewport ? 220 : 110;
+
+    const flushLiveUi = () => {
+      if (cancelled) return;
+      if (liveUiFlushTimer) {
+        clearTimeout(liveUiFlushTimer);
+        liveUiFlushTimer = null;
+      }
+      liveUiLastFlushMs = performance.now();
+      if (liveQuoteRef.current) setLiveQuote(liveQuoteRef.current);
+      if (liveUiPendingSimState) {
+        liveUiPendingSimState = false;
+        setSimState(simStateRef.current);
+      }
+      if (liveUiPendingPolaN) {
+        liveUiPendingPolaN = false;
+        setPolaNState(polaNStateRef.current);
+      }
+      if (liveUiPendingTimed) {
+        liveUiPendingTimed = false;
+        setTimedState(timedStateRef.current);
+      }
+      if (liveUiPendingCandles) {
+        liveUiPendingCandles = false;
+        setCandles(barsRef.current.map(toChartCandle));
+      }
+    };
+
+    const scheduleLiveUiFlush = (immediate: boolean) => {
+      if (immediate) {
+        flushLiveUi();
+        return;
+      }
+      const elapsed = performance.now() - liveUiLastFlushMs;
+      if (elapsed >= liveUiThrottleMs) {
+        flushLiveUi();
+        return;
+      }
+      if (!liveUiFlushTimer) {
+        liveUiFlushTimer = setTimeout(flushLiveUi, Math.max(16, liveUiThrottleMs - elapsed));
+      }
+    };
 
     const applyBar = (bar: LiveBar) => {
       const list = barsRef.current;
@@ -1220,7 +1312,7 @@ export default function LiveTerminal() {
       lastServerReceivedAtRef.current = q.receivedAt;
       lastReceivedAtRef.current = Date.now();
       setAwaitingBars(false);
-      setLiveQuote(q);
+      let flushImmediate = switchedToMt5 || wasStale;
       if (wasStale || switchedToMt5) {
         setTickAgeMs(0);
       }
@@ -1246,6 +1338,7 @@ export default function LiveTerminal() {
         ...(q.source !== 'mt5' ? { brokerSpec: null } : {}),
       };
       if (hasConfigDiff(configRef.current, effectiveCfg)) {
+        configRef.current = effectiveCfg;
         setConfig(effectiveCfg);
       }
 
@@ -1257,14 +1350,15 @@ export default function LiveTerminal() {
         hydratedSymbolRef.current !== '' &&
         hydratedSymbolRef.current.toLowerCase() === q.symbol.toLowerCase();
       if (!symMatches) {
-        setSimState((prev) => ({
-          ...prev,
+        simStateRef.current = {
+          ...simStateRef.current,
           lastBid: q.bid,
           lastAsk: effectiveAsk,
           lastCandleTime: new Date(q.timeMs).toISOString(),
-        }));
+        };
+        liveUiPendingSimState = true;
       } else {
-        // Evaluate pending Limit/Stop orders from OrderPanel (outside setSimState for StrictMode safety)
+        // Evaluate pending Limit/Stop orders from OrderPanel synchronously on every tick
         const dueActions = takeDuePending(Date.now());
         const triggeredPending: PendingOrderRecord[] = [];
         if (pendingOrdersRef.current.length > 0) {
@@ -1281,10 +1375,10 @@ export default function LiveTerminal() {
           if (triggeredPending.length > 0) {
             pendingOrdersRef.current = remaining;
             setPendingOrders(remaining);
+            flushImmediate = true;
           }
         }
 
-        // Pre-assign IDs and SL/TP outside setSimState so refs/state are never wiped by batched/deferred updaters
         const pendingFills = triggeredPending.map((po) => ({
           po,
           posId: `pos_${Date.now()}_${posSeqRef.current++}`,
@@ -1301,6 +1395,7 @@ export default function LiveTerminal() {
         if (Object.keys(pendingSlTpPatch).length > 0) {
           positionSlTpRef.current = { ...positionSlTpRef.current, ...pendingSlTpPatch };
           setPositionSlTp((prev) => ({ ...prev, ...pendingSlTpPatch }));
+          flushImmediate = true;
         }
 
         // Step Pola N Baku ticks (stop trigger + instant OCO + SL-first)
@@ -1308,8 +1403,9 @@ export default function LiveTerminal() {
           const pnRes = stepPolaNTick(polaNStateRef.current, q.bid, effectiveAsk, q.timeMs, polaNConfigRef.current, effectiveCfg);
           if (pnRes.state !== polaNStateRef.current) {
             polaNStateRef.current = pnRes.state;
-            setPolaNState(pnRes.state);
+            liveUiPendingPolaN = true;
           }
+          if (pnRes.events.length > 0) flushImmediate = true;
           for (const ev of pnRes.events) {
             pushToast({
               kind: ev.type === 'TP' ? 'TP' : ev.type === 'SL' ? 'SL' : 'INFO',
@@ -1320,74 +1416,112 @@ export default function LiveTerminal() {
           }
         }
 
-        setSimState((prev) => {
-          const manualIds = new Set(Object.keys(positionSlTpRef.current));
-          let next = stepMartingaleTick(prev, q.bid, effectiveAsk, q.timeMs, effectiveCfg, manualIds);
-          for (const act of dueActions) next = applyPendingAction(next, act, effectiveCfg);
+        // Step Jam 04->16 timed strategy ticks (Paper mode only — never sends real orders!)
+        if (timedStateRef.current.isRunning || timedStateRef.current.position) {
+          const pnRealized = polaNStateRef.current.logs.reduce((s, l) => s + (l.kind === 'TRADE' ? l.pnlAccount : 0), 0);
+          const balNow = simStateRef.current.balance + pnRealized + timedStateRef.current.realizedPnlAccount;
+          const twRes = stepTimedWindowTick(
+            timedStateRef.current,
+            q.bid,
+            effectiveAsk,
+            q.timeMs,
+            balNow,
+            timedConfigRef.current,
+            effectiveCfg,
+            () => computeTimedEmaSnapshot(barsRef.current, timedConfigRef.current, (q.bid + effectiveAsk) / 2),
+          );
+          if (twRes.state !== timedStateRef.current) {
+            timedStateRef.current = twRes.state;
+            liveUiPendingTimed = true;
+          }
+          if (twRes.events.length > 0) flushImmediate = true;
+          for (const ev of twRes.events) {
+            pushToast({
+              kind: ev.type === 'TP' ? 'TP' : ev.type === 'SL' ? 'SL' : 'INFO',
+              symbol: q.symbol,
+              title: ev.type === 'ENTRY' ? 'Jam 04→16 Entry' : `Jam 04→16 ${ev.type}`,
+              message: ev.message,
+            });
+          }
+        }
 
-          for (const { po, posId } of pendingFills) {
-            const side: MartingaleSide = po.side === 'LONG' ? 'BUY' : 'SELL';
-            const fill = po.orderType === 'BUY_LIMIT' || po.orderType === 'SELL_LIMIT'
-              ? po.entryPrice
-              : applySlippage(side, true, side === 'BUY' ? effectiveAsk : q.bid, effectiveCfg.slippagePoints, effectiveCfg.pointSize);
-            const newPos: MartingalePosition = {
-              id: posId,
-              side,
-              layer: 1,
-              lot: po.volume,
-              openPrice: fill,
-              openTime: new Date(q.timeMs).toISOString(),
-              marginAccount: calcPositionMargin(fill, po.volume, effectiveCfg),
-              entryKind: 'MANUAL',
+        // Step martingale + pending fills + SL/TP synchronously against simStateRef (exact tick execution, throttled UI flush)
+        const prev = simStateRef.current;
+        const manualIds = new Set(Object.keys(positionSlTpRef.current));
+        let next = stepMartingaleTick(prev, q.bid, effectiveAsk, q.timeMs, effectiveCfg, manualIds);
+        for (const act of dueActions) next = applyPendingAction(next, act, effectiveCfg);
+
+        for (const { po, posId } of pendingFills) {
+          const side: MartingaleSide = po.side === 'LONG' ? 'BUY' : 'SELL';
+          const fill = po.orderType === 'BUY_LIMIT' || po.orderType === 'SELL_LIMIT'
+            ? po.entryPrice
+            : applySlippage(side, true, side === 'BUY' ? effectiveAsk : q.bid, effectiveCfg.slippagePoints, effectiveCfg.pointSize);
+          const newPos: MartingalePosition = {
+            id: posId,
+            side,
+            layer: 1,
+            lot: po.volume,
+            openPrice: fill,
+            openTime: new Date(q.timeMs).toISOString(),
+            marginAccount: calcPositionMargin(fill, po.volume, effectiveCfg),
+            entryKind: 'MANUAL',
+          };
+          next = {
+            ...next,
+            positions: [...next.positions, newPos],
+            seq: next.seq + 1,
+            statusNote: `Pending ${po.orderType.replace('_', ' ')} filled ${po.volume}L @ ${fill.toFixed(q.digits)}`,
+          };
+        }
+
+        // Evaluate per-position SL / TP from OrderPanel / AI Copilot
+        const slTpDict = positionSlTpRef.current;
+        for (const p of [...next.positions]) {
+          const st = slTpDict[p.id];
+          if (!st) continue;
+          const hitSl = st.slPrice !== null && st.slPrice > 0 && (p.side === 'BUY' ? q.bid <= st.slPrice : effectiveAsk >= st.slPrice);
+          const hitTp = st.tpPrice !== null && st.tpPrice > 0 && (p.side === 'BUY' ? q.bid >= st.tpPrice : effectiveAsk <= st.tpPrice);
+          if (hitSl || hitTp) {
+            const rawExit = hitSl ? st.slPrice! : st.tpPrice!;
+            const exitPrice = hitSl
+              ? applySlippage(p.side, false, rawExit, effectiveCfg.slippagePoints, effectiveCfg.pointSize)
+              : rawExit;
+            const pnl = calcPositionPnl(p.side, p.openPrice, exitPrice, p.lot, effectiveCfg);
+            const rec: MartingaleCycleRecord = {
+              id: `cyc_${next.seq}`,
+              side: p.side,
+              layers: 1,
+              totalLot: p.lot,
+              avgEntry: p.openPrice,
+              exitPrice,
+              openTime: p.openTime,
+              closeTime: new Date(q.timeMs).toISOString(),
+              pnlAccount: pnl.pnlAccount,
+              pnlIdr: pnl.pnlIdr,
+              pnlUsd: pnl.pnlUsd,
+              maxDrawdownAccount: Math.min(0, pnl.pnlAccount),
+              reason: hitSl ? 'SL' : 'TP',
             };
             next = {
               ...next,
-              positions: [...next.positions, newPos],
+              balance: next.balance + pnl.pnlAccount,
+              positions: next.positions.filter((x) => x.id !== p.id),
+              history: [rec, ...next.history].slice(0, 200),
               seq: next.seq + 1,
-              statusNote: `Pending ${po.orderType.replace('_', ' ')} filled ${po.volume}L @ ${fill.toFixed(q.digits)}`,
+              statusNote: `${p.side} hit ${hitSl ? 'SL' : 'TP'} @ ${exitPrice.toFixed(q.digits)}`,
             };
           }
-
-          // Evaluate per-position SL / TP from OrderPanel / AI Copilot
-          const slTpDict = positionSlTpRef.current;
-          for (const p of [...next.positions]) {
-            const st = slTpDict[p.id];
-            if (!st) continue;
-            const hitSl = st.slPrice !== null && st.slPrice > 0 && (p.side === 'BUY' ? q.bid <= st.slPrice : effectiveAsk >= st.slPrice);
-            const hitTp = st.tpPrice !== null && st.tpPrice > 0 && (p.side === 'BUY' ? q.bid >= st.tpPrice : effectiveAsk <= st.tpPrice);
-            if (hitSl || hitTp) {
-              const rawExit = hitSl ? st.slPrice! : st.tpPrice!;
-              const exitPrice = hitSl
-                ? applySlippage(p.side, false, rawExit, effectiveCfg.slippagePoints, effectiveCfg.pointSize)
-                : rawExit;
-              const pnl = calcPositionPnl(p.side, p.openPrice, exitPrice, p.lot, effectiveCfg);
-              const rec: MartingaleCycleRecord = {
-                id: `cyc_${next.seq}`,
-                side: p.side,
-                layers: 1,
-                totalLot: p.lot,
-                avgEntry: p.openPrice,
-                exitPrice,
-                openTime: p.openTime,
-                closeTime: new Date(q.timeMs).toISOString(),
-                pnlAccount: pnl.pnlAccount,
-                pnlIdr: pnl.pnlIdr,
-                pnlUsd: pnl.pnlUsd,
-                maxDrawdownAccount: Math.min(0, pnl.pnlAccount),
-                reason: hitSl ? 'SL' : 'TP',
-              };
-              next = {
-                ...next,
-                balance: next.balance + pnl.pnlAccount,
-                positions: next.positions.filter((x) => x.id !== p.id),
-                history: [rec, ...next.history].slice(0, 200),
-                seq: next.seq + 1,
-                statusNote: `${p.side} hit ${hitSl ? 'SL' : 'TP'} @ ${exitPrice.toFixed(q.digits)}`,
-              };
-            }
-          }
-          return next;
-        });
+        }
+        if (
+          dueActions.length > 0 ||
+          next.positions.length !== prev.positions.length ||
+          next.balance !== prev.balance ||
+          next.history.length !== prev.history.length
+        ) {
+          flushImmediate = true;
+        }
+        simStateRef.current = next;
+        liveUiPendingSimState = true;
 
         if (triggeredPending.length > 0) {
           const first = triggeredPending[0];
@@ -1402,15 +1536,34 @@ export default function LiveTerminal() {
         }
       }
 
+      // Imperatively push live bar ticks straight to canvas (O(1), zero .map() array clone per XAU tick!)
+      const prevLen = barsRef.current.length;
+      const prevLastTime = prevLen > 0 ? barsRef.current[prevLen - 1].time : 0;
       if (extraBars && extraBars.length > 0) {
         let changed = false;
+        const tailToPush: ChartCandle[] = [];
         for (const b of extraBars) {
-          if (applyBar(b)) changed = true;
+          if (applyBar(b)) {
+            changed = true;
+            tailToPush.push(toChartCandle(b));
+          }
         }
-        if (changed) setCandles(barsRef.current.map(toChartCandle));
+        if (changed) {
+          const isRoll = barsRef.current.length !== prevLen || (barsRef.current[barsRef.current.length - 1]?.time ?? 0) !== prevLastTime;
+          if (tailToPush.length > 0) chartHandleRef.current?.updateTailCandles(tailToPush);
+          liveUiPendingCandles = true;
+          if (isRoll || extraBars.length > 2) flushImmediate = true;
+        }
       } else if (bar) {
-        if (applyBar(bar)) setCandles(barsRef.current.map(toChartCandle));
+        if (applyBar(bar)) {
+          const isRoll = barsRef.current.length !== prevLen || (barsRef.current[barsRef.current.length - 1]?.time ?? 0) !== prevLastTime;
+          chartHandleRef.current?.updateTailCandle(toChartCandle(bar));
+          liveUiPendingCandles = true;
+          if (isRoll) flushImmediate = true;
+        }
       }
+
+      scheduleLiveUiFlush(flushImmediate);
     };
 
     const startPolling = async () => {
@@ -1596,6 +1749,7 @@ export default function LiveTerminal() {
       controller.abort();
       if (retryTimer) clearTimeout(retryTimer);
       if (stallTimer) clearTimeout(stallTimer);
+      if (liveUiFlushTimer) clearTimeout(liveUiFlushTimer);
     };
   }, [selectedSymbol, timeframe, isReplayActive, takeDuePending, applyPendingAction, pushToast]);
 
@@ -1798,8 +1952,31 @@ export default function LiveTerminal() {
   const realFloat = realAcct ? realAcct.profit : 0;
   const realEquity = realAcct ? realAcct.equity : 0;
 
-  const combinedBalance = isRealMode && realAcct ? realBalance : metrics.balance + polaNMetrics.netPnlAccount;
-  const combinedFloatAccount = isRealMode && realAcct ? realFloat : metrics.floatingPnlAccount + polaNMetrics.floatingPnlAccount;
+  const timedEmaSnap = useMemo(
+    () => computeTimedEmaSnapshot(candles, timedConfig, metrics.bid > 0 ? metrics.bid : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [polaNLastCandleKey, timedConfig, metrics.bid],
+  );
+  const timedMetrics = useMemo(
+    () =>
+      computeTimedWindowMetrics(
+        timedState,
+        timedConfig,
+        config,
+        metrics.balance + polaNMetrics.netPnlAccount + timedState.realizedPnlAccount,
+        metrics.bid,
+        metrics.ask,
+        isReplayActive ? replayCurrentTimeMs : (liveQuote?.timeMs ?? Date.now()),
+        timedEmaSnap,
+      ),
+    [timedState, timedConfig, config, metrics.balance, polaNMetrics.netPnlAccount, metrics.bid, metrics.ask, isReplayActive, replayCurrentTimeMs, liveQuote?.timeMs, timedEmaSnap],
+  );
+  const combinedBalance = isRealMode && realAcct
+    ? realBalance
+    : metrics.balance + polaNMetrics.netPnlAccount + timedState.realizedPnlAccount;
+  const combinedFloatAccount = isRealMode && realAcct
+    ? realFloat
+    : metrics.floatingPnlAccount + polaNMetrics.floatingPnlAccount + timedMetrics.floatingPnlAccount;
   const combinedEquity = isRealMode && realAcct ? realEquity : combinedBalance + combinedFloatAccount;
 
   // Real MT5 Grid/Martingale mirror state so BotStrategyPanel displays REAL positions & deals seamlessly
@@ -2618,8 +2795,12 @@ export default function LiveTerminal() {
         title: pl.title,
       });
     }
+    const twLines = buildTimedWindowOverlayLines(timedState, timedConfig, timedEmaSnap);
+    for (const tl of twLines) {
+      lines.push(tl);
+    }
     return lines;
-  }, [metrics, realMartingaleViewMetrics, config, realPolaNViewState, polaNBox, polaNConfig, isRealMode, positionSlTp]);
+  }, [metrics, realMartingaleViewMetrics, config, realPolaNViewState, polaNBox, polaNConfig, timedState, timedConfig, timedEmaSnap, isRealMode, positionSlTp]);
 
   // ── Handlers for Chart Replay's OrderPanel + AI Copilot + Martingale ──
   const handleOrderPanelOpenTrade = useCallback(
@@ -2908,7 +3089,7 @@ export default function LiveTerminal() {
       setControlledTpPrice(tradeParams.tpPrice);
       isVisualOrderActiveRef.current = true;
       setIsVisualOrderActive(true);
-      setMobileTab((prev) => (prev === 'panel' ? 'split' : prev));
+      setMobileNav('chart');
     },
     [candles, selectedSymbol],
   );
@@ -3266,13 +3447,13 @@ export default function LiveTerminal() {
     });
   }, [isRealMode, selectedSymbol, pushToast]);
 
-  const handleManualEntry = useCallback((side: MartingaleSide) => {
+  const handleManualEntry = useCallback((side: MartingaleSide, customLot?: number) => {
     if (isRealMode) {
       if (!mt5StatusRef.current?.armed) {
         setShowRealMt5Modal(true);
         return;
       }
-      const lot = Math.max(0.01, configRef.current.baseLot || 0.01);
+      const lot = Math.max(0.01, customLot ?? configRef.current.baseLot ?? 0.01);
       void dispatchMt5Order({
         action: 'OPEN_MARKET',
         symbol: selectedSymbol,
@@ -3284,8 +3465,22 @@ export default function LiveTerminal() {
       });
       return;
     }
+    if (customLot && customLot > 0) {
+      const q = liveQuoteRef.current;
+      const fillPx = q ? (side === 'BUY' ? q.ask : q.bid) : 0;
+      if (fillPx <= 0) return;
+      handleOrderPanelOpenTrade({
+        side: side === 'BUY' ? 'LONG' : 'SHORT',
+        entryPrice: fillPx,
+        slPrice: 0,
+        tpPrice: 0,
+        volume: customLot,
+        riskAmount: 0,
+      });
+      return;
+    }
     schedulePendingOrRunNow({ kind: 'OPEN', side });
-  }, [isRealMode, selectedSymbol, dispatchMt5Order, schedulePendingOrRunNow]);
+  }, [isRealMode, selectedSymbol, dispatchMt5Order, schedulePendingOrRunNow, handleOrderPanelOpenTrade]);
 
   const handleManualCloseAll = useCallback(() => {
     if (isRealMode) {
@@ -3391,7 +3586,7 @@ export default function LiveTerminal() {
   };
 
   // ── Isolated Live Data Backtest / Replay Engine (Zero SQLite Side Effects) ──
-  const flushReplayUi = useCallback(() => {
+  const flushReplayUi = useCallback((forceSyncCandles = true) => {
     const q = liveQuoteRef.current;
     if (q) {
       setLiveQuote(q);
@@ -3399,10 +3594,17 @@ export default function LiveTerminal() {
     }
     setSimState(simStateRef.current);
     setPolaNState(polaNStateRef.current);
+    setTimedState(timedStateRef.current);
     setReplayCursor(replayCursorRef.current);
     setReplayCurrentTimeMs(replayCurrentTimeMsRef.current);
-    // Keep React candles array synchronized at low cadence so overlays/AI/OrderPanel stay fresh
-    if (replayChartCandlesRef.current.length > 0) {
+    // Avoid cloning 250k-element replayChartCandlesRef array 14-60x/sec while canvas already gets O(1) imperative ticks
+    const nowMs = performance.now();
+    const minCandleSyncMs = typeof window !== 'undefined' && window.innerWidth < 768 ? 700 : 450;
+    if (
+      replayChartCandlesRef.current.length > 0 &&
+      (forceSyncCandles || nowMs - replayLastCandlesFlushMsRef.current >= minCandleSyncMs)
+    ) {
+      replayLastCandlesFlushMsRef.current = nowMs;
       setCandles(replayChartCandlesRef.current.slice());
     }
   }, []);
@@ -3492,6 +3694,35 @@ export default function LiveTerminal() {
         }
       }
 
+      // Step Jam 04->16 timed strategy during smooth replay ticks
+      if (timedStateRef.current.isRunning || timedStateRef.current.position) {
+        const pnRealized = polaNStateRef.current.logs.reduce((s, l) => s + (l.kind === 'TRADE' ? l.pnlAccount : 0), 0);
+        const balNow = simStateRef.current.balance + pnRealized + timedStateRef.current.realizedPnlAccount;
+        const twRes = stepTimedWindowTick(
+          timedStateRef.current,
+          bid,
+          effectiveAsk,
+          timeMs,
+          balNow,
+          timedConfigRef.current,
+          effectiveCfg,
+          () => computeTimedEmaSnapshot(barsRef.current, timedConfigRef.current, (bid + effectiveAsk) / 2),
+        );
+        if (twRes.state !== timedStateRef.current) {
+          timedStateRef.current = twRes.state;
+          if (!deferUiFlush || twRes.events.length > 0) setTimedState(twRes.state);
+        }
+        if (twRes.events.length > 0) eventOccurred = true;
+        for (const ev of twRes.events) {
+          pushToast({
+            kind: ev.type === 'TP' ? 'TP' : ev.type === 'SL' ? 'SL' : 'INFO',
+            symbol: replaySymbolRef.current || selectedSymbol,
+            title: ev.type === 'ENTRY' ? 'Jam 04→16 Entry' : `Jam 04→16 ${ev.type}`,
+            message: ev.message,
+          });
+        }
+      }
+
       const isoTime = new Date(timeMs).toISOString();
       const prev = simStateRef.current;
       const manualIds = new Set(Object.keys(positionSlTpRef.current));
@@ -3576,6 +3807,10 @@ export default function LiveTerminal() {
     [selectedSymbol, pushToast],
   );
 
+  // Keep full 250k+ bars in replayBarsRef for scrubber/seek/TF switching,
+  // while capping the live rendered chart window so RAM/CPU stay fast on both laptop & mobile.
+  const MAX_REPLAY_WINDOW_BARS = 5000;
+
   // O(1) incremental bar builder during forward tick replay; O(log N + K) binary search on seek/scrub
   const buildBarsForTickCursor = useCallback((tickIdx: number): LiveBar[] => {
     const tf = replayTimeframeRef.current;
@@ -3626,9 +3861,10 @@ export default function LiveTerminal() {
           const nb: LiveBar = { time: bSec, open: tk.bid, high: tk.bid, low: tk.bid, close: tk.bid, volume: 1 };
           built.push(nb);
           chartArr.push(toChartCandle(nb));
-          if (built.length > 1000000) {
-            built.shift();
-            chartArr.shift();
+          if (built.length > MAX_REPLAY_WINDOW_BARS + 500) {
+            const trim = built.length - MAX_REPLAY_WINDOW_BARS;
+            built.splice(0, trim);
+            chartArr.splice(0, trim);
           }
         }
       }
@@ -3651,7 +3887,7 @@ export default function LiveTerminal() {
         hi = mid - 1;
       }
     }
-    const startSlice = Math.max(0, lastClosedIdx - 999999);
+    const startSlice = Math.max(0, lastClosedIdx - (MAX_REPLAY_WINDOW_BARS - 1));
     const out: LiveBar[] = lastClosedIdx >= 0 ? srcBars.slice(startSlice, lastClosedIdx + 1).map((b) => ({ ...b })) : [];
     const closedTimes = new Set<number>();
     for (let i = Math.max(0, out.length - 1200); i < out.length; i++) closedTimes.add(out[i].time);
@@ -3680,7 +3916,7 @@ export default function LiveTerminal() {
       if (!last || kb.time > last.time) out.push(kb);
       else if (kb.time === last.time) out[out.length - 1] = kb;
     }
-    const finalBars = out.slice(-1000000);
+    const finalBars = out.slice(-MAX_REPLAY_WINDOW_BARS);
     replayBuiltBarsRef.current = finalBars;
     replayChartCandlesRef.current = finalBars.map(toChartCandle);
     replayBuiltBarsCursorRef.current = tickIdx;
@@ -3738,13 +3974,15 @@ export default function LiveTerminal() {
         } else {
           applyReplaySimTick(bar.close, bar.close + spreadPrice, meta.spreadPoints, bar.time * 1000, false);
         }
-        const sliceStart = Math.max(0, targetIdx - 999999);
+        const sliceStart = Math.max(0, targetIdx - (MAX_REPLAY_WINDOW_BARS - 1));
         const slice = bars.slice(sliceStart, targetIdx + 1);
         barsRef.current = slice;
-        if (targetIdx === prevIdx + 1 && replayChartCandlesRef.current.length > 0 && replayChartCandlesRef.current.length === slice.length - 1) {
+        if (targetIdx === prevIdx + 1 && replayChartCandlesRef.current.length > 0 && replayChartCandlesRef.current.length >= slice.length - 1) {
           const nc = toChartCandle(bar);
           replayChartCandlesRef.current.push(nc);
-          if (replayChartCandlesRef.current.length > 1000000) replayChartCandlesRef.current.shift();
+          if (replayChartCandlesRef.current.length > MAX_REPLAY_WINDOW_BARS) {
+            replayChartCandlesRef.current.splice(0, replayChartCandlesRef.current.length - MAX_REPLAY_WINDOW_BARS);
+          }
           chartHandleRef.current?.updateTailCandle(nc);
         } else {
           replayChartCandlesRef.current = slice.map(toChartCandle);
@@ -3828,9 +4066,10 @@ export default function LiveTerminal() {
     } else {
       existing.push(formingBar);
       chartArr.push(formingChart);
-      if (existing.length > 1000000) {
-        existing.shift();
-        chartArr.shift();
+      if (existing.length > MAX_REPLAY_WINDOW_BARS + 500) {
+        const trim = existing.length - MAX_REPLAY_WINDOW_BARS;
+        existing.splice(0, trim);
+        chartArr.splice(0, trim);
       }
     }
 
@@ -3869,6 +4108,7 @@ export default function LiveTerminal() {
           brokerSpec: configRef.current.brokerSpec,
           polaNState: polaNStateRef.current,
           polaNLastBarMs: polaNLastBarMsRef.current,
+          timedState: timedStateRef.current,
           activeBotStrategy,
           accountMode: configRef.current.accountMode,
           initialBalanceIdr: configRef.current.initialBalanceIdr,
@@ -3952,11 +4192,15 @@ export default function LiveTerminal() {
       };
       configRef.current = nextCfg;
       setConfig(nextCfg);
-      setSimState(createInitialMartingaleState(nextCfg, initPrice, new Date(initTimeMs).toISOString()));
-      if (setup?.strategyType === 'POLA_N' || setup?.strategyType === 'GRID') {
+      // CRITICAL: reset simStateRef.current SYNCHRONOUSLY before applyReplaySimTick runs!
+      // Otherwise stale trades from Live / previous backtest runs pollute the new session history!
+      const freshSimState = createInitialMartingaleState(nextCfg, initPrice, new Date(initTimeMs).toISOString());
+      simStateRef.current = freshSimState;
+      setSimState(freshSimState);
+      if (setup?.strategyType === 'POLA_N' || setup?.strategyType === 'GRID' || setup?.strategyType === 'TIMED') {
         setActiveBotStrategy(setup.strategyType);
       }
-      // Reset Pola N watermark & isolate replay Pola N state (keep isRunning=false until user clicks Start, or clear old live box key!)
+      // Reset Pola N watermark & isolate replay Pola N + Jam 04->16 states synchronously
       polaNLastBarMsRef.current = null;
       polaNSymbolRef.current = payload.symbol;
       const replayPreset = getPolaNSymbolPreset(payload.symbol, payload.timeframe, initPrice);
@@ -3973,8 +4217,12 @@ export default function LiveTerminal() {
       const freshPolaN = createInitialPolaNState();
       polaNStateRef.current = freshPolaN;
       setPolaNState(freshPolaN);
+      const freshTimed = createInitialTimedWindowState();
+      timedStateRef.current = freshTimed;
+      setTimedState(freshTimed);
       lastToastedHistIdRef.current = null;
       setSavedLiveBacktestSessionId(null);
+      savedLiveBacktestSessionPromiseRef.current = null;
       savedLiveBacktestSessionNameRef.current = setup?.name || null;
       setReplayCurrentTimeMs(initTimeMs);
 
@@ -3990,7 +4238,7 @@ export default function LiveTerminal() {
           applyReplaySimTick(tk.bid, tk.ask, tk.spreadPoints || payload.spreadPoints, tk.timeMs, false);
         }
       } else {
-        const slice = payload.bars.slice(Math.max(0, startIdx - 999999), startIdx + 1);
+        const slice = payload.bars.slice(Math.max(0, startIdx - (MAX_REPLAY_WINDOW_BARS - 1)), startIdx + 1);
         barsRef.current = slice;
         replayChartCandlesRef.current = slice.map(toChartCandle);
         setCandles(replayChartCandlesRef.current.slice());
@@ -4013,7 +4261,7 @@ export default function LiveTerminal() {
         const rMode = payload.mode === 'tick' ? 'tick' : 'bar';
         const stratForSession = setup.strategyType;
         const cleanName = setup.name || `${stratForSession} • ${payload.symbol} ${payload.timeframe}`;
-        void apiFetch(apiUrl('/live-terminal/backtest-session/save'), {
+        savedLiveBacktestSessionPromiseRef.current = apiFetch(apiUrl('/live-terminal/backtest-session/save'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -4035,27 +4283,33 @@ export default function LiveTerminal() {
               spreadPoints: nextCfg.spreadPoints,
               pointSize: nextCfg.pointSize,
               config: nextCfg,
-              simState: initSimState,
+              simState: freshSimState,
               polaNConfig: nextPolaNCfg,
               polaNState: freshPolaN,
-              activeBotStrategy: stratForSession === 'GRID' ? 'GRID' : stratForSession === 'POLA_N' ? 'POLA_N' : activeBotStrategy,
+              timedConfig: timedConfigRef.current,
+              timedState: freshTimed,
+              activeBotStrategy: stratForSession === 'GRID' ? 'GRID' : stratForSession === 'POLA_N' ? 'POLA_N' : stratForSession === 'TIMED' ? 'TIMED' : activeBotStrategy,
               drawings: [],
             },
           }),
         })
           .then((r) => r.json())
           .then((json) => {
-            if (json?.ok && json.sessionId && isReplayActiveRef.current) {
-              setSavedLiveBacktestSessionId(json.sessionId);
-              pushToast({
-                kind: 'INFO',
-                symbol: payload.symbol,
-                title: 'Sesi Dibuat di Dashboard',
-                message: `"${cleanName}" (${spec.initialBalance.toLocaleString()} ${spec.unit}) siap dilanjutkan kapan saja.`,
-              });
+            if (json?.ok && json.sessionId) {
+              if (isReplayActiveRef.current) {
+                setSavedLiveBacktestSessionId(json.sessionId);
+                pushToast({
+                  kind: 'INFO',
+                  symbol: payload.symbol,
+                  title: 'Sesi Dibuat di Dashboard',
+                  message: `"${cleanName}" (${spec.initialBalance.toLocaleString()} ${spec.unit}) siap dilanjutkan kapan saja.`,
+                });
+              }
+              return String(json.sessionId);
             }
+            return null;
           })
-          .catch(() => {});
+          .catch(() => null);
       } else {
         pushToast({
           kind: 'INFO',
@@ -4086,9 +4340,11 @@ export default function LiveTerminal() {
       skipDbDiffRef.current = true;
       setSelectedSymbol(snap.selectedSymbol);
       setTimeframe(snap.timeframe);
+      simStateRef.current = snap.simState;
       setSimState(snap.simState);
       lastToastedHistIdRef.current = snap.simState.history[0]?.id ?? null;
       setSavedLiveBacktestSessionId(null);
+      savedLiveBacktestSessionPromiseRef.current = null;
       savedLiveBacktestSessionNameRef.current = null;
       pendingOrdersRef.current = snap.pendingOrders;
       setPendingOrders(snap.pendingOrders);
@@ -4102,6 +4358,8 @@ export default function LiveTerminal() {
       polaNLastBarMsRef.current = snap.polaNLastBarMs;
       polaNStateRef.current = snap.polaNState;
       setPolaNState(snap.polaNState);
+      timedStateRef.current = snap.timedState;
+      setTimedState(snap.timedState);
       setActiveBotStrategy(snap.activeBotStrategy);
       setFollowLive(snap.followLive);
       setConfig((prev) => ({
@@ -4217,7 +4475,7 @@ export default function LiveTerminal() {
             if (nextBars[i].time * 1000 <= cutoffMs) barIdx = i;
             else break;
           }
-          const slice = nextBars.slice(Math.max(0, barIdx - 999999), barIdx + 1);
+          const slice = nextBars.slice(Math.max(0, barIdx - (MAX_REPLAY_WINDOW_BARS - 1)), barIdx + 1);
           // Lock Pola N bar watermark to the newly shown TF bar so inspecting HTF never prematurely hits SL/TP on old intrabar wicks
           polaNLastBarMsRef.current = nextBars[barIdx]?.time ? nextBars[barIdx].time * 1000 : null;
           barsRef.current = slice;
@@ -4381,7 +4639,7 @@ export default function LiveTerminal() {
       accumulator -= stepsToRun;
 
       const meta = replayMetaRef.current;
-      let shouldFlush = false;
+      let eventFlush = false;
       let hitEnd = false;
       const frameCandles: ChartCandle[] = [];
 
@@ -4397,7 +4655,7 @@ export default function LiveTerminal() {
             if (prevF && prevF.time === res.candle.time) frameCandles[frameCandles.length - 1] = res.candle;
             else frameCandles.push(res.candle);
           }
-          if (res.eventOccurred || res.barCompleted) shouldFlush = true;
+          if (res.eventOccurred) eventFlush = true;
         }
       } else if (replayModeRef.current === 'tick') {
         const ticks = replayTicksRef.current;
@@ -4420,7 +4678,7 @@ export default function LiveTerminal() {
             if (prevF && prevF.time === latestChart.time) frameCandles[frameCandles.length - 1] = latestChart;
             else frameCandles.push(latestChart);
           }
-          if (ev) shouldFlush = true;
+          if (ev) eventFlush = true;
         }
       } else {
         const bars = replayBarsRef.current;
@@ -4446,14 +4704,14 @@ export default function LiveTerminal() {
           const nc = toChartCandle(bar);
           barsRef.current.push(bar);
           replayChartCandlesRef.current.push(nc);
-          if (barsRef.current.length > 1000000) {
-            barsRef.current.shift();
-            replayChartCandlesRef.current.shift();
+          if (barsRef.current.length > MAX_REPLAY_WINDOW_BARS + 500) {
+            const trim = barsRef.current.length - MAX_REPLAY_WINDOW_BARS;
+            barsRef.current.splice(0, trim);
+            replayChartCandlesRef.current.splice(0, trim);
           }
           replayCursorRef.current = nextIdx;
           frameCandles.push(nc);
-          shouldFlush = true;
-          if (ev) shouldFlush = true;
+          if (ev) eventFlush = true;
         }
       }
 
@@ -4461,7 +4719,7 @@ export default function LiveTerminal() {
         chartHandleRef.current?.updateTailCandles(frameCandles);
       }
       if (hitEnd) {
-        flushReplayUi();
+        flushReplayUi(true);
         setReplayPlaying(false);
         pushToast({
           kind: 'INFO',
@@ -4471,9 +4729,10 @@ export default function LiveTerminal() {
         });
         return;
       }
-      if (shouldFlush || nowMs - replayLastUiFlushRef.current >= 70) {
+      const replayUiFlushMs = typeof window !== 'undefined' && window.innerWidth < 768 ? 200 : 100;
+      if (eventFlush || nowMs - replayLastUiFlushRef.current >= replayUiFlushMs) {
         replayLastUiFlushRef.current = nowMs;
-        flushReplayUi();
+        flushReplayUi(eventFlush);
       }
       rafId = requestAnimationFrame(frame);
     };
@@ -4483,7 +4742,7 @@ export default function LiveTerminal() {
       stopped = true;
       cancelAnimationFrame(rafId);
       if (isReplayActiveRef.current) {
-        flushReplayUi();
+        flushReplayUi(true);
       }
     };
   }, [
@@ -4515,7 +4774,13 @@ export default function LiveTerminal() {
       const tf = replayTimeframeRef.current || timeframe;
       const rMode = replayModeRef.current === 'tick' || replayPlaybackStyleRef.current === 'tick' ? 'tick' : 'bar';
 
-      // Merge both Grid/Manual history AND Pola N closed trades so Dashboard analytics reflect EVERYTHING!
+      // Merge Grid/Manual, Pola N, AND Jam 04->16 trades strictly from live refs (never stale React closures!)
+      let targetSessionId = savedLiveBacktestSessionId;
+      if (!targetSessionId && savedLiveBacktestSessionPromiseRef.current) {
+        targetSessionId = await savedLiveBacktestSessionPromiseRef.current;
+      }
+      const curSimState = simStateRef.current;
+      const curTimedState = timedStateRef.current;
       const polaNTrades = polaNStateRef.current.logs
         .filter((l) => l.kind === 'TRADE')
         .map((l) => ({
@@ -4534,24 +4799,43 @@ export default function LiveTerminal() {
           reason: l.reason,
           setupTag: `Pola N (${l.reason})`,
         }));
-      const gridTrades = simState.history.map((h) => ({
+      const timedTrades = curTimedState.history.map((h) => ({
+        id: h.id,
+        side: h.side,
+        layers: 1,
+        totalLot: h.lot,
+        avgEntry: h.entryPrice,
+        exitPrice: h.exitPrice,
+        openTime: h.openTime,
+        closeTime: h.closeTime,
+        pnlAccount: h.pnlAccount,
+        pnlIdr: h.pnlIdr,
+        pnlUsd: h.pnlUsd,
+        reason: h.reason,
+        setupTag: h.signalNote ? `Jam 04→16 ${h.signalNote} (${h.reason})` : `Jam 04→16 (${h.reason})`,
+      }));
+      const gridTrades = curSimState.history.map((h) => ({
         ...h,
         setupTag: activeBotStrategy === 'GRID' ? `Grid/Marti (${h.reason})` : `Live BT (${h.reason})`,
       }));
-      const mergedTrades = [...gridTrades, ...polaNTrades].sort(
+      const mergedTrades = [...gridTrades, ...polaNTrades, ...timedTrades].sort(
         (a, b) => new Date(b.closeTime || 0).getTime() - new Date(a.closeTime || 0).getTime(),
       );
 
-      const hasGrid = gridTrades.length > 0 || simState.isRunning;
+      const hasGrid = gridTrades.length > 0 || curSimState.isRunning;
       const hasPolaN = polaNTrades.length > 0 || polaNStateRef.current.isRunning || polaNStateRef.current.pendingOrders.length > 0 || polaNStateRef.current.positions.length > 0;
+      const hasTimed = timedTrades.length > 0 || curTimedState.isRunning || Boolean(curTimedState.position);
+      const activeCount = (hasGrid ? 1 : 0) + (hasPolaN ? 1 : 0) + (hasTimed ? 1 : 0);
       const strategyType =
-        hasGrid && hasPolaN
+        activeCount > 1
           ? 'MIXED'
-          : hasPolaN || activeBotStrategy === 'POLA_N'
-            ? 'POLA_N'
-            : hasGrid || activeBotStrategy === 'GRID'
-              ? 'GRID'
-              : 'MANUAL';
+          : hasTimed || activeBotStrategy === 'TIMED'
+            ? 'TIMED'
+            : hasPolaN || activeBotStrategy === 'POLA_N'
+              ? 'POLA_N'
+              : hasGrid || activeBotStrategy === 'GRID'
+                ? 'GRID'
+                : 'MANUAL';
 
       const cursorTimeMs =
         replayModeRef.current === 'tick'
@@ -4565,9 +4849,11 @@ export default function LiveTerminal() {
         spreadPoints: cfg.spreadPoints,
         pointSize: cfg.pointSize,
         config: cfg,
-        simState,
+        simState: curSimState,
         polaNConfig: polaNConfigRef.current,
         polaNState: polaNStateRef.current,
+        timedConfig: timedConfigRef.current,
+        timedState: curTimedState,
         activeBotStrategy,
         drawings: drawingsRef.current,
       };
@@ -4576,7 +4862,7 @@ export default function LiveTerminal() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId: savedLiveBacktestSessionId,
+          sessionId: targetSessionId,
           ...(savedLiveBacktestSessionNameRef.current ? { name: savedLiveBacktestSessionNameRef.current } : {}),
           symbol: sym,
           timeframe: tf,
@@ -4665,6 +4951,7 @@ export default function LiveTerminal() {
         // Restore full saved session state cleanly AFTER entering isolated replay!
         if (rs?.config) setConfig((prev) => ({ ...prev, ...rs.config }));
         if (rs?.simState) {
+          simStateRef.current = rs.simState;
           setSimState(rs.simState);
           lastToastedHistIdRef.current = rs.simState.history?.[0]?.id ?? null;
         }
@@ -4676,7 +4963,15 @@ export default function LiveTerminal() {
           polaNStateRef.current = rs.polaNState;
           setPolaNState(rs.polaNState);
         }
-        if (rs?.activeBotStrategy === 'POLA_N' || rs?.activeBotStrategy === 'GRID') {
+        if (rs?.timedConfig) {
+          timedConfigRef.current = { ...DEFAULT_TIMED_WINDOW_CONFIG, ...rs.timedConfig };
+          setTimedConfig(timedConfigRef.current);
+        }
+        if (rs?.timedState) {
+          timedStateRef.current = rs.timedState;
+          setTimedState(rs.timedState);
+        }
+        if (rs?.activeBotStrategy === 'POLA_N' || rs?.activeBotStrategy === 'GRID' || rs?.activeBotStrategy === 'TIMED') {
           setActiveBotStrategy(rs.activeBotStrategy);
         }
         if (Array.isArray(rs?.drawings)) {
@@ -5165,8 +5460,253 @@ export default function LiveTerminal() {
 
   return (
     <div className="fixed inset-0 flex flex-col h-[100dvh] max-h-[100dvh] w-full bg-[#FAF9F5] text-[#121212] overflow-hidden overscroll-none">
-      {/* 2-Row Responsive Toolbar */}
-      <header className="shrink-0 bg-white border-b-2 border-[#121212] z-30">
+      {/* ── MOBILE OPSI A: Clean 2-Bar Neo-Brutalist Header (78px total — frees +112px for chart!) ── */}
+      <header className="md:hidden shrink-0 bg-white border-b-2 border-[#121212] z-30 relative">
+        {/* Bar 1 (44px): Back | Pair | TF | Status | More */}
+        <div className="h-11 px-2 flex items-center gap-1.5 bg-[#F0F0F0] border-b border-[#121212]/20">
+          <button
+            type="button"
+            onClick={() => navigate('/dashboard')}
+            className="h-7 w-7 flex items-center justify-center bg-white border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] rounded cursor-pointer shrink-0"
+            aria-label="Kembali ke Dashboard"
+          >
+            <ChevronLeft className="w-4 h-4 stroke-[2.5]" />
+          </button>
+          <div className="flex-1 min-w-0">
+            <BrokerSymbolPicker
+              selectedSymbol={selectedSymbol}
+              fallbackSymbols={symbols.map((s) => ({
+                symbol: s.symbol,
+                source: s.quote.source,
+                connected: s.connected,
+                spreadPoints: s.quote.spreadPoints,
+                digits: s.quote.digits,
+                bid: s.quote.bid,
+                ask: s.quote.ask,
+              }))}
+              catalogCount={catalogCount}
+              catalogUpdatedAt={catalogUpdatedAt}
+              brokerServer={terminalMeta?.server ?? null}
+              syncSignal={catalogSyncSignal}
+              onSelectSymbol={(sym, hint) => void handleSelectSymbol(sym, hint)}
+            />
+          </div>
+          <select
+            value={isReplayActive ? replayTimeframe : timeframe}
+            disabled={isReplayActive && replaySwitchingTf}
+            onChange={(e) => void handleSwitchTimeframe(e.target.value as LiveTimeframe)}
+            aria-label="Timeframe"
+            className="h-7 px-1.5 bg-[#121212] text-white border-2 border-[#121212] rounded font-mono text-[10px] font-black cursor-pointer shrink-0"
+          >
+            {TIMEFRAMES.map((tf) => (
+              <option key={tf} value={tf} className="bg-white text-[#121212]">{tf}</option>
+            ))}
+          </select>
+          <span
+            className={`h-7 px-1.5 rounded border-2 border-[#121212] font-mono text-[9px] font-black uppercase inline-flex items-center gap-1 shrink-0 ${
+              isReplayActive
+                ? 'bg-[#FEF3C7] text-[#92400E]'
+                : isLiveMt5
+                  ? 'bg-[#E7F9F0] text-[#059669]'
+                  : isSimLive
+                    ? 'bg-[#FEF3C7] text-[#B45309]'
+                    : 'bg-white text-[#525252]'
+            }`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${isReplayActive ? 'bg-[#D97706]' : isLiveMt5 ? 'bg-[#059669] animate-pulse' : isSimLive ? 'bg-[#D97706] animate-pulse' : 'bg-[#94A3B8]'}`} />
+            {isReplayActive ? 'BT' : isLiveMt5 ? 'LIVE' : isSimLive ? 'SIM' : 'WAIT'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-label="Menu cepat terminal"
+            className={`h-7 w-7 flex items-center justify-center border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] rounded cursor-pointer shrink-0 ${
+              mobileMenuOpen ? 'bg-[#121212] text-[#FFD000]' : 'bg-white text-[#121212]'
+            }`}
+          >
+            <MoreHorizontal className="w-4 h-4 stroke-[2.5]" />
+          </button>
+        </div>
+
+        {/* Bar 2 (34px): Clean Single-Line Equity + Float + Paper/Real pill */}
+        <div
+          className={`h-[34px] px-2.5 flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums ${
+            combinedFloatAccount > 0.01
+              ? 'bg-[#E7F9F0]'
+              : combinedFloatAccount < -0.01
+                ? 'bg-[#FDECEC]'
+                : 'bg-[#FAF9F5]'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 min-w-0 truncate">
+            <span className="text-[#64748B] font-bold text-[9px]">EQ</span>
+            <strong
+              className={`text-[11px] font-black ${
+                combinedFloatAccount > 0.01 ? 'text-[#065F46]' : combinedFloatAccount < -0.01 ? 'text-[#991B1B]' : 'text-[#121212]'
+              }`}
+            >
+              {formatAccountNumber(combinedEquity, isRealMode && realAcct?.currency === 'USD' ? 2 : 0)}
+            </strong>
+            <span className="text-[9px] text-[#64748B] truncate">
+              {isRealMode && realAcct ? realAcct.currency : `(~$${usdEquity.toFixed(2)})`}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              className={`text-[9.5px] font-black ${
+                combinedFloatAccount > 0.01 ? 'text-[#059669]' : combinedFloatAccount < -0.01 ? 'text-[#DC2626]' : 'text-[#64748B]'
+              }`}
+            >
+              {combinedFloatAccount > 0 ? '+' : ''}{formatAccountNumber(combinedFloatAccount, isRealMode && realAcct?.currency === 'USD' ? 2 : 0)}
+            </span>
+            {!isReplayActive && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (execMode === 'PAPER') {
+                    if (mt5Status?.armed) setExecMode('REAL_MT5');
+                    else setShowRealMt5Modal(true);
+                  } else {
+                    setRealGridRunning(false);
+                    setRealPolaNRunning(false);
+                    setExecMode('PAPER');
+                  }
+                }}
+                className={`px-1.5 py-0.5 rounded border border-[#121212] text-[8.5px] font-black uppercase cursor-pointer ${
+                  isRealMode
+                    ? mt5Status?.armed
+                      ? 'bg-[#DC2626] text-white'
+                      : 'bg-[#FEE2E2] text-[#991B1B]'
+                    : 'bg-[#D1FAE5] text-[#065F46]'
+                }`}
+              >
+                {isRealMode ? (mt5Status?.armed ? 'Real ON' : 'Real ▾') : 'Paper ▾'}
+              </button>
+            )}
+            {isRealMode && (mt5Status?.armed || realSymPositions.length > 0 || realSymOrders.length > 0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm('KILL SWITCH: Disarm + batal pending + tutup posisi Magic ReplayFX?')) {
+                    void handleKillSwitch();
+                  }
+                }}
+                className="px-1.5 py-0.5 rounded border border-[#121212] bg-[#DC2626] text-white text-[8.5px] font-black uppercase cursor-pointer"
+              >
+                Kill
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Mobile Quick Menu Popover */}
+        <AnimatePresence>
+          {mobileMenuOpen && (
+            <>
+              <motion.div
+                key="lt-mob-menu-bg"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-40"
+                onClick={() => setMobileMenuOpen(false)}
+              />
+              <motion.div
+                key="lt-mob-menu-pop"
+                initial={{ opacity: 0, y: -6, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.96 }}
+                transition={{ duration: 0.14 }}
+                className="absolute top-[46px] right-2 z-50 w-[235px] bg-white border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] rounded-lg p-2 font-mono text-[10.5px] space-y-1"
+              >
+                <div className="px-1.5 pb-1 border-b border-[#121212]/15 text-[9px] text-[#64748B] flex items-center justify-between">
+                  <span className="font-black uppercase">Menu Terminal</span>
+                  <span>{liveQuote?.source === 'mt5' && typeof liveQuote.pingMs === 'number' ? `${liveQuote.pingMs.toFixed(0)}ms` : streamStatus}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); setShowBacktestModal(true); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center justify-between cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5"><History className="w-3.5 h-3.5 text-[#D97706]" /> {isReplayActive ? 'Cakupan Backtest' : 'Mode Backtest'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); handleToggleSimulator(); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {simulatorRunning ? <Square className="w-3.5 h-3.5 text-[#DC2626]" /> : <Play className="w-3.5 h-3.5 text-[#059669]" />}
+                  <span>{simulatorRunning ? 'Stop Test Feed' : 'Mulai Test Feed'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); setUseBrokerSpread((v) => !v); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center justify-between cursor-pointer"
+                >
+                  <span>Spread</span>
+                  <span className="text-[9.5px] px-1 bg-[#EBF2FF] text-[#1040C0] border border-[#121212]/30 rounded">{useBrokerSpread ? `LIVE (${config.spreadPoints}pt)` : 'MANUAL'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockTradeAudio();
+                    const next = !soundEnabled;
+                    setSoundEnabled(next);
+                    setTradeSoundEnabled(next);
+                    if (next) playTradeSound('TP', true);
+                  }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center justify-between cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5">{soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-[#059669]" /> : <VolumeX className="w-3.5 h-3.5 text-[#DC2626]" />} Suara SL/TP</span>
+                  <span className="text-[9px] font-black">{soundEnabled ? 'ON' : 'OFF'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); void handlePullFullHistory(false); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#1040C0]" />
+                  <span>Unduh Riwayat {timeframe}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); setShowSetupModal(true); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  <span>Setup MT5 (v3.10)</span>
+                </button>
+                <div className="border-t border-[#121212]/15 pt-1 flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => { setMobileMenuOpen(false); navigate('/live-journal'); }}
+                    className="flex-1 py-1.5 rounded border border-[#121212] bg-white font-black text-[9.5px] uppercase cursor-pointer"
+                  >
+                    Journal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setMobileMenuOpen(false); void (isReplayActive ? handleSaveLiveBacktestToDashboard() : handleSyncToDashboard()); }}
+                    className="flex-1 py-1.5 rounded border border-[#121212] bg-[#EBF2FF] text-[#1040C0] font-black text-[9.5px] uppercase cursor-pointer"
+                  >
+                    {isReplayActive ? 'Simpan→Dash' : 'Dashboard'}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); navigate('/backtest'); }}
+                  className="w-full py-1.5 rounded border border-[#121212] bg-[#FEF3C7] text-[#92400E] font-black text-[9.5px] uppercase cursor-pointer"
+                >
+                  Buka Chart Replay (Dukascopy)
+                </button>
+              </motion.div>
+            </>
+          )}
+        </AnimatePresence>
+      </header>
+
+      {/* ── DESKTOP 2-Row Responsive Toolbar (preserved intact) ── */}
+      <header className="hidden md:block shrink-0 bg-white border-b-2 border-[#121212] z-30">
         <div className="px-1.5 sm:px-3 py-1 sm:py-1.5 flex items-center justify-between gap-1 sm:gap-2">
           <div className="flex items-center gap-1 sm:gap-2 min-w-0">
             <button
@@ -5380,8 +5920,92 @@ export default function LiveTerminal() {
           initial="hidden"
           animate="visible"
           exit="exit"
-          className="shrink-0 bg-[#121212] text-white border-b-2 border-[#FFD000] px-2 sm:px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] font-mono overflow-hidden"
+          className="shrink-0 bg-[#121212] text-white border-b-2 border-[#FFD000] text-[10px] font-mono overflow-hidden"
         >
+          {/* Mobile Opsi A: sleek single-line 36px replay strip */}
+          <div className="md:hidden h-9 px-2 flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1 min-w-0">
+              <span className="px-1 py-0.5 bg-[#FFD000] text-[#121212] font-black uppercase text-[8px] rounded shrink-0">
+                {replayMode === 'tick' ? 'TICK' : 'BAR'}
+              </span>
+              <span className="text-[#34D399] font-bold text-[9.5px] truncate tabular-nums">
+                {formatReplayTs(replayCurrentTimeMs)}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setReplayPlaying(false);
+                  stepReplayTo(replayCursorRef.current - 1, false);
+                }}
+                disabled={replayCursor <= 0}
+                aria-label="Mundur 1 langkah"
+                className="h-6 w-6 flex items-center justify-center bg-white/10 hover:bg-white/20 disabled:opacity-40 border border-white/20 rounded cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setReplayPlaying((p) => !p)}
+                aria-label={replayPlaying ? 'Pause replay' : 'Play replay'}
+                className={`h-6 px-2 flex items-center gap-0.5 font-black uppercase text-[9px] border rounded cursor-pointer ${
+                  replayPlaying ? 'bg-[#F59E0B] text-[#121212] border-[#F59E0B]' : 'bg-[#059669] text-white border-[#059669]'
+                }`}
+              >
+                {replayPlaying ? <Pause className="w-3 h-3 fill-current" /> : <Play className="w-3 h-3 fill-current" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setReplayPlaying(false);
+                  if (replayModeRef.current === 'bar' && replayPlaybackStyleRef.current === 'tick') {
+                    stepReplaySmoothTick();
+                  } else {
+                    stepReplayTo(replayCursorRef.current + 1, true);
+                  }
+                }}
+                disabled={replayCursor >= replayTotal - 1}
+                aria-label="Maju 1 langkah"
+                className="h-6 w-6 flex items-center justify-center bg-white/10 hover:bg-white/20 disabled:opacity-40 border border-white/20 rounded cursor-pointer"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              {replayMode === 'bar' && (
+                <button
+                  type="button"
+                  onClick={() => setReplayPlaybackStyle((st) => (st === 'tick' ? 'bar' : 'tick'))}
+                  className={`h-6 px-1.5 font-black uppercase text-[8.5px] border border-white/25 rounded cursor-pointer ${
+                    replayPlaybackStyle === 'tick' ? 'bg-[#059669] text-white' : 'bg-[#2563EB] text-white'
+                  }`}
+                >
+                  {replayPlaybackStyle}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const speeds: Array<1 | 2 | 5 | 10 | 25> = [1, 2, 5, 10, 25];
+                  setReplaySpeed((s) => speeds[(speeds.indexOf(s) + 1) % speeds.length]);
+                }}
+                className="h-6 px-1.5 bg-white/10 border border-white/20 rounded font-black text-[9px] cursor-pointer"
+                aria-label={`Kecepatan ${replaySpeed}x`}
+              >
+                {replaySpeed}x
+              </button>
+              <button
+                type="button"
+                onClick={handleExitLiveBacktest}
+                aria-label="Keluar backtest"
+                className="h-6 px-1.5 bg-[#DC2626] text-white font-black uppercase text-[8.5px] border border-white/25 rounded cursor-pointer"
+              >
+                Exit
+              </button>
+            </div>
+          </div>
+
+          {/* Desktop full replay bar (preserved intact) */}
+          <div className="hidden md:flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5">
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0 max-w-full">
             <span className="px-1.5 py-0.5 bg-[#FFD000] text-[#121212] font-black uppercase text-[9px] shrink-0">
               BACKTEST ({replaySource === 'mt5' ? 'MT5' : 'SIM'} {replayMode === 'tick' ? 'TICK' : 'BAR'})
@@ -5518,13 +6142,14 @@ export default function LiveTerminal() {
               Keluar Live
             </button>
           </div>
+          </div>
         </motion.div>
       )}
       </AnimatePresence>
 
-      {/* Dedicated Telemetry Bar (Bid/Ask/Ping/Stream) */}
+      {/* Dedicated Telemetry Bar (Desktop only — tucked cleanly inside ⋯ menu on mobile) */}
       {(selectedSymbol || isReplayActive) && (
-        <div className="shrink-0 bg-white border-b border-[#121212]/25 px-2 sm:px-3 py-0.5 sm:py-1 flex flex-nowrap overflow-x-auto scrollbar-none whitespace-nowrap items-center gap-x-2.5 text-[9.5px] sm:text-[10px] font-mono tabular-nums">
+        <div className="hidden md:flex shrink-0 bg-white border-b border-[#121212]/25 px-3 py-1 flex-nowrap overflow-x-auto scrollbar-none whitespace-nowrap items-center gap-x-2.5 text-[10px] font-mono tabular-nums">
           <strong className="text-[10px] sm:text-[11px] shrink-0">{displaySymbol}</strong>
           <span className="text-[#DC2626] font-bold shrink-0">Bid {metrics.bid > 0 ? metrics.bid.toFixed(liveQuote?.digits ?? 2) : '--'}</span>
           <span className="text-[#2563EB] font-bold shrink-0">Ask {metrics.ask > 0 ? metrics.ask.toFixed(liveQuote?.digits ?? 2) : '--'}</span>
@@ -5562,10 +6187,10 @@ export default function LiveTerminal() {
         </div>
       )}
 
-      {/* Dedicated Pinned Equity Strip — Always visible in its own spot on BOTH Mobile & Desktop (never pushed right or scrolled away!) */}
+      {/* Dedicated Pinned Equity Strip (Desktop only — mobile has clean Bar 2 above!) */}
       {(selectedSymbol || isReplayActive) && (
         <div
-          className={`shrink-0 border-b-2 border-[#121212] px-2 sm:px-3 py-1 font-mono tabular-nums flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 transition-colors ${
+          className={`hidden md:flex shrink-0 border-b-2 border-[#121212] px-3 py-1 font-mono tabular-nums flex-wrap items-center justify-between gap-x-3 gap-y-0.5 transition-colors ${
             combinedFloatAccount > 0.01
               ? 'bg-[#E7F9F0]'
               : combinedFloatAccount < -0.01
@@ -5713,103 +6338,60 @@ export default function LiveTerminal() {
         </div>
       )}
 
-      {/* Mobile View Mode Switcher: SPLIT (default — Chart + Grid/Bot/Order simultaneously!) | CHART | PANEL */}
-      <div className="md:hidden shrink-0 grid grid-cols-3 border-b-2 border-[#121212] bg-[#FAF9F5]">
-        {([
-          { id: 'split' as const, label: `Split (${isRealMode ? realSymPositions.length : (simState.positions.length + polaNState.positions.length)})`, activeBg: 'bg-[#FFD000]', activeText: 'text-[#121212]' },
-          { id: 'chart' as const, label: 'Chart Full', activeBg: 'bg-[#121212]', activeText: 'text-white' },
-          { id: 'panel' as const, label: 'Panel Full', activeBg: 'bg-[#121212]', activeText: 'text-white' },
-        ]).map((tabItem, idx) => {
-          const isAct = mobileTab === tabItem.id;
-          return (
-            <button
-              key={tabItem.id}
-              type="button"
-              onClick={() => setMobileTab(tabItem.id)}
-              className={`relative py-1.5 text-[10px] font-mono font-black uppercase cursor-pointer transition-colors ${
-                idx < 2 ? 'border-r border-[#121212]' : ''
-              } ${isAct ? tabItem.activeText : 'text-[#121212]'}`}
-            >
-              {isAct && (
-                <motion.span
-                  layoutId="lt-mobile-tab-bg"
-                  transition={MICRO_SPRING}
-                  className={`absolute inset-0 ${tabItem.activeBg}`}
-                  aria-hidden="true"
-                />
-              )}
-              <span className="relative z-10">{tabItem.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Main Split Workspace — Directly Reusing Chart Replay's Components */}
+      {/* Main Split Workspace — Desktop: side-by-side; Mobile: spacious Opsi A tab views */}
       <div className="flex-1 flex flex-col md:flex-row min-h-0 min-w-0 overflow-hidden">
-        {/* Chart Area: visible in 'split' (top ~42dvh so Grid/Bot settings stay visible underneath!) and 'chart' (full) */}
+        {/* Chart Area: Desktop always visible; Mobile visible when mobileNav === 'chart' */}
         <div
           className={`relative min-w-0 min-h-0 bg-white ${
-            mobileTab === 'split'
-              ? 'flex flex-col shrink-0 h-[40dvh] min-h-[210px] max-h-[45dvh] border-b-2 border-[#121212] md:flex-1 md:h-auto md:min-h-0 md:max-h-none md:border-b-0'
-              : mobileTab === 'chart'
-                ? 'flex flex-col flex-1'
-                : 'hidden md:flex md:flex-col md:flex-1'
+            mobileNav === 'chart' ? 'flex flex-col flex-1' : 'hidden md:flex md:flex-col md:flex-1'
           }`}
         >
           <div className="relative flex-1 min-h-0 w-full flex overflow-hidden">
             {showDrawingTools && (
-              <>
-                {/* Mobile Persistent Compact LEFT Drawing Rail (always visible on left edge, never hidden in a sheet) */}
-                <div className="md:hidden shrink-0 h-full overflow-hidden z-20">
-                  <DrawingToolbar
-                    compact
-                    layoutIdPrefix="lt-mob-draw"
-                    activeTool={activeTool}
-                    onToolChange={setActiveTool}
-                    onDeleteSelected={() => {
-                      if (!selectedDrawingId) return;
-                      handleDrawingsChange(drawings.filter((d) => d.id !== selectedDrawingId));
-                      setSelectedDrawingId(null);
-                    }}
-                    onDeleteAll={() => {
-                      handleDrawingsChange([]);
-                      setSelectedDrawingId(null);
-                    }}
-                    hasSelectedDrawing={Boolean(selectedDrawingId)}
-                    hasDrawings={drawings.length > 0}
-                    lockRR={lockRR}
-                    onToggleLockRR={() => setLockRR((v) => !v)}
-                    isAiCopilotOpen={isAiCopilotOpen}
-                    onToggleAiCopilot={() => setIsAiCopilotOpen((v) => !v)}
-                  />
-                </div>
-                {/* Desktop LEFT Drawing Toolbar */}
-                <div className="hidden md:block shrink-0 p-1 bg-[#FAF9F5] border-r-2 border-[#121212] overflow-y-auto z-20">
-                  <DrawingToolbar
-                    layoutIdPrefix="lt-desk-draw"
-                    activeTool={activeTool}
-                    onToolChange={setActiveTool}
-                    onDeleteSelected={() => {
-                      if (!selectedDrawingId) return;
-                      handleDrawingsChange(drawings.filter((d) => d.id !== selectedDrawingId));
-                      setSelectedDrawingId(null);
-                    }}
-                    onDeleteAll={() => {
-                      handleDrawingsChange([]);
-                      setSelectedDrawingId(null);
-                    }}
-                    hasSelectedDrawing={Boolean(selectedDrawingId)}
-                    hasDrawings={drawings.length > 0}
-                    lockRR={lockRR}
-                    onToggleLockRR={() => setLockRR((v) => !v)}
-                    isAiCopilotOpen={isAiCopilotOpen}
-                    onToggleAiCopilot={() => setIsAiCopilotOpen((v) => !v)}
-                  />
-                </div>
-              </>
+              <div className="hidden md:block shrink-0 p-1 bg-[#FAF9F5] border-r-2 border-[#121212] overflow-y-auto z-20">
+                <DrawingToolbar
+                  layoutIdPrefix="lt-desk-draw"
+                  activeTool={activeTool}
+                  onToolChange={setActiveTool}
+                  onDeleteSelected={() => {
+                    if (!selectedDrawingId) return;
+                    handleDrawingsChange(drawings.filter((d) => d.id !== selectedDrawingId));
+                    setSelectedDrawingId(null);
+                  }}
+                  onDeleteAll={() => {
+                    handleDrawingsChange([]);
+                    setSelectedDrawingId(null);
+                  }}
+                  hasSelectedDrawing={Boolean(selectedDrawingId)}
+                  hasDrawings={drawings.length > 0}
+                  lockRR={lockRR}
+                  onToggleLockRR={() => setLockRR((v) => !v)}
+                  isAiCopilotOpen={isAiCopilotOpen}
+                  onToggleAiCopilot={() => setIsAiCopilotOpen((v) => !v)}
+                />
+              </div>
             )}
 
             <div ref={chartAreaRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden touch-none overscroll-none">
+              {/* Mobile Collapsible Slim Translucent LEFT Drawing Rail (32px, 1-tap fold!) */}
+              <MobileDrawingRail
+                layoutIdPrefix="lt-mob-rail"
+                activeTool={activeTool}
+                onToolChange={setActiveTool}
+                onDeleteSelected={() => {
+                  if (!selectedDrawingId) return;
+                  handleDrawingsChange(drawings.filter((d) => d.id !== selectedDrawingId));
+                  setSelectedDrawingId(null);
+                }}
+                onDeleteAll={() => {
+                  handleDrawingsChange([]);
+                  setSelectedDrawingId(null);
+                }}
+                hasSelectedDrawing={Boolean(selectedDrawingId)}
+                hasDrawings={drawings.length > 0}
+                lockRR={lockRR}
+                onToggleLockRR={() => setLockRR((v) => !v)}
+              />
               <CandlestickChart
                 ref={chartHandleRef}
                 candles={candles}
@@ -5850,6 +6432,8 @@ export default function LiveTerminal() {
                 hasOpenPositions={isRealMode ? realSymPositions.length > 0 : (simState.positions.length > 0 || polaNState.positions.length > 0)}
                 overlayLines={overlayLines}
                 polaNVisual={polaNVisual}
+                isLiveMode={!isReplayActive}
+                currentTimeMs={isReplayActive ? replayCurrentTimeMs : (liveQuote?.timeMs ?? null)}
               />
 
               {/* Non-blocking Loading / Detailed Deep History Download Progress Card / Edge Reached Notice */}
@@ -6030,34 +6614,82 @@ export default function LiveTerminal() {
             </div>
           </div>
 
-          {/* Unified Mobile Floating Draggable BUY / SELL Pill (matches Chart Replay exactly) */}
-          <QuickTradePill
-            className="md:hidden"
-            visible={Boolean((selectedSymbol || isReplayActive) && mobileTab === 'chart')}
-            onBuy={() => handleManualEntry('BUY')}
-            onSell={() => handleManualEntry('SELL')}
-            buySubLabel={metrics.ask > 0 ? metrics.ask.toFixed(liveQuote?.digits ?? 2) : undefined}
-            sellSubLabel={metrics.bid > 0 ? metrics.bid.toFixed(liveQuote?.digits ?? 2) : undefined}
-            buyDisabled={metrics.ask <= 0}
-            sellDisabled={metrics.bid <= 0}
-            openCount={isRealMode ? realSymPositions.length : simState.positions.length}
-            bottomBoundarySelector=""
-            bottomReservedPx={26}
-            resetKey={`${selectedSymbol}-${timeframe}-${isReplayActive}`}
-          />
+          {/* Opsi A Mobile Docked SELL | − LOT + | BUY bar (zero overlap with candles/volume!) */}
+          {(selectedSymbol || isReplayActive) && (
+            <MobileDockedOrderBar
+              bidLabel={metrics.bid > 0 ? metrics.bid.toFixed(liveQuote?.digits ?? 2) : '--'}
+              askLabel={metrics.ask > 0 ? metrics.ask.toFixed(liveQuote?.digits ?? 2) : '--'}
+              lot={mobileLot}
+              lotStep={config.brokerSpec?.lotStep && config.brokerSpec.lotStep > 0 ? config.brokerSpec.lotStep : 0.01}
+              minLot={config.brokerSpec?.minLot && config.brokerSpec.minLot > 0 ? config.brokerSpec.minLot : 0.01}
+              maxLot={config.brokerSpec?.maxBrokerLot && config.brokerSpec.maxBrokerLot > 0 ? config.brokerSpec.maxBrokerLot : 200}
+              onLotChange={setMobileLot}
+              onSell={() => handleManualEntry('SELL', mobileLot)}
+              onBuy={() => handleManualEntry('BUY', mobileLot)}
+              sellDisabled={metrics.bid <= 0}
+              buyDisabled={metrics.ask <= 0}
+            />
+          )}
         </div>
 
-        {/* Unified Right Sidebar: Account strip + Compact Collapsible Bot Grid + OrderPanel (ZERO duplicate modes!) */}
+        {/* Mobile Full-View AI Copilot Tab */}
+        {mobileNav === 'ai' && (
+          <div className="md:hidden flex-1 min-h-0 overflow-y-auto bg-[#F4F4F0] p-2">
+            <AiReplayCopilot
+              className="!w-full"
+              symbol={displaySymbol}
+              timeframe={isReplayActive ? replayTimeframe : timeframe}
+              currentPrice={metrics.bid}
+              candles={candles}
+              balance={usdBalance}
+              recentTrades={simState.history}
+              initialStrategyBias={aiStrategyHint}
+              onApplySignal={handleApplyAiSignal}
+              onExecuteMarket={(p) =>
+                handleOrderPanelOpenTrade({
+                  side: p.side,
+                  entryPrice: p.entryPrice,
+                  slPrice: p.slPrice || 0,
+                  tpPrice: p.tpPrice || 0,
+                  volume: mobileLot,
+                  riskAmount: 0,
+                })
+              }
+              onPlacePending={(p) =>
+                handleOrderPanelPlacePending({
+                  orderType: p.orderType as OrderExecutionType,
+                  side: p.side,
+                  entryPrice: p.price,
+                  slPrice: p.slPrice || 0,
+                  tpPrice: p.tpPrice || 0,
+                  volume: mobileLot,
+                  riskAmount: 0,
+                })
+              }
+              onAddDrawings={(items) => handleDrawingsChange([...drawingsRef.current, ...items])}
+              onClearDrawings={() => {
+                handleDrawingsChange([]);
+                setSelectedDrawingId(null);
+              }}
+              isLiveRealMode={!isReplayActive}
+              mcpEnabled={mcpEnabled}
+              onToggleMcp={setMcpEnabled}
+              mcpStatus={mcpStatus}
+              onClose={() => setMobileNav('chart')}
+            />
+          </div>
+        )}
+
+        {/* Unified Right Sidebar (Desktop: always visible; Mobile: shown cleanly in Order or Bot tab!) */}
         <aside
           className={`w-full md:w-72 lg:w-80 shrink-0 md:border-l-2 border-[#121212] bg-[#F4F4F0] min-h-0 overflow-hidden flex-col ${
-            mobileTab === 'split'
-              ? 'flex flex-1 md:flex-none md:h-full'
-              : mobileTab === 'panel'
-                ? 'flex flex-1 h-full md:flex-none'
-                : 'hidden md:flex md:flex-none md:h-full'
+            mobileNav === 'order' || mobileNav === 'bot'
+              ? 'flex flex-1 h-full md:flex-none'
+              : 'hidden md:flex md:flex-none md:h-full'
           }`}
         >
           <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+            <div className={mobileNav === 'order' ? 'hidden md:block' : 'block'}>
             <BotStrategyPanel
               activeStrategy={activeBotStrategy}
               onChangeStrategy={setActiveBotStrategy}
@@ -6152,7 +6784,76 @@ export default function LiveTerminal() {
                   setPolaNState(fresh);
                 },
               }}
+              timedProps={{
+                symbol: displaySymbol,
+                digits: liveQuote?.digits ?? 2,
+                config: timedConfig,
+                acctConfig: config,
+                state: timedState,
+                metrics: timedMetrics,
+                isRealMode,
+                onConfigChange: (patch) => {
+                  const next = { ...timedConfigRef.current, ...patch };
+                  timedConfigRef.current = next;
+                  setTimedConfig(next);
+                },
+                onToggleBot: () => {
+                  if (isRealMode) {
+                    pushToast({
+                      kind: 'INFO',
+                      symbol: selectedSymbol,
+                      title: 'Strategi Jam 04→16 (Paper)',
+                      message: 'Mode aman aktif: beralih ke PAPER atau Backtest untuk menjalankan strategi otomatis.',
+                    });
+                    return;
+                  }
+                  const nextRunning = !timedStateRef.current.isRunning;
+                  const next: TimedWindowState = {
+                    ...timedStateRef.current,
+                    isRunning: nextRunning,
+                    statusNote: nextRunning ? 'Menunggu jam entry...' : 'Dijeda',
+                  };
+                  timedStateRef.current = next;
+                  setTimedState(next);
+                  pushToast({
+                    kind: 'INFO',
+                    symbol: displaySymbol,
+                    title: nextRunning ? 'Jam 04→16 AKTIF' : 'Jam 04→16 Pause',
+                    message: next.statusNote,
+                  });
+                },
+                onManualEntry: () => {
+                  if (isRealMode) return;
+                  const q = liveQuoteRef.current;
+                  const bid = metrics.bid || q?.bid || 0;
+                  const ask = metrics.ask || q?.ask || bid;
+                  const tMs = isReplayActiveRef.current ? replayCurrentTimeMsRef.current : (q?.timeMs || Date.now());
+                  const snap = computeTimedEmaSnapshot(barsRef.current, timedConfigRef.current, (bid + ask) / 2);
+                  const res = openTimedWindowManual(timedStateRef.current, bid, ask, tMs, combinedBalance, timedConfigRef.current, configRef.current, snap);
+                  timedStateRef.current = res.state;
+                  setTimedState(res.state);
+                  if (res.event) pushToast({ kind: 'INFO', symbol: displaySymbol, title: 'Jam 04→16 Entry', message: res.event.message });
+                },
+                onManualClose: () => {
+                  if (isRealMode) return;
+                  const q = liveQuoteRef.current;
+                  const bid = metrics.bid || q?.bid || 0;
+                  const ask = metrics.ask || q?.ask || bid;
+                  const tMs = isReplayActiveRef.current ? replayCurrentTimeMsRef.current : (q?.timeMs || Date.now());
+                  const res = closeTimedWindowPositionManual(timedStateRef.current, bid, ask, tMs, configRef.current);
+                  timedStateRef.current = res.state;
+                  setTimedState(res.state);
+                  if (res.event) pushToast({ kind: 'INFO', symbol: displaySymbol, title: 'Jam 04→16 Close', message: res.event.message });
+                },
+                onReset: () => {
+                  const fresh = createInitialTimedWindowState();
+                  timedStateRef.current = fresh;
+                  setTimedState(fresh);
+                },
+              }}
             />
+            </div>
+            <div className={mobileNav === 'bot' ? 'hidden md:block' : 'block'}>
             <OrderPanel
               ref={orderPanelRef}
               symbol={displaySymbol}
@@ -6188,9 +6889,50 @@ export default function LiveTerminal() {
               contractSizeOverride={activeContractSize}
               digitsOverride={liveQuote?.digits ?? 2}
             />
+            </div>
           </div>
         </aside>
       </div>
+
+      {/* ── MOBILE OPSI A: Clean 4-Tab Bottom Navigation Bar ── */}
+      <nav
+        aria-label="Navigasi Terminal Mobile"
+        className="md:hidden shrink-0 h-12 bg-white border-t-2 border-[#121212] pb-[env(safe-area-inset-bottom)] grid grid-cols-4 font-mono text-[9.5px] font-black uppercase select-none z-30"
+      >
+        {([
+          { id: 'chart' as const, label: 'Chart', icon: CandleIcon },
+          { id: 'order' as const, label: 'Order', icon: ReceiptText },
+          { id: 'bot' as const, label: 'Bot', icon: Bot },
+          { id: 'ai' as const, label: 'AI', icon: Sparkles },
+        ]).map((tab, idx) => {
+          const Icon = tab.icon;
+          const active = mobileNav === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                if (tab.id === 'ai') unlockTradeAudio();
+                setMobileNav(tab.id);
+              }}
+              className={`relative flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                idx < 3 ? 'border-r border-[#121212]/15' : ''
+              } ${active ? 'text-[#121212]' : 'text-[#64748B]'}`}
+            >
+              {active && (
+                <motion.span
+                  layoutId="lt-bottom-nav-act"
+                  transition={MICRO_SPRING}
+                  className="absolute inset-0 bg-[#FFD000]"
+                  aria-hidden="true"
+                />
+              )}
+              <Icon className="relative z-10 w-4 h-4 stroke-[2.2]" />
+              <span className="relative z-10 leading-none">{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
 
       {/* Live Tick Coverage & Isolated Backtest Modal */}
       <LiveBacktestModal

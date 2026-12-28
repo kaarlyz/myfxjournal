@@ -284,6 +284,7 @@ class LiveQuoteHub extends EventEmitter {
   private simPointSize = 0.01;
   private simDigits = 2;
   private flushTimer: NodeJS.Timeout | null = null;
+  private flushInFlight = false;
   private historyLoaded = false;
 
   constructor() {
@@ -496,76 +497,132 @@ class LiveQuoteHub extends EventEmitter {
       }
     }
     if (!anyDirty) return;
+    if (!force && this.flushInFlight) return;
     const now = Date.now();
-    try {
-      fs.mkdirSync(LIVE_HISTORY_DIR, { recursive: true });
-      for (const store of this.symbols.values()) {
-        if (!store.dirty && !store.hasLegacyJson && !store.ticksDirty && store.dirtyTfs.size === 0) continue;
-        const symbol = store.quote.symbol;
-        const source = store.quote.source;
-        const writtenTfs: LiveTimeframe[] = [];
-        let pendingTfsRemain = false;
 
-        for (const tf of Array.from(store.dirtyTfs)) {
-          const list = store.bars[tf];
-          const minInterval = list.length > 50_000 ? 30_000 : list.length > 10_000 ? 15_000 : 8_000;
-          if (!force && !store.hasLegacyJson && store.lastTfFlushAt[tf] > 0 && now - store.lastTfFlushAt[tf] < minInterval) {
-            pendingTfsRemain = true;
-            continue;
+    if (force) {
+      // Synchronous flush strictly on forced shutdown
+      try {
+        fs.mkdirSync(LIVE_HISTORY_DIR, { recursive: true });
+        for (const store of this.symbols.values()) {
+          if (!store.dirty && !store.hasLegacyJson && !store.ticksDirty && store.dirtyTfs.size === 0) continue;
+          const symbol = store.quote.symbol;
+          const source = store.quote.source;
+          for (const tf of Array.from(store.dirtyTfs)) {
+            const csvPath = this.getTfCsvFilePath(symbol, source, tf);
+            const csvTmp = `${csvPath}.tmp`;
+            fs.writeFileSync(csvTmp, this.serializeBarsCsv(store.bars[tf]));
+            fs.renameSync(csvTmp, csvPath);
+            store.lastTfFlushAt[tf] = now;
+            store.dirtyTfs.delete(tf);
           }
-          const csvPath = this.getTfCsvFilePath(symbol, source, tf);
-          const csvTmp = `${csvPath}.tmp`;
-          fs.writeFileSync(csvTmp, this.serializeBarsCsv(list));
-          fs.renameSync(csvTmp, csvPath);
-          store.lastTfFlushAt[tf] = now;
-          writtenTfs.push(tf);
-        }
-        for (const tf of writtenTfs) {
-          store.dirtyTfs.delete(tf);
-        }
-
-        if (store.dirty || store.hasLegacyJson || writtenTfs.length > 0) {
-          const metaPath = this.getMetaFilePath(symbol, source);
-          const metaTmp = `${metaPath}.tmp`;
-          const metaPayload = {
-            symbol,
-            source,
-            digits: store.quote.digits,
-            pointSize: store.quote.pointSize,
-            contractSize: store.quote.contractSize,
-            spreadPoints: store.quote.spreadPoints,
-            lastBid: store.quote.bid,
-            lastAsk: store.quote.ask,
-            lastTimeMs: store.quote.timeMs,
-          };
-          fs.writeFileSync(metaTmp, JSON.stringify(metaPayload));
-          fs.renameSync(metaTmp, metaPath);
-        }
-
-        if (store.hasLegacyJson && !pendingTfsRemain) {
-          const legacyPath = this.getLegacyBarsFilePath(symbol, source);
-          try {
-            if (fs.existsSync(legacyPath)) fs.unlinkSync(legacyPath);
-          } catch {
-            // non-fatal cleanup error
+          if (store.dirty || store.hasLegacyJson) {
+            const metaPath = this.getMetaFilePath(symbol, source);
+            const metaTmp = `${metaPath}.tmp`;
+            fs.writeFileSync(metaTmp, JSON.stringify({
+              symbol,
+              source,
+              digits: store.quote.digits,
+              pointSize: store.quote.pointSize,
+              contractSize: store.quote.contractSize,
+              spreadPoints: store.quote.spreadPoints,
+              lastBid: store.quote.bid,
+              lastAsk: store.quote.ask,
+              lastTimeMs: store.quote.timeMs,
+            }));
+            fs.renameSync(metaTmp, metaPath);
           }
-          store.hasLegacyJson = false;
+          if (store.ticksDirty) {
+            const ticksPath = this.getTicksFilePath(symbol, source);
+            const ticksTmp = `${ticksPath}.tmp`;
+            const jsonl = store.tickLog.map((t) => JSON.stringify(t)).join('\n');
+            fs.writeFileSync(ticksTmp, jsonl ? `${jsonl}\n` : '');
+            fs.renameSync(ticksTmp, ticksPath);
+            store.ticksDirty = false;
+          }
+          store.dirty = false;
         }
-
-        if (store.ticksDirty) {
-          const ticksPath = this.getTicksFilePath(symbol, source);
-          const ticksTmp = `${ticksPath}.tmp`;
-          const jsonl = store.tickLog.map((t) => JSON.stringify(t)).join('\n');
-          fs.writeFileSync(ticksTmp, jsonl ? `${jsonl}\n` : '');
-          fs.renameSync(ticksTmp, ticksPath);
-          store.ticksDirty = false;
-        }
-
-        store.dirty = pendingTfsRemain;
+      } catch {
+        // non-fatal disk flush error
       }
-    } catch {
-      // non-fatal disk flush error
+      return;
     }
+
+    this.flushInFlight = true;
+    void (async () => {
+      try {
+        await fs.promises.mkdir(LIVE_HISTORY_DIR, { recursive: true });
+        for (const store of this.symbols.values()) {
+          if (!store.dirty && !store.hasLegacyJson && !store.ticksDirty && store.dirtyTfs.size === 0) continue;
+          const symbol = store.quote.symbol;
+          const source = store.quote.source;
+          const writtenTfs: LiveTimeframe[] = [];
+          let pendingTfsRemain = false;
+
+          for (const tf of Array.from(store.dirtyTfs)) {
+            const list = store.bars[tf];
+            // Throttle giant 50k-250k CSV flushes to every 2 minutes so live SSE/HTTP stays silky smooth
+            const minInterval = list.length > 50_000 ? 120_000 : list.length > 10_000 ? 45_000 : 12_000;
+            if (!store.hasLegacyJson && store.lastTfFlushAt[tf] > 0 && now - store.lastTfFlushAt[tf] < minInterval) {
+              pendingTfsRemain = true;
+              continue;
+            }
+            const csvPath = this.getTfCsvFilePath(symbol, source, tf);
+            const csvTmp = `${csvPath}.tmp`;
+            await fs.promises.writeFile(csvTmp, this.serializeBarsCsv(list));
+            await fs.promises.rename(csvTmp, csvPath);
+            store.lastTfFlushAt[tf] = now;
+            writtenTfs.push(tf);
+          }
+          for (const tf of writtenTfs) {
+            store.dirtyTfs.delete(tf);
+          }
+
+          if (store.dirty || store.hasLegacyJson || writtenTfs.length > 0) {
+            const metaPath = this.getMetaFilePath(symbol, source);
+            const metaTmp = `${metaPath}.tmp`;
+            const metaPayload = {
+              symbol,
+              source,
+              digits: store.quote.digits,
+              pointSize: store.quote.pointSize,
+              contractSize: store.quote.contractSize,
+              spreadPoints: store.quote.spreadPoints,
+              lastBid: store.quote.bid,
+              lastAsk: store.quote.ask,
+              lastTimeMs: store.quote.timeMs,
+            };
+            await fs.promises.writeFile(metaTmp, JSON.stringify(metaPayload));
+            await fs.promises.rename(metaTmp, metaPath);
+          }
+
+          if (store.hasLegacyJson && !pendingTfsRemain) {
+            const legacyPath = this.getLegacyBarsFilePath(symbol, source);
+            try {
+              if (fs.existsSync(legacyPath)) await fs.promises.unlink(legacyPath);
+            } catch {
+              // non-fatal cleanup error
+            }
+            store.hasLegacyJson = false;
+          }
+
+          if (store.ticksDirty) {
+            const ticksPath = this.getTicksFilePath(symbol, source);
+            const ticksTmp = `${ticksPath}.tmp`;
+            const jsonl = store.tickLog.map((t) => JSON.stringify(t)).join('\n');
+            await fs.promises.writeFile(ticksTmp, jsonl ? `${jsonl}\n` : '');
+            await fs.promises.rename(ticksTmp, ticksPath);
+            store.ticksDirty = false;
+          }
+
+          store.dirty = pendingTfsRemain;
+        }
+      } catch {
+        // non-fatal disk flush error
+      } finally {
+        this.flushInFlight = false;
+      }
+    })();
   }
 
   private getOrCreateStore(rawSymbol: string, digits: number, pointSize: number, contractSize: number, source: QuoteSource): SymbolStore {

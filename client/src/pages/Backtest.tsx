@@ -41,12 +41,18 @@ import {
   Info,
   BarChart2,
   Sparkles,
+  MoreHorizontal,
+  ReceiptText,
+  Bot,
+  CandlestickChart as CandleIcon,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { format } from 'date-fns';
 import { CandlestickChart, CandlestickChartHandle, ChartCandle, ChartIndicators, ChartOverlayLine, DrawingItem, PlannedOrderPreview } from '../components/backtest/TradingViewChart';
 import { SHEET_SPRING, MICRO_SPRING } from '../utils/motionPresets';
 import { DrawingToolbar, DrawingTool } from '../components/backtest/DrawingToolbar';
+import { MobileDrawingRail } from '../components/backtest/MobileDrawingRail';
+import { MobileDockedOrderBar } from '../components/backtest/MobileDockedOrderBar';
 import { ReplayControls, ReplaySpeed, ReplayPlaybackStyle, ChartTimeframe, AppMode } from '../components/backtest/ReplayControls';
 import { QuickTradePill } from '../components/backtest/QuickTradePill';
 import { buildSyntheticCandlePath } from '../components/backtest/microTickHelper';
@@ -75,6 +81,18 @@ import {
   stepPolaNBar,
   toTimeMs,
 } from '../components/backtest/polaNEngine';
+import {
+  DEFAULT_TIMED_WINDOW_CONFIG,
+  TimedWindowConfig,
+  TimedWindowState,
+  buildTimedWindowOverlayLines,
+  closeTimedWindowPositionManual,
+  computeTimedEmaSnapshot,
+  computeTimedWindowMetrics,
+  createInitialTimedWindowState,
+  openTimedWindowManual,
+  stepTimedWindowBar,
+} from '../components/backtest/timedWindowEngine';
 import {
   DEFAULT_MARTINGALE_CONFIG,
   MartingaleConfig,
@@ -168,7 +186,22 @@ export default function Backtest() {
   const smoothIdxRef = useRef<number>(0);
   const mobileChartHandleRef = useRef<CandlestickChartHandle | null>(null);
   const desktopChartHandleRef = useRef<CandlestickChartHandle | null>(null);
-  const [showMobileDrawingRail, setShowMobileDrawingRail] = useState<boolean>(true);
+  const [mobileNav, setMobileNav] = useState<'chart' | 'order' | 'bot' | 'ai'>('chart');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
+  const [mobileLot, setMobileLot] = useState<number>(0.01);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false,
+  );
+  const isMobileViewportRef = useRef<boolean>(isMobileViewport);
+  isMobileViewportRef.current = isMobileViewport;
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
   const [followReplay, setFollowReplay] = useState<boolean>(true);
 
   // ── Single Source of Truth for Trades ──
@@ -459,7 +492,7 @@ export default function Backtest() {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isOrderPanelOpen, setIsOrderPanelOpen] = useState<boolean>(true);
   const [rightSidebarTab, setRightSidebarTab] = useState<'ORDER' | 'MARTINGALE'>('ORDER');
-  const [isAiCopilotOpen, setIsAiCopilotOpen] = useState<boolean>(true);
+  const [isAiCopilotOpen, setIsAiCopilotOpen] = useState<boolean>(false);
 
   // ── MT5-Style Martingale Grid Simulator State (isolated from standard replay sessions) ──
   const [martingaleConfig, setMartingaleConfig] = useState<MartingaleConfig>(DEFAULT_MARTINGALE_CONFIG);
@@ -467,6 +500,24 @@ export default function Backtest() {
     createInitialMartingaleState(DEFAULT_MARTINGALE_CONFIG),
   );
   const [activeBotStrategy, setActiveBotStrategy] = useState<ActiveBotStrategy>('GRID');
+  const [timedConfig, setTimedConfig] = useState<TimedWindowConfig>(() => {
+    try {
+      const raw = localStorage.getItem('replayfx_timed_cfg_v1');
+      if (raw) return { ...DEFAULT_TIMED_WINDOW_CONFIG, ...JSON.parse(raw) };
+    } catch {}
+    return { ...DEFAULT_TIMED_WINDOW_CONFIG };
+  });
+  const timedConfigRef = useRef<TimedWindowConfig>(timedConfig);
+  timedConfigRef.current = timedConfig;
+  const [timedState, setTimedState] = useState<TimedWindowState>(() => createInitialTimedWindowState());
+  const timedStateRef = useRef<TimedWindowState>(timedState);
+  timedStateRef.current = timedState;
+  const timedLastBarMsRef = useRef<number | null>(null);
+  useEffect(() => {
+    try {
+      localStorage.setItem('replayfx_timed_cfg_v1', JSON.stringify(timedConfig));
+    } catch {}
+  }, [timedConfig]);
   const [aiStrategyHint, setAiStrategyHint] = useState<'ALL' | 'POLA_N' | undefined>(undefined);
   const [polaNConfig, setPolaNConfig] = useState<PolaNConfig>(DEFAULT_POLA_N_CONFIG);
   const [polaNState, setPolaNState] = useState<PolaNState>(createInitialPolaNState);
@@ -542,6 +593,62 @@ export default function Backtest() {
     () => computePolaNMetrics(polaNState, polaNConfig, martingaleConfig, martingaleMetrics.bid, martingaleMetrics.ask),
     [polaNState, polaNConfig, martingaleConfig, martingaleMetrics.bid, martingaleMetrics.ask],
   );
+  const timedEmaSnap = useMemo(
+    () => computeTimedEmaSnapshot(candles, timedConfig, martingaleMetrics.bid > 0 ? martingaleMetrics.bid : undefined),
+    [candles, timedConfig, martingaleMetrics.bid],
+  );
+  const timedMetrics = useMemo(
+    () =>
+      computeTimedWindowMetrics(
+        timedState,
+        timedConfig,
+        martingaleConfig,
+        martingaleState.balance + timedState.realizedPnlAccount,
+        martingaleMetrics.bid,
+        martingaleMetrics.ask,
+        candles.length > 0 ? toTimeMs(candles[candles.length - 1].time) : Date.now(),
+        timedEmaSnap,
+      ),
+    [timedState, timedConfig, martingaleConfig, martingaleState.balance, martingaleMetrics.bid, martingaleMetrics.ask, candles, timedEmaSnap],
+  );
+
+  // Step Jam 04->16 timed strategy on each new bar in Chart Replay mode
+  useEffect(() => {
+    if (candles.length < 2 || appMode !== 'replay') return;
+    const latest = candles[candles.length - 1];
+    const barMs = toTimeMs(latest.time);
+    if (!Number.isFinite(barMs)) return;
+    if (timedLastBarMsRef.current !== null && barMs === timedLastBarMsRef.current) return;
+    if (timedLastBarMsRef.current !== null && barMs < timedLastBarMsRef.current) {
+      timedLastBarMsRef.current = null;
+    }
+    timedLastBarMsRef.current = barMs;
+    const prev = timedStateRef.current;
+    if (!prev.isRunning && !prev.position) return;
+    const spreadPrice = computeSpreadPrice(martingaleConfigRef.current);
+    const balNow = martingaleState.balance + prev.realizedPnlAccount;
+    const res = stepTimedWindowBar(
+      prev,
+      latest,
+      spreadPrice,
+      balNow,
+      timedConfigRef.current,
+      martingaleConfigRef.current,
+      () => computeTimedEmaSnapshot(candles, timedConfigRef.current, latest.open),
+    );
+    if (res.state !== prev) {
+      timedStateRef.current = res.state;
+      setTimedState(res.state);
+    }
+    for (const ev of res.events) {
+      showToast({
+        kind: ev.type === 'TP' ? 'TP' : ev.type === 'SL' ? 'SL' : 'INFO',
+        symbol,
+        title: ev.type === 'ENTRY' ? 'Jam 04→16 Entry' : `Jam 04→16 ${ev.type}`,
+        message: ev.message,
+      });
+    }
+  }, [candles, appMode, martingaleState.balance, symbol]);
 
   useEffect(() => {
     if (symbol !== polaNSymbolRef.current) {
@@ -751,8 +858,12 @@ export default function Backtest() {
         lineStyle: pl.lineStyle ?? 'dashed',
       });
     }
+    const twLines = buildTimedWindowOverlayLines(timedState, timedConfig, timedEmaSnap);
+    for (const tl of twLines) {
+      lines.push(tl);
+    }
     return lines;
-  }, [activeBotStrategy, martingaleState, martingaleConfig, martingaleMetrics, polaNState, polaNBox, polaNConfig]);
+  }, [activeBotStrategy, martingaleState, martingaleConfig, martingaleMetrics, polaNState, polaNBox, polaNConfig, timedState, timedConfig, timedEmaSnap]);
 
   const handleMartingaleConfigChange = useCallback((patch: Partial<MartingaleConfig>) => {
     setMartingaleConfig((prev) => ({ ...prev, ...patch }));
@@ -1929,10 +2040,14 @@ export default function Backtest() {
           low: lo,
           close: px,
         };
-        mobileChartHandleRef.current?.updateTailCandle(forming);
-        desktopChartHandleRef.current?.updateTailCandle(forming);
+        if (isMobileViewportRef.current) {
+          mobileChartHandleRef.current?.updateTailCandle(forming);
+        } else {
+          desktopChartHandleRef.current?.updateTailCandle(forming);
+        }
 
-        if (nowMs - lastUiMs >= 90) {
+        const uiFlushMs = isMobileViewportRef.current ? 240 : 130;
+        if (nowMs - lastUiMs >= uiFlushMs) {
           lastUiMs = nowMs;
           const bt = new Date(bar.time).getTime();
           setCandles((prev) => {
@@ -2370,8 +2485,18 @@ export default function Backtest() {
   }, [navigate]);
 
   const handleSmartBack = useCallback(() => {
+    if (mobileMenuOpen) {
+      setMobileMenuOpen(false);
+      return;
+    }
+
     if (isMobileSheetOpen) {
       closeMobileSheet();
+      return;
+    }
+
+    if (mobileNav !== 'chart') {
+      setMobileNav('chart');
       return;
     }
 
@@ -2396,7 +2521,7 @@ export default function Backtest() {
     }
 
     executeSmartBack();
-  }, [isMobileSheetOpen, isVisualOrderActive, appMode, sessionId, activeTrade, trades.length, executeSmartBack]);
+  }, [mobileMenuOpen, isMobileSheetOpen, mobileNav, isVisualOrderActive, appMode, sessionId, activeTrade, trades.length, executeSmartBack]);
 
   const handleChartOrderOpen = (side: TradeSide) => {
     if (appMode === 'analysis') {
@@ -2410,7 +2535,7 @@ export default function Backtest() {
     setIsOrderPanelOpen(true);
     const isMobileViewport = typeof window !== 'undefined' ? window.innerWidth < 768 : false;
     if (isMobileViewport) {
-      openMobileSheet('ORDER');
+      setMobileNav('order');
     }
   };
 
@@ -2483,6 +2608,7 @@ export default function Backtest() {
     setIsVisualOrderActive(true);
     setIsOrderPanelOpen(false);
     setMobileSheetOpen(false);
+    setMobileNav('chart');
   }, [activeTrade, candles, showToast, appMode]);
 
   const handleCancelPendingOrder = useCallback((id: string) => {
@@ -2550,6 +2676,7 @@ export default function Backtest() {
     setIsVisualOrderActive(true);
     setIsOrderPanelOpen(false);
     setMobileSheetOpen(false);
+    setMobileNav('chart');
 
     showToast({
       kind: 'INFO',
@@ -3122,91 +3249,326 @@ export default function Backtest() {
     );
   };
 
-  // ── MOBILE TERMINAL ──
-  // Chart is the hero. Strip = symbol/TF/mode. Context = position info.
-  // Actions = primary buy/sell (or replay controls), secondary in a sheet.
+  // ── MOBILE TERMINAL (Opsi A — synced 1:1 with LiveTerminal mobile) ──
+  // 2 airy Neo-Brutalist header bars + collapsible 32px glass left drawing rail
+  // + docked SELL | LOT | BUY bar + 4-tab bottom nav (Chart | Order | Bot | AI).
+  const mobilePriceDecimals = symbol.includes('JPY')
+    ? 3
+    : symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('NAS') || symbol.includes('USTEC')
+      ? 2
+      : 5;
+  const mobilePriceLabel = currentPrice > 0 ? currentPrice.toFixed(mobilePriceDecimals) : '--.--';
+
   const mobileTerminal = (
-    <div className="mobile-terminal md:hidden w-full h-full flex flex-col overflow-hidden bg-slate-50 overscroll-none select-none">
+    <div className="mobile-terminal md:hidden w-full h-full flex flex-col overflow-hidden bg-[#FAF9F5] overscroll-none select-none">
 
-      {/* Top strip: compact app-like header for pair / timeframe / mode. */}
-      <div className="mobile-terminal-strip flex items-center justify-between gap-1.5 px-2 py-1.5 border-b-2 border-[#121212] bg-[#F0F0F0] w-full max-w-full overflow-x-hidden box-border">
-        {/* Back button */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            handleSmartBack();
-          }}
-          className="flex-shrink-0 flex items-center justify-center w-8 h-8 bg-white border-2 border-[#121212] text-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none hover:bg-[#FFFDEB] transition-colors cursor-pointer"
-          aria-label="Back"
-          title="Back"
+      {/* ── OPSI A: 2-Bar Neo-Brutalist Mobile Header (78px total) ── */}
+      <header className="mobile-terminal-top relative shrink-0 bg-white border-b-2 border-[#121212] z-30">
+        {/* Bar 1 (44px): Back | Pair | TF | Mode | ⋯ */}
+        <div className="h-11 px-2 flex items-center gap-1.5 border-b border-[#121212]/20">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              handleSmartBack();
+            }}
+            className="h-7 w-7 flex items-center justify-center bg-white border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] rounded cursor-pointer shrink-0 active:translate-y-[1px] active:shadow-none"
+            aria-label="Kembali"
+            title="Kembali"
+          >
+            <ChevronLeft className="w-4 h-4 stroke-[2.5] pointer-events-none" />
+          </button>
+
+          <SymbolPicker
+            value={symbol}
+            onChange={handleSymbolChange}
+            symbols={availableSymbols}
+            disabled={appMode === 'replay'}
+            className="flex-1 min-w-0"
+          />
+
+          <select
+            value={timeframe}
+            disabled={isTimeframeLoading || loading}
+            onChange={(e) => handleTimeframeChange(e.target.value as ChartTimeframe)}
+            aria-label="Timeframe"
+            className="h-7 px-1.5 bg-[#121212] text-white border-2 border-[#121212] rounded font-mono text-[10px] font-black cursor-pointer shrink-0 disabled:opacity-60"
+          >
+            {(['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] as ChartTimeframe[]).map((tf) => (
+              <option key={tf} value={tf} className="bg-white text-[#121212]">{tf}</option>
+            ))}
+          </select>
+
+          <span
+            className={`h-7 px-1.5 rounded border-2 border-[#121212] font-mono text-[9px] font-black uppercase inline-flex items-center gap-1 shrink-0 ${
+              appMode === 'replay'
+                ? 'bg-[#FEF3C7] text-[#92400E]'
+                : appMode === 'selecting'
+                  ? 'bg-[#EBF2FF] text-[#1040C0]'
+                  : 'bg-[#E7F9F0] text-[#059669]'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                appMode === 'replay'
+                  ? 'bg-[#D97706]'
+                  : appMode === 'selecting'
+                    ? 'bg-[#1040C0] animate-pulse'
+                    : 'bg-[#059669]'
+              }`}
+            />
+            {appMode === 'replay' ? 'BT' : appMode === 'selecting' ? 'SEL' : 'ANA'}
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-label="Menu cepat terminal"
+            className={`h-7 w-7 flex items-center justify-center border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] rounded cursor-pointer shrink-0 ${
+              mobileMenuOpen ? 'bg-[#121212] text-[#FFD000]' : 'bg-white text-[#121212]'
+            }`}
+          >
+            <MoreHorizontal className="w-4 h-4 stroke-[2.5]" />
+          </button>
+        </div>
+
+        {/* Bar 2 (34px): Single-line Equity + Balance + Float / Quick Replay CTA */}
+        <div
+          className={`h-[34px] px-2.5 flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums transition-colors ${
+            liveFloatingPnl > 0.005
+              ? 'bg-[#E7F9F0]'
+              : liveFloatingPnl < -0.005
+                ? 'bg-[#FDECEC]'
+                : 'bg-[#FAF9F5]'
+          }`}
         >
-          <ChevronLeft className="w-5 h-5 pointer-events-none stroke-[2.5]" />
-        </button>
-        
-        {/* Pair dropdown flex-1 */}
-        <SymbolPicker
-          value={symbol}
-          onChange={handleSymbolChange}
-          symbols={availableSymbols}
-          disabled={appMode === 'replay'}
-          className="flex-1 min-w-0"
-        />
+          <div className="flex items-center gap-1.5 min-w-0 truncate">
+            <span className="text-[#64748B] font-bold text-[9px]">EQ</span>
+            <strong
+              className={`text-[11px] font-black ${
+                liveFloatingPnl > 0.005
+                  ? 'text-[#065F46]'
+                  : liveFloatingPnl < -0.005
+                    ? 'text-[#991B1B]'
+                    : 'text-[#121212]'
+              }`}
+            >
+              ${(balance + liveFloatingPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </strong>
+            <span className="text-[9px] text-[#64748B] truncate">
+              Bal ${balance.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+            </span>
+          </div>
 
-        {/* Timeframe dropdown */}
-        <select
-          value={timeframe}
-          disabled={isTimeframeLoading || loading}
-          onChange={(e) => handleTimeframeChange(e.target.value as ChartTimeframe)}
-          aria-label="Timeframe"
-          className="mobile-tag mobile-select shrink-0 px-1 py-1 text-xs disabled:opacity-60 disabled:cursor-not-allowed"
-        >
-          {(['M1','M5','M15','M30','H1','H4','D1'] as ChartTimeframe[]).map(tf => (
-            <option key={tf} value={tf} className="bg-white text-slate-700">{tf}</option>
-          ))}
-        </select>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {appMode === 'analysis' ? (
+              <button
+                type="button"
+                onClick={handleActivateBarReplay}
+                className="px-2 py-0.5 rounded border border-[#121212] bg-[#1040C0] text-white text-[9px] font-black uppercase inline-flex items-center gap-1 cursor-pointer active:translate-y-[1px]"
+              >
+                <Video className="w-3 h-3" />
+                <span>Replay</span>
+              </button>
+            ) : appMode === 'selecting' ? (
+              <button
+                type="button"
+                onClick={handleExitReplay}
+                className="px-2 py-0.5 rounded border border-[#121212] bg-[#DC2626] text-white text-[9px] font-black uppercase inline-flex items-center gap-1 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Batal</span>
+              </button>
+            ) : activeTrade ? (
+              <span
+                className={`px-1.5 py-0.5 rounded border border-[#121212] text-[9px] font-black ${
+                  liveFloatingPnl >= 0 ? 'bg-[#D1FAE5] text-[#065F46]' : 'bg-[#FEE2E2] text-[#991B1B]'
+                }`}
+              >
+                {activeTrade.side === 'LONG' ? 'L' : 'S'} {activeTrade.volume.toFixed(2)} • {liveFloatingPnl >= 0 ? '+' : '-'}${Math.abs(liveFloatingPnl).toFixed(2)}
+              </span>
+            ) : (
+              <span className="text-[9.5px] font-bold text-[#64748B]">
+                {tradeHistory.length}T • Flat
+              </span>
+            )}
+          </div>
+        </div>
 
-        {/* Stats icon-only on mobile */}
-        <button
-          type="button"
-          onClick={() => openMobileSheet('STATS')}
-          className="mobile-icon-btn shrink-0 w-8 h-8 p-1.5"
-          aria-label="Session Stats"
-          title="Session Stats"
-        >
-          <BarChart2 className="w-4 h-4" />
-        </button>
+        {/* Mobile Quick Menu Popover */}
+        <AnimatePresence>
+          {mobileMenuOpen && (
+            <>
+              <motion.div
+                key="bt-mob-menu-bg"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-40"
+                onClick={() => setMobileMenuOpen(false)}
+              />
+              <motion.div
+                key="bt-mob-menu-pop"
+                initial={{ opacity: 0, y: -6, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.96 }}
+                transition={{ duration: 0.14 }}
+                className="absolute top-[46px] right-2 z-50 w-[230px] bg-white border-2 border-[#121212] shadow-[4px_4px_0px_0px_#121212] rounded-lg p-2 font-mono text-[10.5px] space-y-1"
+              >
+                <div className="px-1.5 pb-1 border-b border-[#121212]/15 text-[9px] text-[#64748B] flex items-center justify-between">
+                  <span className="font-black uppercase">Menu Chart Replay</span>
+                  <span>{tradeHistory.length} trade</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); setIsJumpDialogOpen(true); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Calendar className="w-3.5 h-3.5 text-[#1040C0]" />
+                  <span>Jump to Date</span>
+                </button>
+                {appMode === 'analysis' && (
+                  <button
+                    type="button"
+                    onClick={() => { setMobileMenuOpen(false); handleActivateBarReplay(); }}
+                    className="w-full text-left px-2 py-1.5 rounded hover:bg-[#EAF2FF] font-bold text-[#1040C0] flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    <span>Aktifkan Chart Replay</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); openMobileSheet('STATS'); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <BarChart2 className="w-3.5 h-3.5 text-[#059669]" />
+                  <span>Session Stats</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); openMobileSheet('HISTORY'); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <History className="w-3.5 h-3.5 text-[#121212]" />
+                  <span>Trade History ({tradeHistory.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setMobileMenuOpen(false); handleToggleFullscreen(); }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FFFDEB] font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                  <span>{isFullscreen ? 'Keluar Fullscreen' : 'Fullscreen'}</span>
+                </button>
+                <div className="border-t border-[#121212]/15 pt-1 flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => { setMobileMenuOpen(false); navigate('/live-terminal'); }}
+                    className="flex-1 py-1.5 rounded border border-[#121212] bg-[#E7F9F0] text-[#065F46] font-black text-[9.5px] uppercase cursor-pointer"
+                  >
+                    Live MT5
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setMobileMenuOpen(false); handleOpenDashboard(); }}
+                    className="flex-1 py-1.5 rounded border border-[#121212] bg-[#EBF2FF] text-[#1040C0] font-black text-[9.5px] uppercase cursor-pointer"
+                  >
+                    Dashboard
+                  </button>
+                </div>
+                {appMode === 'replay' && (
+                  <button
+                    type="button"
+                    onClick={() => { setMobileMenuOpen(false); handleExitReplay(); }}
+                    className="w-full py-1.5 rounded border border-[#121212] bg-[#FDECEC] text-[#DC2626] font-black text-[9.5px] uppercase cursor-pointer"
+                  >
+                    Exit Replay
+                  </button>
+                )}
+              </motion.div>
+            </>
+          )}
+        </AnimatePresence>
+      </header>
 
-        {/* Fullscreen / Expand */}
-        <button
-          type="button"
-          onClick={handleToggleFullscreen}
-          className="mobile-icon-btn shrink-0 w-8 h-8 p-1.5"
-          aria-label="Toggle Fullscreen"
-          title="Toggle Fullscreen"
-        >
-          {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-        </button>
+      {/* Slim single-line Replay Strip (36px) when actively replaying */}
+      {appMode === 'replay' && (
+        <div className="shrink-0 h-9 bg-[#121212] text-white border-b-2 border-[#FFD000] px-2 flex items-center justify-between gap-1.5 font-mono text-[9.5px]">
+          <span className="text-[#34D399] font-bold truncate tabular-nums">
+            {replayTime ? format(replayTime, 'MM-dd HH:mm') : '--'}
+          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={stepBack}
+              disabled={loading || candles.length <= 1}
+              aria-label="Mundur 1 candle"
+              className="h-6 w-6 flex items-center justify-center bg-white/10 hover:bg-white/20 disabled:opacity-40 border border-white/20 rounded cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={togglePlayback}
+              disabled={loading}
+              aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
+              className={`h-6 px-2 flex items-center justify-center rounded border cursor-pointer ${
+                isPlaying ? 'bg-[#F59E0B] text-[#121212] border-[#F59E0B]' : 'bg-[#059669] text-white border-[#059669]'
+              }`}
+            >
+              {isPlaying ? <Pause className="w-3 h-3 fill-current" /> : <Play className="w-3 h-3 fill-current" />}
+            </button>
+            <button
+              type="button"
+              onClick={stepForward}
+              disabled={loading}
+              aria-label="Maju 1 candle"
+              className="h-6 w-6 flex items-center justify-center bg-white/10 hover:bg-white/20 disabled:opacity-40 border border-white/20 rounded cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlaybackStyle((st) => (st === 'tick' ? 'bar' : 'tick'))}
+              className={`h-6 px-1.5 font-black uppercase text-[8.5px] border border-white/25 rounded cursor-pointer ${
+                playbackStyle === 'tick' ? 'bg-[#059669] text-white' : 'bg-[#2563EB] text-white'
+              }`}
+              aria-label={`Mode replay: ${playbackStyle}`}
+            >
+              {playbackStyle}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const speeds: ReplaySpeed[] = [1, 2, 5, 10, 25];
+                const next = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
+                setSpeed(next);
+              }}
+              className="h-6 px-1.5 bg-white/10 border border-white/20 rounded font-black text-[9px] cursor-pointer"
+              aria-label={`Kecepatan replay: ${speed}x`}
+            >
+              {speed}x
+            </button>
+            <button
+              type="button"
+              onClick={handleExitReplay}
+              aria-label="Keluar replay"
+              className="h-6 px-1.5 bg-[#DC2626] text-white font-black uppercase text-[8.5px] border border-white/25 rounded cursor-pointer"
+            >
+              Exit
+            </button>
+          </div>
+        </div>
+      )}
 
-        {/* Menu */}
-        <button
-          type="button"
-          onClick={() => openMobileSheet('MENU')}
-          className="mobile-icon-btn shrink-0 w-8 h-8 p-1.5"
-          aria-label="Open mobile menu"
-          title="Open mobile menu"
-        >
-          <Menu className="w-4 h-4" />
-        </button>
-      </div>
-
-      {/* Error / hint as a thin strip with retry button */}
+      {/* Error / hint as a thin strip */}
       {error && (
-        <div className="mobile-terminal-strip flex items-center justify-between gap-2 px-2 py-1.5" style={{ background: 'rgba(220,38,38,0.12)', color: '#DC2626' }}>
+        <div className="shrink-0 flex items-center justify-between gap-2 px-2 py-1 border-b border-red-300 bg-red-50 text-red-700">
           <div className="flex items-center gap-1.5 min-w-0">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-600" />
-            <span className="text-[11px] font-semibold truncate text-red-700">{error}</span>
+            <span className="text-[10.5px] font-semibold truncate">{error}</span>
           </div>
           <button
             type="button"
@@ -3217,402 +3579,408 @@ export default function Backtest() {
                 loadAnalysisCandles(timeframe, symbol);
               }
             }}
-            className="px-2 py-0.5 text-[10px] font-mono font-bold bg-white border border-[#121212] text-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none shrink-0 cursor-pointer"
+            className="px-2 py-0.5 text-[9.5px] font-mono font-bold bg-white border border-[#121212] text-[#121212] shrink-0 cursor-pointer"
           >
             Coba lagi
           </button>
         </div>
       )}
       {appMode === 'selecting' && (
-        <div className="mobile-terminal-strip" style={{ background: 'rgba(240,192,32,0.10)', color: '#F0C020' }}>
+        <div className="shrink-0 px-2.5 py-1 bg-[#FEF3C7] border-b border-[#121212] text-[#92400E] flex items-center gap-1.5 text-[10.5px] font-mono font-bold">
           <Video className="w-3.5 h-3.5 shrink-0" />
-          <span className="text-[11px] font-semibold truncate">Klik candle untuk mulai replay.</span>
+          <span className="truncate">Ketuk candle untuk mulai replay.</span>
         </div>
       )}
 
-      {/* Chart: horizontal tool strip + chart surface */}
-      <div className="mobile-terminal-chart relative w-full flex-1 min-h-0 flex flex-col overflow-hidden touch-none overscroll-none select-none">
-        {/* Horizontal scrollable tool strip — icon + label, touch-friendly */}
-        {showMobileDrawingRail && (
-          <div className="shrink-0 flex items-center gap-0.5 px-1.5 py-1 bg-[#FAF7EE]/95 border-b-2 border-[#121212] overflow-x-auto overscroll-contain scrollbar-none z-10">
-            {([
-            { id: 'cursor', label: 'Pan', icon: <MousePointer2 className="w-4 h-4" /> },
-            { id: 'crosshair', label: 'Cross', icon: <Crosshair className="w-4 h-4" /> },
-            { id: 'hline', label: 'H-Line', icon: <Minus className="w-4 h-4" /> },
-            { id: 'vline', label: 'V-Line', icon: <SplitSquareVertical className="w-4 h-4" /> },
-            { id: 'trendline', label: 'Trend', icon: <TrendingUp className="w-4 h-4" /> },
-            { id: 'rect', label: 'Zone', icon: <Square className="w-4 h-4" /> },
-            { id: 'text', label: 'Text', icon: <Type className="w-4 h-4" /> },
-            { id: 'fibonacci', label: 'Fib', icon: <Binary className="w-4 h-4" /> },
-            { id: 'measure', label: 'Ruler', icon: <Ruler className="w-4 h-4" /> },
-            { id: 'long_position', label: 'Long', icon: <ArrowUpRight className="w-4 h-4 text-[#059669]" /> },
-            { id: 'short_position', label: 'Short', icon: <ArrowDownRight className="w-4 h-4 text-[#DC2626]" /> },
-          ]).map((t) => {
-            const isActive = activeTool === t.id;
-            const activeBg =
-              t.id === 'long_position'
-                ? 'bg-[#E7F9F0] border-[#121212]'
-                : t.id === 'short_position'
-                  ? 'bg-[#FDECEC] border-[#121212]'
-                  : 'bg-[#EBF2FF] border-[#121212]';
-            const activeText =
-              t.id === 'long_position'
-                ? 'text-[#059669]'
-                : t.id === 'short_position'
-                  ? 'text-[#DC2626]'
-                  : 'text-[#1040C0]';
-            return (
-              <motion.button
-                key={t.id}
-                type="button"
-                whileTap={{ scale: 0.92 }}
-                transition={MICRO_SPRING}
-                onClick={() => setActiveTool(t.id as DrawingTool)}
-                className={`relative flex items-center gap-1 px-2 py-1.5 rounded-md border-2 border-transparent whitespace-nowrap shrink-0 cursor-pointer transition-colors min-h-[36px] ${
-                  isActive
-                    ? activeText
-                    : 'bg-white text-[#121212] hover:border-[#121212] hover:bg-[#FFFDEB]'
-                }`}
-                aria-label={t.label}
-                aria-pressed={isActive}
-              >
-                {isActive && (
-                  <motion.span
-                    layoutId="bt-mob-draw-active-bg"
-                    transition={MICRO_SPRING}
-                    className={`absolute -inset-[2px] rounded-md border-2 shadow-[1px_1px_0px_0px_#121212] ${activeBg}`}
-                    aria-hidden="true"
-                  />
-                )}
-                <span className="relative z-10 flex items-center gap-1">
-                  {t.icon}
-                  <span className="text-[10px] font-black uppercase tracking-tight">{t.label}</span>
-                </span>
-              </motion.button>
-            );
-          })}
-          <button
-            type="button"
-            onClick={() => openMobileSheet('TOOLS')}
-            className="flex items-center gap-1 px-2 py-1.5 rounded-md border-2 border-dashed border-[#717182] text-[#717182] shrink-0 cursor-pointer min-h-[36px]"
-            aria-label="More drawing tools"
-          >
-            <SlidersHorizontal className="w-4 h-4" />
-            <span className="text-[10px] font-black uppercase tracking-tight">More</span>
-          </button>
-        </div>
-        )}
-        <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden touch-none overscroll-none">
-        <CandlestickChart
-          ref={mobileChartHandleRef}
-          candles={candles}
-          timeframe={timeframe}
-          symbol={symbol}
-          isLoading={loading}
-          error={error}
-          appMode={appMode}
-          activeTrade={
-            activeTrade
-              ? {
-                  id: activeTrade.id,
-                  side: activeTrade.side,
-                  entryPrice: activeTrade.entryPrice,
-                  slPrice: activeTrade.slPrice,
-                  tpPrice: activeTrade.tpPrice,
-                  volume: activeTrade.volume,
-                }
-              : null
+      {/* ── MAIN MOBILE CONTENT ── */}
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden relative">
+        {/* Chart View (stays mounted so pan/zoom never resets when switching tabs) */}
+        <div
+          className={
+            mobileNav === 'chart'
+              ? 'mobile-terminal-chart relative w-full flex-1 min-h-0 overflow-hidden touch-none overscroll-none select-none'
+              : 'hidden'
           }
-          indicators={indicators}
-          onIndicatorsChange={setIndicators}
-          activeTool={activeTool}
-          onToolChange={setActiveTool}
-          drawings={drawings}
-          onDrawingsChange={handleDrawingsChange}
-          selectedDrawingId={selectedDrawingId}
-          onSelectDrawing={setSelectedDrawingId}
-          onReplaySelectionClick={handleConfirmReplayStart}
-          onSelectionTimeChange={setSelectionTime}
-          onLoadOlderCandles={handleLoadOlderCandles}
-          onLoadNewerCandles={handleLoadNewerCandles}
-          followReplay={followReplay}
-          onDisableFollowReplay={() => setFollowReplay(false)}
-          lockRR={lockRR}
-          isFullscreen={isFullscreen}
-          isMobile={true}
-          isPlaying={isPlaying}
-          pendingOrders={pendingOrders}
-          onCancelPendingOrder={handleCancelPendingOrder}
-          onEditPendingOrder={handleEditPendingOrder}
-          onCloseActiveTrade={handleManualClose}
-          onModifyActiveTrade={handleModifyActiveTrade}
-          plannedOrder={plannedTrade}
-          onPlannedOrderChange={handlePlannedOrderChange}
-          onExecutePlannedTrade={handleExecutePlannedTrade}
-          isVisualOrderActive={isVisualOrderActive}
-          onConfirmVisualOrder={handleConfirmVisualOrder}
-          onCancelVisualOrder={handleCancelVisualOrder}
-          isTimeframeLoading={isTimeframeLoading}
-          balance={balance}
-          equity={balance + liveFloatingPnl}
-          floatingPnL={liveFloatingPnl}
-          floatingR={liveFloatingR}
-          hasOpenPositions={Boolean(activeTrade && activeTrade.status === 'OPEN')}
-          overlayLines={martingaleOverlayLines}
-          polaNVisual={polaNVisual}
-        />
-        {/* Active tool is shown in the horizontal strip above */}
-        </div>
-      </div>
-
-      {/* Dedicated Pinned Mobile Equity Strip — always visible, never pushed off-screen right */}
-      <div
-        className={`relative z-30 shrink-0 border-t-2 border-[#121212] px-2.5 py-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono tabular-nums transition-colors ${
-          liveFloatingPnl > 0.005 ? 'bg-[#E7F9F0]' : liveFloatingPnl < -0.005 ? 'bg-[#FDECEC]' : 'bg-[#FAF9F5]'
-        }`}
-      >
-        <div className="flex items-center gap-1.5">
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
-              liveFloatingPnl > 0.005
-                ? 'bg-[#059669] animate-pulse'
-                : liveFloatingPnl < -0.005
-                  ? 'bg-[#DC2626] animate-pulse'
-                  : 'bg-[#94A3B8]'
-            }`}
+        >
+          <MobileDrawingRail
+            layoutIdPrefix="bt-mob-rail"
+            activeTool={activeTool}
+            onToolChange={setActiveTool}
+            onDeleteSelected={handleDeleteSelectedDrawing}
+            onDeleteAll={handleDeleteAllDrawings}
+            hasSelectedDrawing={Boolean(selectedDrawingId)}
+            hasDrawings={drawings.length > 0}
+            lockRR={lockRR}
+            onToggleLockRR={() => setLockRR((v) => !v)}
           />
-          <span className="text-[9px] font-black uppercase tracking-wider text-[#525252]">EQ</span>
-          <strong
-            className={`text-xs font-black ${
-              liveFloatingPnl > 0.005 ? 'text-[#065F46]' : liveFloatingPnl < -0.005 ? 'text-[#991B1B]' : 'text-[#121212]'
-            }`}
-          >
-            ${(balance + liveFloatingPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-          </strong>
+          <CandlestickChart
+            ref={mobileChartHandleRef}
+            candles={candles}
+            timeframe={timeframe}
+            symbol={symbol}
+            isLoading={loading}
+            error={error}
+            appMode={appMode}
+            activeTrade={
+              activeTrade
+                ? {
+                    id: activeTrade.id,
+                    side: activeTrade.side,
+                    entryPrice: activeTrade.entryPrice,
+                    slPrice: activeTrade.slPrice,
+                    tpPrice: activeTrade.tpPrice,
+                    volume: activeTrade.volume,
+                  }
+                : null
+            }
+            indicators={indicators}
+            onIndicatorsChange={setIndicators}
+            activeTool={activeTool}
+            onToolChange={setActiveTool}
+            drawings={drawings}
+            onDrawingsChange={handleDrawingsChange}
+            selectedDrawingId={selectedDrawingId}
+            onSelectDrawing={setSelectedDrawingId}
+            onReplaySelectionClick={handleConfirmReplayStart}
+            onSelectionTimeChange={setSelectionTime}
+            onLoadOlderCandles={handleLoadOlderCandles}
+            onLoadNewerCandles={handleLoadNewerCandles}
+            followReplay={followReplay}
+            onDisableFollowReplay={() => setFollowReplay(false)}
+            lockRR={lockRR}
+            isFullscreen={isFullscreen}
+            isMobile={true}
+            isPlaying={isPlaying}
+            pendingOrders={pendingOrders}
+            onCancelPendingOrder={handleCancelPendingOrder}
+            onEditPendingOrder={handleEditPendingOrder}
+            onCloseActiveTrade={handleManualClose}
+            onModifyActiveTrade={handleModifyActiveTrade}
+            plannedOrder={plannedTrade}
+            onPlannedOrderChange={handlePlannedOrderChange}
+            onExecutePlannedTrade={handleExecutePlannedTrade}
+            isVisualOrderActive={isVisualOrderActive}
+            onConfirmVisualOrder={handleConfirmVisualOrder}
+            onCancelVisualOrder={handleCancelVisualOrder}
+            isTimeframeLoading={isTimeframeLoading}
+            balance={balance}
+            equity={balance + liveFloatingPnl}
+            floatingPnL={liveFloatingPnl}
+            floatingR={liveFloatingR}
+            hasOpenPositions={Boolean(activeTrade && activeTrade.status === 'OPEN')}
+            overlayLines={martingaleOverlayLines}
+            polaNVisual={polaNVisual}
+            isLiveMode={false}
+            currentTimeMs={replayTime ? replayTime.getTime() : null}
+          />
+          {activeTool !== 'cursor' && (
+            <div className="absolute top-2 right-14 z-30 flex items-center gap-1.5 bg-[#121212]/90 backdrop-blur-sm text-white px-2 py-0.5 rounded border border-white/20 shadow-[2px_2px_0px_0px_#FFD000] text-[9.5px] font-mono font-bold">
+              <span className="uppercase">{activeTool.replace('_', ' ')}</span>
+              <button
+                type="button"
+                onClick={() => setActiveTool('cursor')}
+                className="px-1 py-0.5 bg-[#DC2626] rounded text-white font-black uppercase text-[8.5px] cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+          )}
         </div>
-        <div className="flex items-center gap-2 text-[9.5px]">
-          <span className="text-[#525252]">
-            Bal <strong className="text-[#121212]">${balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
-          </span>
-          <span
-            className={`font-black ${
-              liveFloatingPnl > 0.005 ? 'text-[#059669]' : liveFloatingPnl < -0.005 ? 'text-[#DC2626]' : 'text-[#64748B]'
-            }`}
-          >
-            {liveFloatingPnl > 0 ? '+' : liveFloatingPnl < 0 ? '-' : ''}${Math.abs(liveFloatingPnl).toFixed(2)}
-          </span>
-        </div>
-      </div>
 
-      {/* Context line: compact price + session trades + active trade info. */}
-      <div className="mobile-terminal-context relative z-30">
-        <div className="flex items-center gap-1.5 bg-[#FFFDEB] border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0">
-          <span className="text-[9px] font-black uppercase tracking-wider text-[#B45309]">Price</span>
-          <span className="text-xs font-number font-black text-[#121212]">{currentPrice > 0 ? currentPrice.toFixed(2) : '--.--'}</span>
-        </div>
-
-        <div className="flex items-center gap-1 bg-white border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0">
-          <span className="text-[9px] font-black uppercase tracking-wider text-[#717182]">Trades</span>
-          <span className="text-xs font-mono font-bold text-[#121212]">{tradeHistory.length}</span>
-        </div>
-
-        {appMode === 'replay' && replayTime && (
-          <div className="flex items-center gap-1 bg-[#F0F0F0] border-2 border-[#121212] px-2 py-0.5 shadow-[1px_1px_0px_0px_#121212] shrink-0">
-            <span className="text-[9px] font-black uppercase tracking-wider text-[#717182]">Time</span>
-            <span className="text-xs font-mono font-bold text-[#121212]">{format(replayTime, 'MM-dd HH:mm')}</span>
+        {/* Inline Order Tab */}
+        {mobileNav === 'order' && (
+          <div className="flex-1 min-h-0 overflow-y-auto bg-[#F4F4F0]">
+            <OrderPanel
+              ref={mobileOrderPanelRef}
+              symbol={symbol}
+              candles={candles}
+              currentPrice={currentPrice}
+              balance={balance}
+              equity={balance + liveFloatingPnl}
+              floatingPnL={liveFloatingPnl}
+              riskPercent={riskPercent}
+              onRiskPercentChange={setRiskPercent}
+              activeTrade={activeTrade}
+              pendingOrders={pendingOrders}
+              onCancelPendingOrder={handleCancelPendingOrder}
+              onEditPendingOrder={handleEditPendingOrder}
+              onOpenTrade={handleOpenTrade}
+              onPlaceOrder={handlePlaceOrder}
+              onCloseTrade={handleManualClose}
+              onModifyTrade={handleModifyActiveTrade}
+              selectedSideOverride={tradeSide}
+              onSideChange={setTradeSide}
+              intrabarWarning={intrabarWarning}
+              isSubmitting={isSubmittingTrade}
+              appMode={appMode}
+              onActivateReplay={handleActivateBarReplay}
+              onPlannedTradeChange={handleOrderPanelPlannedTradeChange}
+              suppressPlannedSync={isVisualOrderActive}
+              onPickChartEntry={handlePickChartEntry}
+              onVisualOrderSubmit={handleSubmitVisualOrder}
+              controlledEntryPrice={controlledEntryPrice}
+              controlledSlPrice={controlledSlPrice}
+              controlledTpPrice={controlledTpPrice}
+              lockRR={lockRR}
+              onToggleLockRR={() => setLockRR(!lockRR)}
+            />
           </div>
         )}
 
-        <div className="flex-1" />
+        {/* Inline Bot Tab */}
+        {mobileNav === 'bot' && (
+          <div className="flex-1 min-h-0 overflow-y-auto bg-[#F4F4F0]">
+            <BotStrategyPanel
+              activeStrategy={activeBotStrategy}
+              onChangeStrategy={setActiveBotStrategy}
+              martingaleProps={{
+                compactBot: true,
+                symbol,
+                config: martingaleConfig,
+                state: martingaleState,
+                metrics: martingaleMetrics,
+                isReplayMode: appMode === 'replay',
+                isChartPlaying: isPlaying,
+                onConfigChange: handleMartingaleConfigChange,
+                onToggleBot: handleToggleMartingaleBot,
+                onToggleChartPlay: togglePlayback,
+                onStepForward: stepForward,
+                onActivateReplay: handleActivateBarReplay,
+                onManualEntry: handleMartingaleManualEntry,
+                onManualCloseAll: handleMartingaleCloseAll,
+                onManualCloseSide: handleMartingaleCloseSide,
+                onClosePosition: handleMartingaleClosePos,
+                onReset: handleMartingaleReset,
+              }}
+              polaNProps={{
+                symbol,
+                timeframe,
+                digits: mobilePriceDecimals,
+                config: polaNConfig,
+                acctConfig: martingaleConfig,
+                state: polaNState,
+                box: polaNBox,
+                metrics: polaNMetrics,
+                onConfigChange: (patch) => setPolaNConfig((prev) => ({ ...prev, ...patch })),
+                onToggleBot: handleTogglePolaNBot,
+                onArmNow: handleArmPolaNNow,
+                onDrawBox: handleDrawPolaNBox,
+                onAskAi: () => {
+                  setAiStrategyHint('POLA_N');
+                  setMobileNav('ai');
+                },
+                onCancelPending: (id) => setPolaNState((prev) => cancelPolaNPending(prev, id, Date.now())),
+                onClosePosition: (id) => setPolaNState((prev) => closePolaNPositionManual(prev, id, martingaleMetrics.bid, martingaleMetrics.ask, Date.now(), martingaleConfigRef.current)),
+                onReset: () => {
+                  polaNLastBarMsRef.current = null;
+                  setPolaNState(createInitialPolaNState());
+                },
+              }}
+              timedProps={{
+                symbol,
+                digits: mobilePriceDecimals,
+                config: timedConfig,
+                acctConfig: martingaleConfig,
+                state: timedState,
+                metrics: timedMetrics,
+                onConfigChange: (patch) => {
+                  const next = { ...timedConfigRef.current, ...patch };
+                  timedConfigRef.current = next;
+                  setTimedConfig(next);
+                },
+                onToggleBot: () => {
+                  const nextRunning = !timedStateRef.current.isRunning;
+                  if (nextRunning && appMode !== 'replay') {
+                    showToast({ kind: 'INFO', symbol, title: 'Masuk Mode Replay Dulu', message: 'Jam 04→16 di-arm: aktifkan Chart Replay & tekan PLAY.' });
+                  }
+                  const next = {
+                    ...timedStateRef.current,
+                    isRunning: nextRunning,
+                    statusNote: nextRunning ? 'Menunggu jam entry...' : 'Dijeda',
+                  };
+                  timedStateRef.current = next;
+                  setTimedState(next);
+                },
+                onManualEntry: () => {
+                  const bid = martingaleMetrics.bid || currentPrice;
+                  const ask = martingaleMetrics.ask || bid;
+                  const tMs = candles.length > 0 ? toTimeMs(candles[candles.length - 1].time) : Date.now();
+                  const snap = computeTimedEmaSnapshot(candles, timedConfigRef.current, (bid + ask) / 2);
+                  const res = openTimedWindowManual(timedStateRef.current, bid, ask, tMs, martingaleState.balance + timedStateRef.current.realizedPnlAccount, timedConfigRef.current, martingaleConfigRef.current, snap);
+                  timedStateRef.current = res.state;
+                  setTimedState(res.state);
+                },
+                onManualClose: () => {
+                  const bid = martingaleMetrics.bid || currentPrice;
+                  const ask = martingaleMetrics.ask || bid;
+                  const tMs = candles.length > 0 ? toTimeMs(candles[candles.length - 1].time) : Date.now();
+                  const res = closeTimedWindowPositionManual(timedStateRef.current, bid, ask, tMs, martingaleConfigRef.current);
+                  timedStateRef.current = res.state;
+                  setTimedState(res.state);
+                },
+                onReset: () => {
+                  timedLastBarMsRef.current = null;
+                  const fresh = createInitialTimedWindowState();
+                  timedStateRef.current = fresh;
+                  setTimedState(fresh);
+                },
+              }}
+            />
+          </div>
+        )}
 
-        {activeTrade ? (
-          <>
-            <span className={`mobile-tag ${activeTrade.side === 'LONG' ? 'mobile-tag-profit' : 'mobile-tag-loss'}`}>
-              {activeTrade.side === 'LONG' ? 'LONG' : 'SHORT'} {activeTrade.volume.toFixed(2)}L
-            </span>
-            <span className={`text-xs font-number font-bold ${liveFloatingPnl >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
-              {liveFloatingPnl >= 0 ? '+' : ''}{liveFloatingPnl.toFixed(2)}
-            </span>
-          </>
-        ) : (
-          <span className="text-xs font-semibold text-slate-500">Flat</span>
+        {/* Inline AI Copilot Tab */}
+        {mobileNav === 'ai' && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white">
+            <AiReplayCopilot
+              symbol={symbol}
+              timeframe={timeframe}
+              currentPrice={currentPrice}
+              candles={candles}
+              balance={balance}
+              recentTrades={tradeHistory.slice(-5)}
+              initialStrategyBias={aiStrategyHint}
+              isAutoPilotActive={isAutoPilotActive}
+              onToggleAutoPilot={(active) => {
+                stopPlayback();
+                setIsAutoPilotActive(active);
+                if (active && appMode !== 'replay') {
+                  setAppMode('replay');
+                }
+              }}
+              autoPilotSpeed={autoPilotSpeed}
+              onChangeAutoPilotSpeed={setAutoPilotSpeed}
+              autoPilotStatusLog={autoPilotStatusLog}
+              onAddDrawings={(items) => handleDrawingsChange([...drawings, ...items])}
+              onClearDrawings={() => {
+                handleDrawingsChange([]);
+                setSelectedDrawingId(null);
+              }}
+              isLiveRealMode={false}
+              onClose={() => setMobileNav('chart')}
+              onApplySignal={(sig: AiCopilotSignal) => {
+                if (sig.action === 'BUY') {
+                  setTradeSide('LONG');
+                } else if (sig.action === 'SELL') {
+                  setTradeSide('SHORT');
+                }
+                if (sig.entryPrice != null && sig.entryPrice > 0) setControlledEntryPrice(sig.entryPrice);
+                if (sig.slPrice != null && sig.slPrice > 0) setControlledSlPrice(sig.slPrice);
+                if (sig.tpPrice != null && sig.tpPrice > 0) setControlledTpPrice(sig.tpPrice);
+                if (sig.riskPercent != null && sig.riskPercent > 0) setRiskPercent(sig.riskPercent);
+                setMobileNav('chart');
+                showToast({
+                  kind: 'INFO',
+                  title: '⚡ SINYAL AI DITERAPKAN',
+                  message: `${sig.action} ${symbol} @ ${sig.entryPrice ?? '-'} (SL ${sig.slPrice ?? '-'} / TP ${sig.tpPrice ?? '-'})`,
+                });
+              }}
+              onExecuteMarket={({ side, slPrice, tpPrice, riskPercent: rPct }) => {
+                setTradeSide(side);
+                const activeRisk = (rPct != null && rPct > 0) ? rPct : riskPercent;
+                if (rPct != null && rPct > 0) setRiskPercent(rPct);
+                const entryP = currentPrice;
+                const slP = slPrice ?? 0;
+                const tpP = tpPrice ?? 0;
+                const riskAmount = (balance * activeRisk) / 100;
+                const volume = slP > 0 ? calculatePositionSize(balance, activeRisk, entryP, slP, getSymbolContractSize(symbol)) : 1.0;
+                setMobileNav('chart');
+                handleOpenTrade({
+                  side,
+                  entryPrice: entryP,
+                  slPrice: slP,
+                  tpPrice: tpP,
+                  volume: volume > 0 ? volume : 1.0,
+                  riskAmount,
+                  orderType: side === 'LONG' ? 'MARKET_BUY' : 'MARKET_SELL',
+                  status: 'OPEN',
+                });
+              }}
+              onPlacePending={({ side, orderType, price, slPrice, tpPrice, riskPercent: rPct }) => {
+                setTradeSide(side);
+                const activeRisk = (rPct != null && rPct > 0) ? rPct : riskPercent;
+                if (rPct != null && rPct > 0) setRiskPercent(rPct);
+                const slP = slPrice ?? 0;
+                const tpP = tpPrice ?? 0;
+                const riskAmount = (balance * activeRisk) / 100;
+                const volume = slP > 0 ? calculatePositionSize(balance, activeRisk, price, slP, getSymbolContractSize(symbol)) : 1.0;
+                setMobileNav('chart');
+                handlePlaceOrder({
+                  orderType: orderType as OrderExecutionType,
+                  entryPrice: price,
+                  slPrice: slP,
+                  tpPrice: tpP,
+                  side,
+                  volume: volume > 0 ? volume : 1.0,
+                  riskAmount,
+                });
+              }}
+            />
+          </div>
         )}
       </div>
 
-      {/* Primary actions. Bounded bottom shell dock, thumb-reachable. */}
-      <div className="relative z-30 w-full box-border border-t-2 border-[#121212] bg-white px-2 py-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] flex items-center justify-between gap-1 overflow-x-auto scrollbar-none shrink-0 select-none">
-        {/* Analysis: drawing tools & order panel on left, Replay CTA on right */}
-        {appMode === 'analysis' && (
-          <>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => openMobileSheet('AI')}
-                className="mobile-icon-btn shrink-0 bg-[#FFD000] border-2 border-[#121212] text-[#121212]"
-                aria-label="AI Copilot"
-                title="AI Copilot"
-              >
-                <Sparkles className="w-4 h-4 text-[#1040C0]" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMobileDrawingRail((v) => !v)}
-                className="mobile-icon-btn"
-                data-active={showMobileDrawingRail || activeTool !== 'cursor'}
-                aria-label="Toggle left drawing rail"
-                title="Tampilkan / Sembunyikan Panel Drawing Kiri"
-              >
-                <MousePointer2 className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => openMobileSheet('ORDER')}
-                className="mobile-icon-btn"
-                aria-label="Order panel"
-                title="Order panel"
-              >
-                <PanelRightOpen className="w-4 h-4" />
-              </button>
-            </div>
+      {/* ── OPSI A: Docked SELL | − LOT + | BUY Bar above Bottom Nav ── */}
+      {mobileNav === 'chart' && appMode !== 'selecting' && (
+        <MobileDockedOrderBar
+          bidLabel={mobilePriceLabel}
+          askLabel={mobilePriceLabel}
+          lot={mobileLot}
+          onLotChange={setMobileLot}
+          sellDisabled={isSubmittingTrade}
+          buyDisabled={isSubmittingTrade}
+          onSell={() => handleChartOrderOpen('SHORT')}
+          onBuy={() => handleChartOrderOpen('LONG')}
+        />
+      )}
+
+      {/* ── OPSI A: Clean 4-Tab Bottom Navigation Bar ── */}
+      <nav
+        aria-label="Navigasi Chart Replay Mobile"
+        className="shrink-0 h-12 bg-white border-t-2 border-[#121212] pb-[env(safe-area-inset-bottom)] grid grid-cols-4 font-mono text-[9.5px] font-black uppercase select-none z-30"
+      >
+        {([
+          { id: 'chart' as const, label: 'Chart', icon: CandleIcon },
+          { id: 'order' as const, label: 'Order', icon: ReceiptText },
+          { id: 'bot' as const, label: 'Bot', icon: Bot },
+          { id: 'ai' as const, label: 'AI', icon: Sparkles },
+        ]).map((tab, idx) => {
+          const Icon = tab.icon;
+          const active = mobileNav === tab.id;
+          return (
             <button
+              key={tab.id}
               type="button"
-              onClick={handleActivateBarReplay}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1040C0] hover:bg-[#0D3399] text-white border-2 border-[#121212] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none text-xs font-black uppercase tracking-wider transition-all cursor-pointer"
-              title="Aktifkan Chart Replay"
+              onClick={() => setMobileNav(tab.id)}
+              className={`relative flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                idx < 3 ? 'border-r border-[#121212]/15' : ''
+              } ${active ? 'text-[#121212]' : 'text-[#64748B]'}`}
             >
-              <Video className="w-4 h-4 stroke-[2.5]" />
-              <span>Chart Replay</span>
+              {active && (
+                <motion.span
+                  layoutId="bt-bottom-nav-act"
+                  transition={MICRO_SPRING}
+                  className="absolute inset-0 bg-[#FFD000]"
+                  aria-hidden="true"
+                />
+              )}
+              <Icon className="relative z-10 w-4 h-4 stroke-[2.2]" />
+              <span className="relative z-10 leading-none">{tab.label}</span>
             </button>
-          </>
-        )}
+          );
+        })}
+      </nav>
 
-        {/* Selecting: cancel only. Symmetrical edge-to-edge */}
-        {appMode === 'selecting' && (
-          <button
-            type="button"
-            onClick={handleExitReplay}
-            className="w-full flex items-center justify-center gap-1.5 py-1.5 border-2 border-[#121212] bg-[#DC2626] text-white font-black text-xs uppercase tracking-wider shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all cursor-pointer"
-            aria-label="Cancel replay selection"
-          >
-            <X className="w-4 h-4" /> Batal
-          </button>
-        )}
-
-        {/* Replay: Playback controls on left, shortcuts on right - distributed symmetrically */}
-        {appMode === 'replay' && (
-          <>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={stepBack}
-                disabled={loading || candles.length <= 1}
-                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
-                aria-label="Step back"
-                title="Step back"
-              >
-                <ChevronLeft className="w-5 h-5" />
-              </button>
-              <button
-                type="button"
-                onClick={togglePlayback}
-                disabled={loading}
-                className="mobile-icon-btn !min-w-[40px] !px-1 shrink-0"
-                style={{ background: isPlaying ? '#fef3c7' : '#e2e8f0' }}
-                aria-label={isPlaying ? 'Pause' : 'Play'}
-              >
-                {isPlaying ? <Pause className="w-4 h-4 text-amber-700" /> : <Play className="w-4 h-4 text-slate-700" />}
-              </button>
-              <button
-                type="button"
-                onClick={stepForward}
-                disabled={loading}
-                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
-                aria-label="Step forward"
-                title="Step forward"
-              >
-                <ChevronRight className="w-5 h-5" />
-              </button>
-
-              {/* Replay Mode & Speed Toggle (TICK halus / BAR cepat) */}
-              <button
-                type="button"
-                onClick={() => setPlaybackStyle((st) => (st === 'tick' ? 'bar' : 'tick'))}
-                className={`mobile-icon-btn !min-w-[38px] !px-1 shrink-0 font-mono font-black text-[10px] border-2 border-[#121212] cursor-pointer ${
-                  playbackStyle === 'tick' ? 'bg-[#059669] text-white' : 'bg-[#1040C0] text-white'
-                }`}
-                aria-label={`Mode replay: ${playbackStyle}`}
-                title="Ganti Mode Gerak Candle (TICK halus / BAR cepat)"
-              >
-                {playbackStyle.toUpperCase()}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const speeds: ReplaySpeed[] = [1, 2, 5, 10, 25];
-                  const next = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
-                  setSpeed(next);
-                }}
-                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0 font-mono font-black text-[11px] bg-white border-2 border-[#121212] shadow-[1px_1px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
-                aria-label={`Kecepatan replay: ${speed}x`}
-                title="Ganti Kecepatan Replay (1x, 2x, 5x, 10x, 25x)"
-              >
-                {speed}x
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => openMobileSheet('AI')}
-                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0 bg-[#FFD000] border-2 border-[#121212] text-[#121212]"
-                aria-label="AI Copilot"
-                title="AI Copilot"
-              >
-                <Sparkles className="w-4 h-4 text-[#1040C0]" />
-              </button>
-              <button
-                type="button"
-                onClick={() => openMobileSheet('ORDER')}
-                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
-                aria-label="Order panel"
-                title="Order panel"
-              >
-                <PanelRightOpen className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMobileDrawingRail((v) => !v)}
-                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
-                data-active={showMobileDrawingRail || activeTool !== 'cursor'}
-                aria-label="Toggle left drawing rail"
-                title="Tampilkan / Sembunyikan Panel Drawing Kiri"
-              >
-                <MousePointer2 className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => openMobileSheet('STATS')}
-                className="mobile-icon-btn !min-w-[36px] !px-1 shrink-0"
-                aria-label="Session stats"
-                title="Session stats"
-              >
-                <Activity className="w-4 h-4" />
-              </button>
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* Mobile bottom sheet: contextual, only when summoned. */}
+      {/* Mobile bottom sheet: secondary views only (Stats & History from ⋯ menu). */}
       <AnimatePresence>
-        {isMobileSheetOpen && (
+        {isMobileSheetOpen && (mobileSheetKind === 'STATS' || mobileSheetKind === 'HISTORY') && (
           <div className="md:hidden">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.18 }}
-              className={`fixed inset-0 z-50 ${mobileSheetKind === 'ORDER' ? 'bg-black/10' : 'bg-black/55 backdrop-blur-[1px]'}`}
+              className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[1px]"
               onClick={() => setMobileSheetOpen(false)}
               aria-hidden="true"
             />
@@ -3624,17 +3992,12 @@ export default function Backtest() {
               className="mobile-sheet"
               role="dialog"
               aria-modal="true"
-              aria-label="Contextual controls"
+              aria-label={mobileSheetKind === 'STATS' ? 'Session Stats' : 'Trade History'}
             >
               <div className="mobile-sheet-handle" />
               <div className="flex items-center justify-between pb-3 mb-3 border-b-2 border-[#121212]">
                 <span className="text-xs font-black uppercase tracking-wider text-[#121212] font-mono">
-                  {mobileSheetKind === 'MENU' && 'Terminal Menu'}
-                  {mobileSheetKind === 'ORDER' && 'Order Execution'}
-                  {mobileSheetKind === 'TOOLS' && 'Drawing Tools'}
-                  {mobileSheetKind === 'STATS' && 'Session Stats'}
-                  {mobileSheetKind === 'HISTORY' && 'Trade History'}
-                  {mobileSheetKind === 'AI' && '⚡ MurplyFX AI Copilot'}
+                  {mobileSheetKind === 'STATS' ? 'Session Stats' : 'Trade History'}
                 </span>
                 <button
                   type="button"
@@ -3646,559 +4009,8 @@ export default function Backtest() {
                   <X className="w-4 h-4" strokeWidth={2.5} />
                 </button>
               </div>
-
-            {mobileSheetKind === 'MENU' && (
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    setIsJumpDialogOpen(true);
-                  }}
-                  className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-white px-3.5 py-2.5 text-left text-xs font-extrabold uppercase tracking-wider text-[#121212] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#F0F0F0] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#EAF2FF] flex items-center justify-center text-[#1040C0] shrink-0">
-                      <Calendar className="w-4 h-4" />
-                    </div>
-                    <span>Jump to date</span>
-                  </span>
-                  <ChevronRight className="w-4 h-4 text-[#121212]" />
-                </button>
-
-                {appMode === 'analysis' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileSheetOpen(false);
-                      handleActivateBarReplay();
-                    }}
-                    className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-[#EAF2FF] px-3.5 py-2.5 text-left text-xs font-black uppercase tracking-wider text-[#1040C0] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#D5E5FF] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#1040C0] flex items-center justify-center text-white shrink-0">
-                        <Video className="w-4 h-4" />
-                      </div>
-                      <span>Activate Chart Replay</span>
-                    </span>
-                    <ChevronRight className="w-4 h-4 text-[#1040C0]" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    openMobileSheet('ORDER');
-                  }}
-                  className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-white px-3.5 py-2.5 text-left text-xs font-extrabold uppercase tracking-wider text-[#121212] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#F0F0F0] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#F0F0F0] flex items-center justify-center text-[#121212] shrink-0">
-                      <PanelRightOpen className="w-4 h-4" />
-                    </div>
-                    <span>Order Entry</span>
-                  </span>
-                  <ChevronRight className="w-4 h-4 text-[#121212]" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    openMobileSheet('TOOLS');
-                  }}
-                  className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-white px-3.5 py-2.5 text-left text-xs font-extrabold uppercase tracking-wider text-[#121212] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#F0F0F0] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#F0F0F0] flex items-center justify-center text-[#121212] shrink-0">
-                      <MousePointer2 className="w-4 h-4" />
-                    </div>
-                    <span>Drawing Tools</span>
-                  </span>
-                  <ChevronRight className="w-4 h-4 text-[#121212]" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    openMobileSheet('STATS');
-                  }}
-                  className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-white px-3.5 py-2.5 text-left text-xs font-extrabold uppercase tracking-wider text-[#121212] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#F0F0F0] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#F0F0F0] flex items-center justify-center text-[#121212] shrink-0">
-                      <Activity className="w-4 h-4" />
-                    </div>
-                    <span>Session Stats</span>
-                  </span>
-                  <ChevronRight className="w-4 h-4 text-[#121212]" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileSheetOpen(false);
-                    openMobileSheet('HISTORY');
-                  }}
-                  className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-white px-3.5 py-2.5 text-left text-xs font-extrabold uppercase tracking-wider text-[#121212] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#F0F0F0] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#F0F0F0] flex items-center justify-center text-[#121212] shrink-0">
-                      <History className="w-4 h-4" />
-                    </div>
-                    <span>Trade History</span>
-                  </span>
-                  <ChevronRight className="w-4 h-4 text-[#121212]" />
-                </button>
-
-                {appMode === 'replay' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileSheetOpen(false);
-                      handleOpenDashboard();
-                    }}
-                    className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-[#F0EEFF] px-3.5 py-2.5 text-left text-xs font-black uppercase tracking-wider text-[#6366F1] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#E4DEFF] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#6366F1] flex items-center justify-center text-white shrink-0">
-                        <ExternalLink className="w-4 h-4" />
-                      </div>
-                      <span>Open Dashboard</span>
-                    </span>
-                    <ChevronRight className="w-4 h-4 text-[#6366F1]" />
-                  </button>
-                )}
-
-                {appMode === 'replay' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileSheetOpen(false);
-                      handleExitReplay();
-                    }}
-                    className="w-full flex items-center justify-between rounded-lg border-2 border-[#121212] bg-[#FDECEC] px-3.5 py-2.5 text-left text-xs font-black uppercase tracking-wider text-[#DC2626] shadow-[2px_2px_0px_0px_#121212] hover:bg-[#FBD5D5] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <div className="w-7 h-7 rounded-md border-2 border-[#121212] bg-[#DC2626] flex items-center justify-center text-white shrink-0">
-                        <X className="w-4 h-4" strokeWidth={3} />
-                      </div>
-                      <span>Exit Replay</span>
-                    </span>
-                    <ChevronRight className="w-4 h-4 text-[#DC2626]" />
-                  </button>
-                )}
-              </div>
-            )}
-
-            {mobileSheetKind === 'ORDER' && (
-              <div className="flex flex-col">
-                <BotStrategyPanel
-                  activeStrategy={activeBotStrategy}
-                  onChangeStrategy={setActiveBotStrategy}
-                  martingaleProps={{
-                    compactBot: true,
-                    symbol,
-                    config: martingaleConfig,
-                    state: martingaleState,
-                    metrics: martingaleMetrics,
-                    isReplayMode: appMode === 'replay',
-                    isChartPlaying: isPlaying,
-                    onConfigChange: handleMartingaleConfigChange,
-                    onToggleBot: handleToggleMartingaleBot,
-                    onToggleChartPlay: togglePlayback,
-                    onStepForward: stepForward,
-                    onActivateReplay: handleActivateBarReplay,
-                    onManualEntry: handleMartingaleManualEntry,
-                    onManualCloseAll: handleMartingaleCloseAll,
-                    onManualCloseSide: handleMartingaleCloseSide,
-                    onClosePosition: handleMartingaleClosePos,
-                    onReset: handleMartingaleReset,
-                  }}
-                  polaNProps={{
-                    symbol,
-                    timeframe,
-                    digits: symbol.includes('JPY') ? 3 : symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('NAS') || symbol.includes('USTEC') ? 2 : 5,
-                    config: polaNConfig,
-                    acctConfig: martingaleConfig,
-                    state: polaNState,
-                    box: polaNBox,
-                    metrics: polaNMetrics,
-                    onConfigChange: (patch) => setPolaNConfig((prev) => ({ ...prev, ...patch })),
-                    onToggleBot: handleTogglePolaNBot,
-                    onArmNow: handleArmPolaNNow,
-                    onDrawBox: handleDrawPolaNBox,
-                    onAskAi: () => {
-                      setAiStrategyHint('POLA_N');
-                      setMobileSheetKind('AI');
-                    },
-                    onCancelPending: (id) => setPolaNState((prev) => cancelPolaNPending(prev, id, Date.now())),
-                    onClosePosition: (id) => setPolaNState((prev) => closePolaNPositionManual(prev, id, martingaleMetrics.bid, martingaleMetrics.ask, Date.now(), martingaleConfigRef.current)),
-                    onReset: () => {
-                      polaNLastBarMsRef.current = null;
-                      setPolaNState(createInitialPolaNState());
-                    },
-                  }}
-                />
-                <OrderPanel
-                  ref={mobileOrderPanelRef}
-                  symbol={symbol}
-                  candles={candles}
-                  currentPrice={currentPrice}
-                  balance={balance}
-                  equity={balance + liveFloatingPnl}
-                  floatingPnL={liveFloatingPnl}
-                  riskPercent={riskPercent}
-                  onRiskPercentChange={setRiskPercent}
-                  activeTrade={activeTrade}
-                  pendingOrders={pendingOrders}
-                  onCancelPendingOrder={handleCancelPendingOrder}
-                  onEditPendingOrder={handleEditPendingOrder}
-                  onOpenTrade={handleOpenTrade}
-                  onPlaceOrder={handlePlaceOrder}
-                  onCloseTrade={handleManualClose}
-                  onModifyTrade={handleModifyActiveTrade}
-                  selectedSideOverride={tradeSide}
-                  onSideChange={setTradeSide}
-                  intrabarWarning={intrabarWarning}
-                  isSubmitting={isSubmittingTrade}
-                  appMode={appMode}
-                  onActivateReplay={handleActivateBarReplay}
-                  onPlannedTradeChange={handleOrderPanelPlannedTradeChange}
-                  suppressPlannedSync={isVisualOrderActive}
-                  onPickChartEntry={handlePickChartEntry}
-                  onVisualOrderSubmit={handleSubmitVisualOrder}
-                  controlledEntryPrice={controlledEntryPrice}
-                  controlledSlPrice={controlledSlPrice}
-                  controlledTpPrice={controlledTpPrice}
-                  lockRR={lockRR}
-                  onToggleLockRR={() => setLockRR(!lockRR)}
-                />
-              </div>
-            )}
-
-            {mobileSheetKind === 'TOOLS' && (
-              <div className="space-y-4 pb-2">
-                {/* Pointer / Navigasi */}
-                <div>
-                  <div className="text-[10px] font-black uppercase tracking-wider text-[#717182] mb-1.5 flex items-center gap-1.5">
-                    <MousePointer2 className="w-3.5 h-3.5" />
-                    <span>Pointer & Navigasi</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('cursor'); setMobileSheetOpen(false); }}
-                      className={`flex items-center gap-2.5 p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer ${
-                        activeTool === 'cursor'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <div className="w-7 h-7 rounded border border-[#121212] bg-[#F0F0F0] flex items-center justify-center shrink-0">
-                        <MousePointer2 className="w-4 h-4 text-[#121212]" />
-                      </div>
-                      <span className="text-[10px] font-black uppercase tracking-wider">Cursor / Pan</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('crosshair'); setMobileSheetOpen(false); }}
-                      className={`flex items-center gap-2.5 p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer ${
-                        activeTool === 'crosshair'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <div className="w-7 h-7 rounded border border-[#121212] bg-[#F0F0F0] flex items-center justify-center shrink-0">
-                        <Crosshair className="w-4 h-4 text-[#121212]" />
-                      </div>
-                      <span className="text-[10px] font-black uppercase tracking-wider">Crosshair</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Garis / Lines */}
-                <div>
-                  <div className="text-[10px] font-black uppercase tracking-wider text-[#717182] mb-1.5 flex items-center gap-1.5">
-                    <TrendingUp className="w-3.5 h-3.5" />
-                    <span>Garis (Lines)</span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('trendline'); setMobileSheetOpen(false); }}
-                      className={`flex flex-col items-center justify-center p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer text-center min-h-[64px] ${
-                        activeTool === 'trendline'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <TrendingUp className="w-4 h-4 mb-1 text-[#121212]" />
-                      <span className="text-[10px] font-black uppercase tracking-wider">Trendline</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('hline'); setMobileSheetOpen(false); }}
-                      className={`flex flex-col items-center justify-center p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer text-center min-h-[64px] ${
-                        activeTool === 'hline'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <Minus className="w-4 h-4 mb-1 text-[#121212]" />
-                      <span className="text-[10px] font-black uppercase tracking-wider">Horizontal</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('vline'); setMobileSheetOpen(false); }}
-                      className={`flex flex-col items-center justify-center p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer text-center min-h-[64px] ${
-                        activeTool === 'vline'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <SplitSquareVertical className="w-4 h-4 mb-1 text-[#121212]" />
-                      <span className="text-[10px] font-black uppercase tracking-wider">Vertical</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Geometri & Fibonacci */}
-                <div>
-                  <div className="text-[10px] font-black uppercase tracking-wider text-[#717182] mb-1.5 flex items-center gap-1.5">
-                    <Square className="w-3.5 h-3.5" />
-                    <span>Geometri & Fibonacci</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('rect'); setMobileSheetOpen(false); }}
-                      className={`flex items-center gap-2.5 p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer ${
-                        activeTool === 'rect'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <div className="w-7 h-7 rounded border border-[#121212] bg-[#F0F0F0] flex items-center justify-center shrink-0">
-                        <Square className="w-4 h-4 text-[#121212]" />
-                      </div>
-                      <span className="text-[10px] font-black uppercase tracking-wider">Rectangle (Zone)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('text'); setMobileSheetOpen(false); }}
-                      className={`flex items-center gap-2.5 p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer ${
-                        activeTool === 'text'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <div className="w-7 h-7 rounded border border-[#121212] bg-[#F0F0F0] flex items-center justify-center shrink-0">
-                        <Type className="w-4 h-4 text-[#121212]" />
-                      </div>
-                      <span className="text-[10px] font-black uppercase tracking-wider">Teks / Catatan</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('fibonacci'); setMobileSheetOpen(false); }}
-                      className={`flex items-center gap-2.5 p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer ${
-                        activeTool === 'fibonacci'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <div className="w-7 h-7 rounded border border-[#121212] bg-[#F0F0F0] flex items-center justify-center shrink-0">
-                        <Binary className="w-4 h-4 text-[#121212]" />
-                      </div>
-                      <span className="text-[10px] font-black uppercase tracking-wider">Fibonacci</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Analisis / Positions & Measurement */}
-                <div>
-                  <div className="text-[10px] font-black uppercase tracking-wider text-[#717182] mb-1.5 flex items-center gap-1.5">
-                    <Ruler className="w-3.5 h-3.5" />
-                    <span>Analisis & Posisi</span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('measure'); setMobileSheetOpen(false); }}
-                      className={`flex flex-col items-center justify-center p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer text-center min-h-[64px] ${
-                        activeTool === 'measure'
-                          ? 'bg-[#EBF2FF] text-[#1040C0] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#121212] hover:bg-[#FFFDEB] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <Ruler className="w-4 h-4 mb-1 text-[#121212]" />
-                      <span className="text-[10px] font-black uppercase tracking-wider">Ruler</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('long_position'); setMobileSheetOpen(false); }}
-                      className={`flex flex-col items-center justify-center p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer text-center min-h-[64px] ${
-                        activeTool === 'long_position'
-                          ? 'bg-[#E7F9F0] text-[#059669] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#059669] hover:bg-[#F0FDF4] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <ArrowUpRight className="w-4 h-4 mb-1 stroke-[2.5]" />
-                      <span className="text-[10px] font-black uppercase tracking-wider">Long Pos</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setActiveTool('short_position'); setMobileSheetOpen(false); }}
-                      className={`flex flex-col items-center justify-center p-2.5 rounded-lg border-2 border-[#121212] transition-all cursor-pointer text-center min-h-[64px] ${
-                        activeTool === 'short_position'
-                          ? 'bg-[#FDECEC] text-[#DC2626] shadow-[2px_2px_0px_0px_#121212]'
-                          : 'bg-white text-[#DC2626] hover:bg-[#FEF2F2] shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none'
-                      }`}
-                    >
-                      <ArrowDownRight className="w-4 h-4 mb-1 stroke-[2.5]" />
-                      <span className="text-[10px] font-black uppercase tracking-wider">Short Pos</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Utilities / Aksi */}
-                <div className="pt-2 border-t-2 border-[#121212] flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setLockRR(!lockRR)}
-                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg border-2 border-[#121212] text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
-                      lockRR
-                        ? 'bg-[#FEF3C7] text-[#D97706] shadow-[2px_2px_0px_0px_#121212]'
-                        : 'bg-white text-[#121212] hover:bg-[#F0F0F0] shadow-[2px_2px_0px_0px_#121212]'
-                    }`}
-                  >
-                    {lockRR ? <Lock className="w-3.5 h-3.5 stroke-[2.5]" /> : <Unlock className="w-3.5 h-3.5 stroke-[2.5]" />}
-                    <span>Lock R:R {lockRR ? 'ON' : 'OFF'}</span>
-                  </button>
-
-                  {selectedDrawingId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleDeleteSelectedDrawing();
-                        setMobileSheetOpen(false);
-                      }}
-                      className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border-2 border-[#DC2626] bg-[#FDECEC] text-[#DC2626] text-xs font-black uppercase tracking-wider shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5 stroke-[2.5]" />
-                      <span>Hapus</span>
-                    </button>
-                  )}
-
-                  {drawings.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleDeleteAllDrawings();
-                        setMobileSheetOpen(false);
-                      }}
-                      className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border-2 border-[#121212] bg-white text-[#DC2626] hover:bg-red-50 text-xs font-black uppercase tracking-wider shadow-[2px_2px_0px_0px_#121212] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none cursor-pointer"
-                    >
-                      <Eraser className="w-3.5 h-3.5 stroke-[2.5]" />
-                      <span>Hapus Semua</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {mobileSheetKind === 'STATS' && <BacktestStats stats={stats} />}
-
-            {mobileSheetKind === 'HISTORY' && <TradeHistory trades={tradeHistory} />}
-
-            {mobileSheetKind === 'AI' && (
-              <AiReplayCopilot
-                symbol={symbol}
-                timeframe={timeframe}
-                currentPrice={currentPrice}
-                candles={candles}
-                balance={balance}
-                recentTrades={tradeHistory.slice(-5)}
-                initialStrategyBias={aiStrategyHint}
-                isAutoPilotActive={isAutoPilotActive}
-                onToggleAutoPilot={(active) => {
-                  stopPlayback();
-                  setIsAutoPilotActive(active);
-                  if (active && appMode !== 'replay') {
-                    setAppMode('replay');
-                  }
-                }}
-                autoPilotSpeed={autoPilotSpeed}
-                onChangeAutoPilotSpeed={setAutoPilotSpeed}
-                autoPilotStatusLog={autoPilotStatusLog}
-                onAddDrawings={(items) => handleDrawingsChange([...drawings, ...items])}
-                onClearDrawings={() => {
-                  handleDrawingsChange([]);
-                  setSelectedDrawingId(null);
-                }}
-                isLiveRealMode={false}
-                onClose={() => setMobileSheetOpen(false)}
-                onApplySignal={(sig: AiCopilotSignal) => {
-                  if (sig.action === 'BUY') {
-                    setTradeSide('LONG');
-                  } else if (sig.action === 'SELL') {
-                    setTradeSide('SHORT');
-                  }
-                  if (sig.entryPrice != null && sig.entryPrice > 0) setControlledEntryPrice(sig.entryPrice);
-                  if (sig.slPrice != null && sig.slPrice > 0) setControlledSlPrice(sig.slPrice);
-                  if (sig.tpPrice != null && sig.tpPrice > 0) setControlledTpPrice(sig.tpPrice);
-                  if (sig.riskPercent != null && sig.riskPercent > 0) setRiskPercent(sig.riskPercent);
-                  setMobileSheetOpen(false);
-                  showToast({
-                    kind: 'INFO',
-                    title: '⚡ SINYAL AI DITERAPKAN',
-                    message: `${sig.action} ${symbol} @ ${sig.entryPrice ?? '-'} (SL ${sig.slPrice ?? '-'} / TP ${sig.tpPrice ?? '-'})`,
-                  });
-                }}
-                onExecuteMarket={({ side, slPrice, tpPrice, riskPercent: rPct }) => {
-                  setTradeSide(side);
-                  const activeRisk = (rPct != null && rPct > 0) ? rPct : riskPercent;
-                  if (rPct != null && rPct > 0) setRiskPercent(rPct);
-                  const entryP = currentPrice;
-                  const slP = slPrice ?? 0;
-                  const tpP = tpPrice ?? 0;
-                  const riskAmount = (balance * activeRisk) / 100;
-                  const volume = slP > 0 ? calculatePositionSize(balance, activeRisk, entryP, slP, getSymbolContractSize(symbol)) : 1.0;
-                  setMobileSheetOpen(false);
-                  handleOpenTrade({
-                    side,
-                    entryPrice: entryP,
-                    slPrice: slP,
-                    tpPrice: tpP,
-                    volume: volume > 0 ? volume : 1.0,
-                    riskAmount,
-                    orderType: side === 'LONG' ? 'MARKET_BUY' : 'MARKET_SELL',
-                    status: 'OPEN',
-                  });
-                }}
-                onPlacePending={({ side, orderType, price, slPrice, tpPrice, riskPercent: rPct }) => {
-                  setTradeSide(side);
-                  const activeRisk = (rPct != null && rPct > 0) ? rPct : riskPercent;
-                  if (rPct != null && rPct > 0) setRiskPercent(rPct);
-                  const slP = slPrice ?? 0;
-                  const tpP = tpPrice ?? 0;
-                  const riskAmount = (balance * activeRisk) / 100;
-                  const volume = slP > 0 ? calculatePositionSize(balance, activeRisk, price, slP, getSymbolContractSize(symbol)) : 1.0;
-                  setMobileSheetOpen(false);
-                  handlePlaceOrder({
-                    orderType: orderType as OrderExecutionType,
-                    entryPrice: price,
-                    slPrice: slP,
-                    tpPrice: tpP,
-                    side,
-                    volume: volume > 0 ? volume : 1.0,
-                    riskAmount,
-                  });
-                }}
-              />
-            )}
+              {mobileSheetKind === 'STATS' && <BacktestStats stats={stats} />}
+              {mobileSheetKind === 'HISTORY' && <TradeHistory trades={tradeHistory} />}
             </motion.div>
           </div>
         )}
@@ -4368,6 +4180,8 @@ export default function Backtest() {
               hasOpenPositions={Boolean(activeTrade && activeTrade.status === 'OPEN')}
               overlayLines={martingaleOverlayLines}
           polaNVisual={polaNVisual}
+              isLiveMode={false}
+              currentTimeMs={replayTime ? replayTime.getTime() : null}
             />
 
             {/* ── Floating Draggable AI Replay Copilot Overlay ── */}
@@ -4626,6 +4440,55 @@ export default function Backtest() {
                       setPolaNState(createInitialPolaNState());
                     },
                   }}
+                  timedProps={{
+                    symbol,
+                    digits: symbol.includes('JPY') ? 3 : symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('NAS') || symbol.includes('USTEC') ? 2 : 5,
+                    config: timedConfig,
+                    acctConfig: martingaleConfig,
+                    state: timedState,
+                    metrics: timedMetrics,
+                    onConfigChange: (patch) => {
+                      const next = { ...timedConfigRef.current, ...patch };
+                      timedConfigRef.current = next;
+                      setTimedConfig(next);
+                    },
+                    onToggleBot: () => {
+                      const nextRunning = !timedStateRef.current.isRunning;
+                      if (nextRunning && appMode !== 'replay') {
+                        showToast({ kind: 'INFO', symbol, title: 'Masuk Mode Replay Dulu', message: 'Jam 04→16 di-arm: aktifkan Chart Replay & tekan PLAY.' });
+                      }
+                      const next = {
+                        ...timedStateRef.current,
+                        isRunning: nextRunning,
+                        statusNote: nextRunning ? 'Menunggu jam entry...' : 'Dijeda',
+                      };
+                      timedStateRef.current = next;
+                      setTimedState(next);
+                    },
+                    onManualEntry: () => {
+                      const bid = martingaleMetrics.bid || currentPrice;
+                      const ask = martingaleMetrics.ask || bid;
+                      const tMs = candles.length > 0 ? toTimeMs(candles[candles.length - 1].time) : Date.now();
+                      const snap = computeTimedEmaSnapshot(candles, timedConfigRef.current, (bid + ask) / 2);
+                      const res = openTimedWindowManual(timedStateRef.current, bid, ask, tMs, martingaleState.balance + timedStateRef.current.realizedPnlAccount, timedConfigRef.current, martingaleConfigRef.current, snap);
+                      timedStateRef.current = res.state;
+                      setTimedState(res.state);
+                    },
+                    onManualClose: () => {
+                      const bid = martingaleMetrics.bid || currentPrice;
+                      const ask = martingaleMetrics.ask || bid;
+                      const tMs = candles.length > 0 ? toTimeMs(candles[candles.length - 1].time) : Date.now();
+                      const res = closeTimedWindowPositionManual(timedStateRef.current, bid, ask, tMs, martingaleConfigRef.current);
+                      timedStateRef.current = res.state;
+                      setTimedState(res.state);
+                    },
+                    onReset: () => {
+                      timedLastBarMsRef.current = null;
+                      const fresh = createInitialTimedWindowState();
+                      timedStateRef.current = fresh;
+                      setTimedState(fresh);
+                    },
+                  }}
                 />
                 <OrderPanel
                   ref={orderPanelRef}
@@ -4674,16 +4537,17 @@ export default function Backtest() {
       ref={workspaceRef}
       className="fixed inset-0 w-full h-[100dvh] max-h-[100dvh] overflow-hidden overscroll-none select-none flex flex-col bg-white"
     >
-      {mobileTerminal}
-      {desktopWorkspace}
+      {isMobileViewport ? mobileTerminal : desktopWorkspace}
 
-      {/* Shared Draggable Quick Trade Floating Pill */}
-      <QuickTradePill
-        visible={appMode !== 'selecting' && !isSubmittingTrade && !activeTrade}
-        onBuy={() => handleChartOrderOpen('LONG')}
-        onSell={() => handleChartOrderOpen('SHORT')}
-        resetKey={`${urlSessionId || 'none'}-${loading}-${appMode}`}
-      />
+      {/* Shared Draggable Quick Trade Floating Pill (Desktop only — Mobile uses docked bar) */}
+      <div className="hidden md:block">
+        <QuickTradePill
+          visible={appMode !== 'selecting' && !isSubmittingTrade && !activeTrade}
+          onBuy={() => handleChartOrderOpen('LONG')}
+          onSell={() => handleChartOrderOpen('SHORT')}
+          resetKey={`${urlSessionId || 'none'}-${loading}-${appMode}`}
+        />
+      </div>
 
       {/* ── Konfirmasi Keluar Replay Dialog ── */}
       <AnimatePresence>

@@ -651,6 +651,10 @@ export function renderDrawingsOnCanvas(
         const ry = Math.min(y1, y2);
         const rw = Math.abs(x2 - x1);
         const rh = Math.abs(y2 - y1);
+        // Viewport culling: never clamp phantom ruler info badge onto chart edges when off-screen
+        if (rx >= mapper.plotWidth - 2 || rx + rw <= 2 || ry >= mapper.plotHeight + 20 || ry + rh <= -20) {
+          continue;
+        }
         const dPrice = d.endPrice - d.startPrice;
         const isUp = dPrice >= 0;
         ctx.fillStyle = isUp ? 'rgba(5, 150, 105, 0.14)' : 'rgba(220, 38, 38, 0.14)';
@@ -691,22 +695,40 @@ export function renderDrawingsOnCanvas(
         const rx = Math.max(x1, x2);
         const showPrice = d.showPrice !== false;
         const visLevels = levels.filter((l) => l.visible).sort((a, b) => a.value - b.value);
+        const rawRight = Math.max(rx + 36, rx + (rx - lx) * 0.22);
+
+        // Strict horizontal viewport culling: never clamp phantom labels onto the right/left edge when Fibo is off-screen!
+        if (lx >= mapper.plotWidth - 2 || rawRight <= 2) {
+          continue;
+        }
+
+        // Compute Y coordinates once & cull if every visible level is strictly outside the vertical viewport
+        const mappedLevels = visLevels
+          .map((fl) => {
+            const price = calcFibLevelPrice(d.startPrice!, d.endPrice!, fl.value, reverse);
+            const fy = mapper.priceToY(price);
+            return fy === null ? null : { fl, price, fy };
+          })
+          .filter((item): item is { fl: FibLevelConfig; price: number; fy: number } => item !== null);
+        if (mappedLevels.length === 0) continue;
+        const anyLevelInVertView = mappedLevels.some((m) => m.fy >= -12 && m.fy <= mapper.plotHeight + 12);
+        if (!anyLevelInVertView) continue;
 
         // Reserve room on the right side so labels ("0.618 (45210.50)") stay cleanly inside plotWidth
         ctx.save();
         ctx.font = 'bold 10px "JetBrains Mono", monospace';
         let maxLabelW = 48;
-        for (const fl of visLevels) {
-          const price = calcFibLevelPrice(d.startPrice!, d.endPrice!, fl.value, reverse);
-          const txt = showPrice ? `${formatFibRatio(fl.value)} (${formatPrice(price)})` : formatFibRatio(fl.value);
+        for (const m of mappedLevels) {
+          const txt = showPrice ? `${formatFibRatio(m.fl.value)} (${formatPrice(m.price)})` : formatFibRatio(m.fl.value);
           const tw = ctx.measureText(txt).width;
           if (tw > maxLabelW) maxLabelW = tw;
         }
         ctx.restore();
 
-        const rawRight = Math.max(rx + 36, rx + (rx - lx) * 0.22);
-        const maxLineEnd = Math.max(lx + 40, mapper.plotWidth - maxLabelW - 12);
-        const lineEnd = Math.min(rawRight, maxLineEnd);
+        const visLx = Math.max(0, lx);
+        const maxLineEnd = mapper.plotWidth - maxLabelW - 12;
+        const lineEnd = maxLineEnd > visLx + 24 ? Math.min(rawRight, maxLineEnd) : Math.min(rawRight, mapper.plotWidth - 4);
+        const canDrawRightLabels = lineEnd > 8 && lineEnd <= mapper.plotWidth - maxLabelW - 8;
 
         ctx.save();
         ctx.strokeStyle = 'rgba(71, 85, 105, 0.42)';
@@ -720,48 +742,63 @@ export function renderDrawingsOnCanvas(
 
         // Optional background fill ONLY when user explicitly enables showFibBg in Fib Settings
         if (d.showFibBg === true) {
-          for (let bi = 0; bi < visLevels.length - 1; bi++) {
-            const lA = visLevels[bi];
-            const lB = visLevels[bi + 1];
-            const yA = mapper.priceToY(calcFibLevelPrice(d.startPrice!, d.endPrice!, lA.value, reverse));
-            const yB = mapper.priceToY(calcFibLevelPrice(d.startPrice!, d.endPrice!, lB.value, reverse));
-            if (yA === null || yB === null) continue;
-            const topY = Math.min(yA, yB);
-            const bandH = Math.abs(yA - yB);
-            if (Math.abs(lA.value - 0.618) < 0.02 || Math.abs(lB.value - 0.705) < 0.02) {
+          for (let bi = 0; bi < mappedLevels.length - 1; bi++) {
+            const mA = mappedLevels[bi];
+            const mB = mappedLevels[bi + 1];
+            const topY = Math.min(mA.fy, mB.fy);
+            const bandH = Math.abs(mA.fy - mB.fy);
+            if (Math.abs(mA.fl.value - 0.618) < 0.02 || Math.abs(mB.fl.value - 0.705) < 0.02) {
               ctx.fillStyle = 'rgba(5, 150, 105, 0.11)';
             } else {
               ctx.fillStyle = 'rgba(37, 99, 235, 0.05)';
             }
-            ctx.fillRect(lx, topY, Math.max(20, lineEnd - lx), bandH);
+            ctx.fillRect(visLx, topY, Math.max(0, lineEnd - visLx), bandH);
           }
         }
 
-        visLevels.forEach((fl) => {
-          const price = calcFibLevelPrice(d.startPrice!, d.endPrice!, fl.value, reverse);
-          const fy = mapper.priceToY(price);
-          if (fy === null) return;
+        // Draw all horizontal Fibo lines cleanly clipped to visible plotWidth
+        mappedLevels.forEach(({ fl, fy }) => {
+          if (fy < -12 || fy > mapper.plotHeight + 12) return;
           const color = fl.color || '#64748B';
           ctx.strokeStyle = color;
           ctx.lineWidth = isSel ? 1.8 : 1.35;
           ctx.setLineDash([]);
           ctx.beginPath();
-          ctx.moveTo(lx, fy);
+          ctx.moveTo(visLx, fy);
           ctx.lineTo(lineEnd, fy);
           ctx.stroke();
+        });
 
-          // Right-side clean ratio (+ optional price) label aligned beside the right end of the line
-          const labelTxt = showPrice ? `${formatFibRatio(fl.value)} (${formatPrice(price)})` : formatFibRatio(fl.value);
+        // Draw right-side labels with vertical collision avoidance (key levels 0, 1, 0.618, 0.705, 0.5 win)
+        if (canDrawRightLabels) {
+          const priorityScore = (v: number) => {
+            if (Math.abs(v - 0) < 0.001 || Math.abs(v - 1) < 0.001) return 100;
+            if (Math.abs(v - 0.618) < 0.002 || Math.abs(v - 0.705) < 0.002) return 90;
+            if (Math.abs(v - 0.5) < 0.002) return 80;
+            return 50;
+          };
+          const placedYs: number[] = [];
+          const labelOrder = [...mappedLevels]
+            .filter((m) => m.fy >= 8 && m.fy <= mapper.plotHeight - 8)
+            .sort((a, b) => priorityScore(b.fl.value) - priorityScore(a.fl.value) || a.fy - b.fy);
+
           ctx.font = 'bold 10px "JetBrains Mono", monospace';
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
           const lblX = Math.min(mapper.plotWidth - maxLabelW - 4, lineEnd + 6);
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-          const tw = ctx.measureText(labelTxt).width;
-          ctx.fillRect(lblX - 2, fy - 7, tw + 4, 14);
-          ctx.fillStyle = color;
-          ctx.fillText(labelTxt, lblX, fy + 0.5);
-        });
+
+          for (const { fl, price, fy } of labelOrder) {
+            if (placedYs.some((py) => Math.abs(py - fy) < 13)) continue;
+            placedYs.push(fy);
+            const color = fl.color || '#64748B';
+            const labelTxt = showPrice ? `${formatFibRatio(fl.value)} (${formatPrice(price)})` : formatFibRatio(fl.value);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+            const tw = ctx.measureText(labelTxt).width;
+            ctx.fillRect(lblX - 2, fy - 7, tw + 4, 14);
+            ctx.fillStyle = color;
+            ctx.fillText(labelTxt, lblX, fy + 0.5);
+          }
+        }
 
         if (isSel) {
           [{ x: x1, y: y1, label: 'P1' }, { x: x2, y: y2, label: 'P2' }].forEach(({ x, y, label }) => {

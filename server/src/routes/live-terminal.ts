@@ -632,7 +632,7 @@ router.post('/backtest-session/save', async (req: Request, res: Response) => {
     const existingSessionId = body.sessionId ? String(body.sessionId).trim() : null;
     const broker = String(body.broker || 'Exness');
     const rawStrat = String(body.strategyType || 'MANUAL').toUpperCase();
-    const strategyType = ['POLA_N', 'GRID', 'MIXED', 'MANUAL'].includes(rawStrat) ? rawStrat : 'MANUAL';
+    const strategyType = ['POLA_N', 'GRID', 'TIMED', 'MIXED', 'MANUAL'].includes(rawStrat) ? rawStrat : 'MANUAL';
     const replayState = body.replayState && typeof body.replayState === 'object' ? body.replayState : null;
 
     const balanceCurrency = currency === 'IDC' ? 'IDR' : currency === 'USC' ? 'CENT' : 'USD';
@@ -642,9 +642,11 @@ router.post('/backtest-session/save', async (req: Request, res: Response) => {
         ? 'Pola N Baku'
         : strategyType === 'GRID'
           ? 'Grid/Marti'
-          : strategyType === 'MIXED'
-            ? 'Grid+Pola N'
-            : 'Manual';
+          : strategyType === 'TIMED'
+            ? 'Jam 04→16'
+            : strategyType === 'MIXED'
+              ? 'Multi-Strategi'
+              : 'Manual';
     const tag = `[LIVE_BACKTEST:${symbol}:${timeframe}:${replayMode}:${strategyType}]`;
     const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
     const sessionName = String(body.name || `${stratLabel} • ${symbol} ${timeframe} (${replayMode}) ${nowLabel}`);

@@ -240,11 +240,20 @@ export default function Dashboard() {
               {session.notes?.includes('[LIVE_BACKTEST') && (() => {
                 const m = session.notes.match(/\[LIVE_BACKTEST:[^:\]]+:[^:\]]+:[^:\]]+(?::([^\]]+))?\]/);
                 const strat = m?.[1] || 'MANUAL';
-                const stratLabel = strat === 'POLA_N' ? 'POLA N BAKU' : strat === 'GRID' ? 'GRID / MARTI' : strat === 'MIXED' ? 'GRID + POLA N' : 'LIVE BACKTEST';
+                const stratLabel =
+                  strat === 'POLA_N'
+                    ? 'POLA N BAKU'
+                    : strat === 'GRID'
+                      ? 'GRID / MARTI'
+                      : strat === 'TIMED'
+                        ? 'JAM 04→16'
+                        : strat === 'MIXED'
+                          ? 'MULTI-STRATEGI'
+                          : 'LIVE BACKTEST';
                 return (
                   <>
                     <Badge variant="yellow">LIVE BACKTEST</Badge>
-                    <Badge variant={strat === 'POLA_N' ? 'blue' : strat === 'GRID' ? 'profit' : 'neutral'}>{stratLabel}</Badge>
+                    <Badge variant={strat === 'POLA_N' ? 'blue' : strat === 'GRID' || strat === 'TIMED' ? 'profit' : 'neutral'}>{stratLabel}</Badge>
                   </>
                 );
               })()}

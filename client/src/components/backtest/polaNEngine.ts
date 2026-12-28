@@ -322,6 +322,7 @@ export function findConfirmedSwings(
   candles: PolaNCandle[],
   pivotRadius: number,
   assumeLastBarForming = true,
+  maxLookbackBars = 600,
 ): { highs: Array<{ idx: number; timeMs: number; price: number }>; lows: Array<{ idx: number; timeMs: number; price: number }> } {
   const r = Math.max(1, Math.min(5, Math.round(pivotRadius || 1)));
   const n = candles.length;
@@ -330,7 +331,8 @@ export function findConfirmedSwings(
   const lows: Array<{ idx: number; timeMs: number; price: number }> = [];
   if (endLimit <= r) return { highs, lows };
 
-  for (let i = r; i < endLimit; i++) {
+  const startIdx = maxLookbackBars > 0 ? Math.max(r, endLimit - maxLookbackBars) : r;
+  for (let i = startIdx; i < endLimit; i++) {
     const cur = candles[i];
     if (!cur || !(cur.high > 0) || !(cur.low > 0)) continue;
     let isH = true;
@@ -358,7 +360,11 @@ export function detectPolaNBox(
   refTimeMs?: number,
 ): PolaNBox | null {
   if (!candles || candles.length < Math.max(5, config.pivotRadius * 2 + 3)) return null;
-  const { highs, lows } = findConfirmedSwings(candles, config.pivotRadius, assumeLastBarForming);
+  // Bounded lookback keeps USTEC/XAU (250k+ bars) O(1) per tick instead of rescanning full history
+  let { highs, lows } = findConfirmedSwings(candles, config.pivotRadius, assumeLastBarForming, 600);
+  if (highs.length === 0 || lows.length === 0) {
+    ({ highs, lows } = findConfirmedSwings(candles, config.pivotRadius, assumeLastBarForming, 2400));
+  }
   if (highs.length === 0 || lows.length === 0) return null;
 
   const lastBar = candles[candles.length - 1];

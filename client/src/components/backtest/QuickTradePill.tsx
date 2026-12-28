@@ -102,7 +102,7 @@ export const QuickTradePill: React.FC<QuickTradePillProps> = ({
       };
     }
     return {
-      x: Math.max(minX, Math.min(maxX, 72)),
+      x: Math.max(minX, Math.min(maxX, 156)),
       y: Math.max(minY, Math.min(maxY, minY + 4)),
     };
   }, [getBounds]);

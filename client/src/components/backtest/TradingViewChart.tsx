@@ -1,5 +1,15 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { GripHorizontal, ChevronDown, ChevronUp, Plus, X, Edit3, Trash2, XCircle, SlidersHorizontal } from 'lucide-react';
+import { ChartNewsOverlay } from './ChartNewsOverlay';
+import {
+  EconomicNewsCluster,
+  EconomicNewsEvent,
+  fetchEconomicNews,
+  formatCandleCountdown,
+  getTimeframeSecondsSafe,
+  impactColor,
+  impactRank,
+} from '../../utils/economicNews';
 import { format } from 'date-fns';
 import { getOrderTypeLabel, validateOrderPrices } from './OrderTypes';
 import { calculateAdaptiveSlDistance } from '../../shared/backtestEngine';
@@ -149,6 +159,12 @@ export interface CandlestickChartProps {
   polaNVisual?: PolaNVisualData | null;
   isMobile?: boolean;
   isPlaying?: boolean;
+  /** Optional clock override (ms) for replay / isolated live backtest candle countdown & news relative times */
+  currentTimeMs?: number | null;
+  /** True when streaming live broker quotes (checks real Date.now() vs candle close; shows CLOSED if stale) */
+  isLiveMode?: boolean;
+  showCandleTimer?: boolean;
+  showNews?: boolean;
 }
 
 // Convert any ISO string / Date / timestamp to Unix seconds integer (UTCTimestamp)
@@ -324,10 +340,256 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
   polaNVisual = null,
   isMobile = false,
   isPlaying = false,
+  currentTimeMs = null,
+  isLiveMode,
+  showCandleTimer = true,
+  showNews = true,
 }, ref) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const dragCanvasRef = useRef<HTMLCanvasElement>(null);
+  const countdownBadgeRef = useRef<HTMLDivElement>(null);
+  const hoveredNewsXRef = useRef<number | null>(null);
+  const selectedNewsXRef = useRef<number | null>(null);
+  const selectedNewsImpactRef = useRef<EconomicNewsEvent['impact'] | null>(null);
+  const currentTimeMsRef = useRef<number | null>(currentTimeMs);
+  currentTimeMsRef.current = currentTimeMs;
+  const effectiveLiveMode = isLiveMode ?? (currentTimeMs === null && appMode !== 'replay');
+  const isLiveModeRef = useRef<boolean>(effectiveLiveMode);
+  isLiveModeRef.current = effectiveLiveMode;
+
+  const [timerEnabled, setTimerEnabled] = useState<boolean>(() => {
+    if (!showCandleTimer) return false;
+    try {
+      const saved = window.localStorage.getItem('replayfx_show_timer_v1');
+      if (saved === '0') return false;
+    } catch {}
+    return true;
+  });
+  const timerEnabledRef = useRef<boolean>(timerEnabled);
+  timerEnabledRef.current = timerEnabled;
+
+  const [newsEnabled, setNewsEnabled] = useState<boolean>(() => {
+    if (!showNews) return false;
+    try {
+      const saved = window.localStorage.getItem('replayfx_show_news_v1');
+      if (saved === '0') return false;
+    } catch {}
+    return true;
+  });
+  const [newsImpactFilter, setNewsImpactFilter] = useState<'all' | 'medium' | 'high'>(() => {
+    try {
+      const saved = window.localStorage.getItem('replayfx_news_impact_v1');
+      if (saved === 'high' || saved === 'medium' || saved === 'all') return saved;
+    } catch {}
+    return 'all';
+  });
+  const [showAllCurrencies, setShowAllCurrencies] = useState<boolean>(false);
+  const [newsEvents, setNewsEvents] = useState<EconomicNewsEvent[]>([]);
+  const [newsCurrencies, setNewsCurrencies] = useState<string[]>([]);
+  const [newsLoading, setNewsLoading] = useState<boolean>(false);
+  const [newsStale, setNewsStale] = useState<boolean>(false);
+  const [newsFetchedAt, setNewsFetchedAt] = useState<number>(0);
+  const [newsDrawerOpen, setNewsDrawerOpen] = useState<boolean>(false);
+  const [selectedNewsCluster, setSelectedNewsCluster] = useState<EconomicNewsCluster | null>(null);
+  const [visibleNewsClusters, setVisibleNewsClusters] = useState<EconomicNewsCluster[]>([]);
+  const [newsPlotWidth, setNewsPlotWidth] = useState<number>(320);
+  const lastNewsPinSigRef = useRef<string>('');
+  const lastNewsScanKeyRef = useRef<string>('');
+  const newsEventsRef = useRef<EconomicNewsEvent[]>([]);
+  newsEventsRef.current = newsEvents;
+  const newsEnabledRef = useRef<boolean>(newsEnabled);
+  newsEnabledRef.current = newsEnabled;
+
+  const updateCandleCountdownDom = useCallback(() => {
+    const el = countdownBadgeRef.current;
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const canvas = dragCanvasRef.current;
+    if (!el) return;
+    if (!timerEnabledRef.current || !chart || !series || !canvas || !sortedCandlesRef.current.length) {
+      el.style.display = 'none';
+      return;
+    }
+    const sc = sortedCandlesRef.current;
+    const last = sc[sc.length - 1];
+    const lastCandleSec = Math.floor(last.timeMs / 1000);
+    const tfSec = getTimeframeSecondsSafe(timeframeRef.current);
+    const closeSec = lastCandleSec + tfSec;
+    const nowRefSec = isLiveModeRef.current
+      ? Math.floor(Date.now() / 1000)
+      : currentTimeMsRef.current !== null && currentTimeMsRef.current > 0
+        ? Math.floor(currentTimeMsRef.current / 1000)
+        : closeSec - tfSec;
+
+    let label = '';
+    let bgColor = '#089981';
+    if (isLiveModeRef.current && nowRefSec > closeSec + tfSec * 2) {
+      label = 'CLOSED';
+      bgColor = '#64748B';
+    } else {
+      const remaining = Math.max(0, closeSec - nowRefSec);
+      label = formatCandleCountdown(remaining, tfSec);
+      const lastBar = candlesRef.current[candlesRef.current.length - 1];
+      const isBull = lastBar ? lastBar.close >= lastBar.open : true;
+      bgColor = isBull ? '#089981' : '#F23645';
+    }
+
+    const y = series.priceToCoordinate(last.close);
+    if (y === null || !Number.isFinite(y) || y < 0 || y > canvas.height - 26) {
+      el.style.display = 'none';
+      return;
+    }
+    const rightScaleW = chart.priceScale('right').width();
+    // Tuck cleanly directly beneath the active price label on the right scale (or flush right edge if hidden)
+    const badgeH = 16;
+    const maxTop = Math.max(4, canvas.height - 28 - badgeH);
+    const topPx = y + 10 > maxTop ? Math.max(4, y - 10 - badgeH) : Math.max(4, y + 10);
+    el.style.display = 'flex';
+    el.style.top = `${Math.round(topPx)}px`;
+    el.style.right = '0px';
+    el.style.width = rightScaleW > 20 ? `${Math.round(rightScaleW)}px` : 'auto';
+    el.style.backgroundColor = bgColor;
+    el.textContent = label;
+  }, []);
+
+  const syncVisibleNewsPins = useCallback(() => {
+    const chart = chartRef.current;
+    const canvas = dragCanvasRef.current;
+    if (!chart || !canvas) return;
+    const rightW = chart.priceScale('right').width();
+    const plotW = Math.max(40, canvas.width - rightW);
+    const evList = newsEventsRef.current;
+    if (!newsEnabledRef.current || evList.length === 0 || !sortedCandlesRef.current.length) {
+      lastNewsScanKeyRef.current = '';
+      if (lastNewsPinSigRef.current !== 'EMPTY') {
+        lastNewsPinSigRef.current = 'EMPTY';
+        setVisibleNewsClusters([]);
+        setNewsPlotWidth(plotW);
+      }
+      return;
+    }
+    const sorted = sortedCandlesRef.current;
+    const tfSec = getTimeframeSecondsSafe(timeframeRef.current);
+    const tsApi = chart.timeScale();
+    const visRange = tsApi.getVisibleLogicalRange();
+    const scanKey = `${Math.round(plotW)}|${evList.length}|${sorted.length}|${timeframeRef.current}|${sorted[sorted.length - 1].timeMs}|${visRange ? `${Math.round(visRange.from)}:${Math.round(visRange.to)}` : 'n'}`;
+    if (scanKey === lastNewsScanKeyRef.current) return;
+    lastNewsScanKeyRef.current = scanKey;
+    const firstSec = Math.floor(sorted[0].timeMs / 1000) - tfSec;
+    const lastSec = Math.floor(sorted[sorted.length - 1].timeMs / 1000) + tfSec * 2;
+
+    const byBucket = new Map<number, EconomicNewsEvent[]>();
+    for (const ev of evList) {
+      if (ev.timeSec < firstSec || ev.timeSec > lastSec) continue;
+      const bucketSec = Math.floor(ev.timeSec / tfSec) * tfSec;
+      const arr = byBucket.get(bucketSec);
+      if (arr) arr.push(ev);
+      else byBucket.set(bucketSec, [ev]);
+    }
+
+    const rawClusters: EconomicNewsCluster[] = [];
+    for (const [bucketSec, grp] of Array.from(byBucket.entries()).sort((a, b) => a[0] - b[0])) {
+      let x = tsApi.timeToCoordinate(bucketSec as UTCTimestamp);
+      if (x === null && prevSeriesMetaRef.current?.sortedTimes.length) {
+        // Fallback binary search to nearest existing bar timestamp
+        const arr = prevSeriesMetaRef.current.sortedTimes;
+        let lo = 0;
+        let hi = arr.length - 1;
+        let best = arr[0];
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          best = arr[mid];
+          if (arr[mid] < bucketSec) lo = mid + 1;
+          else if (arr[mid] > bucketSec) hi = mid - 1;
+          else break;
+        }
+        if (Math.abs(best - bucketSec) <= tfSec * 4) {
+          x = tsApi.timeToCoordinate(best as UTCTimestamp);
+        }
+      }
+      if (x === null || x < 14 || x > plotW - 14) continue;
+      let topImpact: EconomicNewsEvent['impact'] = 'Low';
+      for (const e of grp) {
+        if (impactRank(e.impact) > impactRank(topImpact)) topImpact = e.impact;
+      }
+      // Cluster tightly spaced pins (<22px apart) so circles never overlap on mobile/zoom-out
+      const prev = rawClusters[rawClusters.length - 1];
+      if (prev && Math.abs(x - prev.x) < 22) {
+        prev.events.push(...grp);
+        if (impactRank(topImpact) > impactRank(prev.highestImpact)) {
+          prev.highestImpact = topImpact;
+        }
+        prev.x = Math.round((prev.x + x) / 2);
+      } else {
+        rawClusters.push({
+          key: `nc_${bucketSec}`,
+          bucketSec,
+          x: Math.round(x),
+          highestImpact: topImpact,
+          events: [...grp],
+        });
+      }
+    }
+
+    const sig = `${Math.round(plotW)}|${rawClusters.map((c) => `${c.key}:${c.x}:${c.events.length}`).join(',')}`;
+    if (sig !== lastNewsPinSigRef.current) {
+      lastNewsPinSigRef.current = sig;
+      setNewsPlotWidth(plotW);
+      setVisibleNewsClusters(rawClusters);
+    }
+  }, []);
+
+  const loadNews = useCallback(async (forceRefresh = false) => {
+    setNewsLoading(true);
+    try {
+      const res = await fetchEconomicNews(symbolRef.current, {
+        all: showAllCurrencies,
+        impact: newsImpactFilter,
+        refresh: forceRefresh,
+      });
+      if (res.ok) {
+        setNewsEvents(Array.isArray(res.events) ? res.events : []);
+        setNewsCurrencies(Array.isArray(res.currencies) ? res.currencies : []);
+        setNewsStale(Boolean(res.stale));
+        setNewsFetchedAt(res.fetchedAt || Date.now());
+      }
+    } catch {
+      // fail silently so chart stays uninterrupted offline
+    } finally {
+      setNewsLoading(false);
+    }
+  }, [showAllCurrencies, newsImpactFilter]);
+
+  useEffect(() => {
+    void loadNews(false);
+    const interval = setInterval(() => void loadNews(false), 15 * 60 * 1000);
+    return () => clearInterval(interval);
+  }, [symbol, showAllCurrencies, newsImpactFilter, loadNews]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      updateCandleCountdownDom();
+    }, 1000);
+    updateCandleCountdownDom();
+    return () => window.clearInterval(id);
+  }, [updateCandleCountdownDom, timeframe, timerEnabled, effectiveLiveMode]);
+
+  useEffect(() => {
+    selectedNewsXRef.current = selectedNewsCluster ? selectedNewsCluster.x : null;
+    selectedNewsImpactRef.current = selectedNewsCluster ? selectedNewsCluster.highestImpact : null;
+    redrawDragCanvasRefSafe();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedNewsCluster]);
+
+  useEffect(() => {
+    lastNewsPinSigRef.current = '';
+    syncVisibleNewsPins();
+  }, [newsEvents, newsEnabled, timeframe, candles.length, syncVisibleNewsPins]);
+
+  const redrawDragCanvasRefSafe = () => {
+    requestAnimationFrame(() => redrawDragCanvas());
+  };
   const [dblConfirm, setDblConfirm] = useState<{ time: Date; price: number } | null>(null);
   // Floating Panel State
   const overlayPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -530,6 +792,26 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
       ? Math.max(40, w - chartRef.current.priceScale('right').width())
       : w;
 
+    // 0. Subtle vertical dashed guide line when hovering or selecting an Economic News pin
+    const guideX = hoveredNewsXRef.current ?? selectedNewsXRef.current;
+    if (guideX !== null && guideX >= 0 && guideX <= plotW) {
+      const col = selectedNewsImpactRef.current ? impactColor(selectedNewsImpactRef.current).border : '#DC2626';
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(Math.round(guideX) + 0.5, 0);
+      ctx.lineTo(Math.round(guideX) + 0.5, Math.max(0, h - 26));
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Keep Candle Close Countdown & Bottom News Pins pixel-synced with zero extra React re-renders
+    updateCandleCountdownDom();
+    syncVisibleNewsPins();
+
     // 1. Subtle SL/TP zone shading + drag preview for Active Trades (lines & right labels owned solely by Lightweight Charts — zero duplicate lines or sliced text!)
     const tradesList = activeTradesRef.current && activeTradesRef.current.length > 0
       ? activeTradesRef.current
@@ -706,7 +988,7 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
         false, 10, plotW, isMobile,
       );
     }
-  }, [symbol, buildCoordMapper]);
+  }, [symbol, buildCoordMapper, updateCandleCountdownDom, syncVisibleNewsPins]);
 
   // ─── Initialize Lightweight Chart Engine (v5.2) ───────────────────────────
   useEffect(() => {
@@ -718,7 +1000,7 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
       layout: {
         background: { type: ColorType.Solid, color: '#FAF7EE' },
         textColor: '#1E293B',
-        fontSize: mobileRef.current ? 13 : 11,
+        fontSize: mobileRef.current ? 10 : 11,
         fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
       },
       grid: {
@@ -741,7 +1023,9 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
         },
       },
       rightPriceScale: {
+        visible: true,
         borderColor: '#CBD5E1',
+        minimumWidth: mobileRef.current ? 56 : 64,
         scaleMargins: {
           top: mobileRef.current ? 0.08 : 0.12,
           bottom: mobileRef.current ? 0.18 : 0.15,
@@ -800,10 +1084,8 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
       },
     });
 
-    // Hide right price scale on mobile — chart is too narrow to display it usefully
-    if (mobileRef.current) {
-      chart.priceScale('right').applyOptions({ visible: false });
-    }
+    // Keep right price scale visible on mobile too (compact 56px / 10px font)
+    // so prices, ASK/BID numeric tags, and the candle close countdown badge stay legible & aligned.
 
     // Add SMA Series
     const sma20 = chart.addSeries(LineSeries, {
@@ -893,9 +1175,19 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
     };
     chart.subscribeDblClick(handleChartDblClick);
 
+    // Coalesce crosshair & visible-range overlay redraws to at most 1 per animation frame
+    // (prevents 16 synchronous canvas redraws inside a single updateTailCandles tick burst!)
+    const queueCoalescedRedraw = () => {
+      if (rafRedrawRef.current !== null) return;
+      rafRedrawRef.current = requestAnimationFrame(() => {
+        rafRedrawRef.current = null;
+        redrawDragCanvas();
+      });
+    };
+
     // Redraw overlay canvas on crosshair move
     const handleCrosshairMove = (param: any) => {
-      redrawDragCanvas();
+      queueCoalescedRedraw();
 
       if (appModeRef.current === 'selecting' && param?.time) {
         onSelectionTimeChangeRef.current?.(new Date((param.time as number) * 1000));
@@ -904,7 +1196,7 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
     chart.subscribeCrosshairMove(handleCrosshairMove);
 
     const handleVisibleRangeChange = () => {
-      redrawDragCanvas();
+      queueCoalescedRedraw();
       const range = chart.timeScale().getVisibleLogicalRange();
       const totalBars = candlesRef.current.length;
       if (!range || totalBars === 0) return;
@@ -985,6 +1277,7 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
           canvas.height = height;
         }
         redrawDragCanvas();
+        updateCandleCountdownDom();
       }
     });
     resizeObserver.observe(chartContainerRef.current);
@@ -1265,53 +1558,77 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
     const sameContext = Boolean(prevMeta && prevMeta.symbol === symbol && prevMeta.timeframe === timeframe);
     const indSig = `${indicators.sma20 ? 1 : 0}${indicators.sma50 ? 1 : 0}${indicators.sma200 ? 1 : 0}`;
 
-    // O(1) fast-path for live intra-candle tick or single new candle roll (avoids sorting 20k-250k bars per tick!)
+    // O(1) / O(K) fast-path for live ticks, stale trailing snapshots during playback, and forward multi-bar rolls
+    // (avoids rebuilding 20k-250k bar Map/sort/setData arrays on every tick batch!)
     if (sameContext && prevMeta && prevMeta.indSig === indSig && prevMeta.count > 0) {
       const lastIdx = candles.length - 1;
       const fastFirstTs = toUtcTimestamp(candles[0].time);
       const fastLastTs = toUtcTimestamp(candles[lastIdx].time);
+
+      // Ignore stale trailing React snapshots during active replay BEFORE running O(N log N) Map/sort
+      if (
+        isPlaying &&
+        fastFirstTs === prevMeta.firstTs &&
+        (fastLastTs < prevMeta.lastTs || (fastLastTs === prevMeta.lastTs && candles.length < prevMeta.count))
+      ) {
+        return;
+      }
+
       const isIntraTick = candles.length === prevMeta.count && fastFirstTs === prevMeta.firstTs && fastLastTs === prevMeta.lastTs;
       const isSingleRoll = candles.length === prevMeta.count + 1 && fastFirstTs === prevMeta.firstTs && fastLastTs > prevMeta.lastTs;
-      if (isIntraTick || isSingleRoll) {
-        const lc = candles[lastIdx];
-        const isUp = lc.close >= lc.open;
-        candleSeriesRef.current.update({
-          time: fastLastTs as UTCTimestamp,
-          open: lc.open,
-          high: lc.high,
-          low: lc.low,
-          close: lc.close,
-        });
-        volumeSeriesRef.current.update({
-          time: fastLastTs as UTCTimestamp,
-          value: lc.tickVolume || Math.round(Math.abs(lc.close - lc.open) * 100) || 10,
-          color: isUp ? 'rgba(8, 153, 129, 0.35)' : 'rgba(242, 54, 69, 0.35)',
-        });
-        const updateTailSma = (series: ISeriesApi<'Line'> | null, enabled: boolean, period: number) => {
-          if (!series || !enabled || candles.length < period) return;
+      const deltaCount = candles.length - prevMeta.count;
+      const isSmallMultiRoll =
+        deltaCount > 1 &&
+        deltaCount <= 64 &&
+        fastFirstTs === prevMeta.firstTs &&
+        fastLastTs > prevMeta.lastTs &&
+        toUtcTimestamp(candles[prevMeta.count - 1].time) === prevMeta.lastTs;
+
+      if (isIntraTick || isSingleRoll || isSmallMultiRoll) {
+        const startI = isIntraTick ? lastIdx : prevMeta.count;
+        const updateTailSma = (series: ISeriesApi<'Line'> | null, enabled: boolean, period: number, endIdx: number, ts: number) => {
+          if (!series || !enabled || endIdx + 1 < period) return;
           let sum = 0;
-          for (let i = candles.length - period; i < candles.length; i++) sum += candles[i].close;
-          series.update({ time: fastLastTs as UTCTimestamp, value: sum / period });
+          for (let j = endIdx + 1 - period; j <= endIdx; j++) sum += candles[j].close;
+          series.update({ time: ts as UTCTimestamp, value: sum / period });
         };
-        updateTailSma(sma20SeriesRef.current, indicators.sma20, 20);
-        updateTailSma(sma50SeriesRef.current, indicators.sma50, 50);
-        updateTailSma(sma200SeriesRef.current, indicators.sma200, 200);
-        const fastItem = { timeMs: fastLastTs * 1000, high: lc.high, low: lc.low, close: lc.close };
-        if (isSingleRoll) {
-          prevMeta.lastTs = fastLastTs;
-          prevMeta.count = candles.length;
-          prevMeta.sortedTimes.push(fastLastTs);
-          sortedCandlesRef.current.push(fastItem);
-          const MAX_SORTED = 1000000;
-          if (sortedCandlesRef.current.length > MAX_SORTED) {
-            const trim = sortedCandlesRef.current.length - MAX_SORTED;
-            sortedCandlesRef.current = sortedCandlesRef.current.slice(trim);
-            prevMeta.sortedTimes = prevMeta.sortedTimes.slice(trim);
+        for (let i = startI; i <= lastIdx; i++) {
+          const lc = candles[i];
+          const ts = i === lastIdx ? fastLastTs : toUtcTimestamp(lc.time);
+          if (i > startI && ts <= prevMeta.lastTs) continue;
+          const isUp = lc.close >= lc.open;
+          candleSeriesRef.current.update({
+            time: ts as UTCTimestamp,
+            open: lc.open,
+            high: lc.high,
+            low: lc.low,
+            close: lc.close,
+          });
+          volumeSeriesRef.current.update({
+            time: ts as UTCTimestamp,
+            value: lc.tickVolume || Math.round(Math.abs(lc.close - lc.open) * 100) || 10,
+            color: isUp ? 'rgba(8, 153, 129, 0.35)' : 'rgba(242, 54, 69, 0.35)',
+          });
+          updateTailSma(sma20SeriesRef.current, indicators.sma20, 20, i, ts);
+          updateTailSma(sma50SeriesRef.current, indicators.sma50, 50, i, ts);
+          updateTailSma(sma200SeriesRef.current, indicators.sma200, 200, i, ts);
+          const fastItem = { timeMs: ts * 1000, high: lc.high, low: lc.low, close: lc.close };
+          if (!isIntraTick) {
+            prevMeta.lastTs = ts;
+            prevMeta.count = i + 1;
+            prevMeta.sortedTimes.push(ts);
+            sortedCandlesRef.current.push(fastItem);
+          } else if (sortedCandlesRef.current.length > 0 && sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs === fastItem.timeMs) {
+            sortedCandlesRef.current[sortedCandlesRef.current.length - 1] = fastItem;
+          } else if (sortedCandlesRef.current.length === 0 || sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs < fastItem.timeMs) {
+            sortedCandlesRef.current.push(fastItem);
           }
-        } else if (sortedCandlesRef.current.length > 0 && sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs === fastItem.timeMs) {
-          sortedCandlesRef.current[sortedCandlesRef.current.length - 1] = fastItem;
-        } else if (sortedCandlesRef.current.length === 0 || sortedCandlesRef.current[sortedCandlesRef.current.length - 1].timeMs < fastItem.timeMs) {
-          sortedCandlesRef.current.push(fastItem);
+        }
+        const MAX_SORTED = 1000000;
+        if (sortedCandlesRef.current.length > MAX_SORTED) {
+          const trim = sortedCandlesRef.current.length - MAX_SORTED;
+          sortedCandlesRef.current = sortedCandlesRef.current.slice(trim);
+          prevMeta.sortedTimes = prevMeta.sortedTimes.slice(trim);
         }
         scheduleOverlayRedraw();
         return;
@@ -2366,6 +2683,8 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
       if (moved < tapSlop) {
         if (selectedActiveTradePopup) setSelectedActiveTradePopup(null);
         if (selectedPendingPopup) setSelectedPendingPopup(null);
+        if (newsDrawerOpen) setNewsDrawerOpen(false);
+        if (selectedNewsCluster) setSelectedNewsCluster(null);
         if (measureBoxRef.current) {
           measureBoxRef.current = null;
           requestAnimationFrame(() => redrawDragCanvas());
@@ -2390,7 +2709,7 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
         }
       }
     }
-  }, [buildCoordMapper, hitTestOrderLines, openActiveTradePopup, redrawDragCanvas, selectedActiveTradePopup, selectedPendingPopup, syncChartInteractionLock]);
+  }, [buildCoordMapper, hitTestOrderLines, openActiveTradePopup, redrawDragCanvas, selectedActiveTradePopup, selectedPendingPopup, newsDrawerOpen, selectedNewsCluster, syncChartInteractionLock]);
 
   return (
     <div
@@ -2417,6 +2736,62 @@ export const CandlestickChart = React.forwardRef<CandlestickChartHandle, Candles
         ref={dragCanvasRef}
         className="absolute top-0 left-0 w-full h-full pointer-events-none"
         style={{ zIndex: 20 }}
+      />
+
+      {/* TradingView-style Candle Close Countdown Badge (direct DOM ref — zero React re-renders per second) */}
+      <div
+        ref={countdownBadgeRef}
+        style={{ display: 'none', zIndex: 26 }}
+        className="absolute items-center justify-center px-1 h-[16px] text-[9.5px] font-mono font-black text-white tabular-nums tracking-tight pointer-events-none select-none rounded-l-[2px] shadow-[0_1px_2px_rgba(0,0,0,0.22)]"
+        aria-live="off"
+      />
+
+      {/* TradingView-style Economic News Pins, Popover & Top-Left HUD */}
+      <ChartNewsOverlay
+        symbol={symbol}
+        events={newsEvents}
+        currencies={newsCurrencies}
+        loading={newsLoading}
+        stale={newsStale}
+        fetchedAt={newsFetchedAt}
+        visibleClusters={visibleNewsClusters}
+        selectedCluster={selectedNewsCluster}
+        onSelectCluster={setSelectedNewsCluster}
+        onHoverNewsX={(x) => {
+          hoveredNewsXRef.current = x;
+          requestAnimationFrame(() => redrawDragCanvas());
+        }}
+        newsEnabled={newsEnabled}
+        onToggleNewsEnabled={() => {
+          setNewsEnabled((v) => {
+            const next = !v;
+            try { window.localStorage.setItem('replayfx_show_news_v1', next ? '1' : '0'); } catch {}
+            if (!next) setSelectedNewsCluster(null);
+            return next;
+          });
+        }}
+        timerEnabled={timerEnabled}
+        onToggleTimerEnabled={() => {
+          setTimerEnabled((v) => {
+            const next = !v;
+            try { window.localStorage.setItem('replayfx_show_timer_v1', next ? '1' : '0'); } catch {}
+            return next;
+          });
+        }}
+        impactFilter={newsImpactFilter}
+        onChangeImpactFilter={(f) => {
+          setNewsImpactFilter(f);
+          try { window.localStorage.setItem('replayfx_news_impact_v1', f); } catch {}
+        }}
+        showAllCurrencies={showAllCurrencies}
+        onToggleShowAllCurrencies={() => setShowAllCurrencies((v) => !v)}
+        isDrawerOpen={newsDrawerOpen}
+        onToggleDrawer={setNewsDrawerOpen}
+        onRefresh={() => void loadNews(true)}
+        refNowMs={!effectiveLiveMode && currentTimeMs ? currentTimeMs : Date.now()}
+        plotWidth={newsPlotWidth}
+        activeTool={activeTool}
+        bottomOffsetPx={28}
       />
 
       {/* Loading & Status Overlay */}

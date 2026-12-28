@@ -56,7 +56,7 @@ export interface LiveHistorySummary {
 }
 
 export type LiveSessionAccountMode = 'EXNESS_IDC' | 'EXNESS_USC' | 'STANDARD_USD';
-export type LiveSessionStrategyType = 'MANUAL' | 'GRID' | 'POLA_N';
+export type LiveSessionStrategyType = 'MANUAL' | 'GRID' | 'POLA_N' | 'TIMED';
 
 export interface LiveBacktestSessionSetup {
   createSession: boolean;
@@ -158,7 +158,7 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
   const [strategyType, setStrategyType] = useState<LiveSessionStrategyType>(defaultStrategyType);
 
   const strategyLabel = (s: LiveSessionStrategyType) =>
-    s === 'POLA_N' ? 'Pola N Baku' : s === 'GRID' ? 'Grid/Marti' : 'Manual';
+    s === 'POLA_N' ? 'Pola N Baku' : s === 'GRID' ? 'Grid/Marti' : s === 'TIMED' ? 'Jam 04→16' : 'Manual';
 
   const loadList = async () => {
     setLoadingList(true);
@@ -917,11 +917,12 @@ export const LiveBacktestModal: React.FC<LiveBacktestModalProps> = ({
 
                     <div className="space-y-1">
                       <div className="text-[9.5px] font-black uppercase text-[#525252]">Strategi Awal</div>
-                      <div className="grid grid-cols-3 gap-1">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1">
                         {([
                           { id: 'MANUAL', label: 'Manual' },
                           { id: 'GRID', label: 'Grid' },
                           { id: 'POLA_N', label: 'Pola N' },
+                          { id: 'TIMED', label: '04→16' },
                         ] as const).map((opt) => (
                           <button
                             key={opt.id}
